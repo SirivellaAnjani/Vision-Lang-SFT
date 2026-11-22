@@ -1,0 +1,113 @@
+# Shared config keys (M0 spec §3, approved 2026-11-22, D-158). Arm files may set only the
+# arm-specific keys (src/vlsft/config.py ARM_SPECIFIC_KEYS; D-070).
+#
+# Research keys are labelled leaves: value, status (spec/decided/candidate/open/pending), source,
+# proposed_by, decides, needed_by, and decision (D-###) when decided. "???" = missing: reading it
+# raises, even in the pilot (D-158). Coding keys are plain values (rule 19).
+# Recipe keys (LoRA, schedule, decoding, ...) are added by the M1, M3 and M4 specs.
+
+run:
+  stage: {value: pilot, status: decided, decision: D-052, source: "D-052; considerations A26; set by --stage at launch", proposed_by: ours, decides: user, needed_by: every run}
+
+arm:
+  label: {value: "???", status: open, source: "set by the arm file (configs/arms/<arm>.yaml)", proposed_by: spec, decides: arm file, needed_by: every run}
+  input_conditions: {value: "???", status: open, source: "set by the arm file", proposed_by: spec, decides: arm file, needed_by: every run}
+
+paths:
+  server_root: {value: /data/DLproject, status: decided, decision: D-144, source: "D-144; code/CLAUDE.md", proposed_by: Claude, decides: user, needed_by: every run}
+
+adapter:
+  family: {value: lora, status: spec, source: "course spec; considerations B66; plan §8 note item 3", proposed_by: spec, decides: spec, needed_by: P3}
+
+lora:
+  use_dora: {value: false, status: decided, decision: D-051, source: "D-035, D-051", proposed_by: ours, decides: user, needed_by: P3}
+
+prompt:
+  include_indication: {value: false, status: decided, decision: D-041, source: "D-041", proposed_by: ours, decides: user, needed_by: P1}
+  system_override: {value: null, status: decided, decision: D-120, source: "plan §5 v5 box (D-120)", proposed_by: ours, decides: user, needed_by: N7 pass}
+
+data:
+  source:
+    hf_repo: {value: ykumards/open-i, status: decided, decision: D-143, source: "D-143 P-1", proposed_by: ours, decides: user, needed_by: P0}
+    revision: {value: 790f3151f867653cd90371e28cbca2f131dea8f2, status: decided, decision: D-143, source: "D-143; research/dataset_access_and_server_route.md l.130", proposed_by: ours, decides: user, needed_by: P0}
+    local_dir: {value: data/open-i-790f3151, status: decided, decision: D-143, source: "D-143; D-144 (under paths.server_root)", proposed_by: ours, decides: user, needed_by: P0}
+    expected_rows: {value: 3851, status: decided, decision: D-143, source: "plan §5.1 v6.3 box (P-3)", proposed_by: ours, decides: user, needed_by: P0}
+    shard_sha256:
+      status: decided
+      decision: D-143
+      source: "D-143; research/dataset_access_and_server_route.md l.135-139"
+      proposed_by: ours
+      decides: user
+      needed_by: P0
+      value:
+        data/train-00000-of-00005-c80629f6027d8eb1.parquet: 00da6229396742114bdb6ce6ab7a607594342ebe130a3edd36507a9b23ac3c70
+        data/train-00001-of-00005-07e6c158a3f56170.parquet: 915f83e44198134bad2a3dde8925a2a1a4485453ca9aebfb88040b4920c031f7
+        data/train-00002-of-00005-653f05c8b15c22c6.parquet: 8bd7b8316a0a92dcfa9cbf25a6440b3ddacd51b43d90ef786a3a6a78675a23fe
+        data/train-00003-of-00005-1d66a487a8489b7f.parquet: 8e85861666ce434ae2f874e2d193aae671746d5f5e69363c487ec087408e9380
+        data/train-00004-of-00005-208b7d689f1c7b70.parquet: 86ffa191e612e3c7b250f9ce2e15e5f0d0d32d34dbef85822ad549c1606ebf7b
+
+runtime:
+  hf_hub_offline: {value: true, status: decided, decision: D-143, source: "D-143 P-4; considerations B3", proposed_by: ours, decides: user, needed_by: every run}
+
+frozen:
+  split: {value: "???", status: pending, source: "D-089, D-144: {version, sha256} set at the P0 sign-off", proposed_by: ours, decides: user, needed_by: every run after P0}
+  monitor_ids: {value: "???", status: pending, source: "D-113: drawn once at P0, then frozen; research/pilot_rule_keys_choice.md l.592", proposed_by: ours, decides: user, needed_by: P3}
+
+seeds:
+  split: {value: 42, status: decided, decision: D-089, source: "D-089", proposed_by: ours, decides: user, needed_by: P0}
+  main: {value: [1000, 2000, 3000, 4000, 5000], status: decided, decision: D-087, source: "D-087, D-088", proposed_by: ours, decides: user, needed_by: M7}
+  pilot: {value: [8000, 9000], status: decided, decision: D-087, source: "D-087", proposed_by: ours, decides: user, needed_by: P3}
+  donor_map: {value: 7001, status: decided, decision: D-158, source: "D-158; D-039; spec §4.1", proposed_by: Claude, decides: user, needed_by: the first mismatched-image pass}
+  monitor_subset: {value: 7002, status: decided, decision: D-158, source: "D-158; D-113", proposed_by: Claude, decides: user, needed_by: P0}
+  bootstrap: {value: 7003, status: decided, decision: D-158, source: "D-158; D-111, D-114, D-038/D-100", proposed_by: Claude, decides: user, needed_by: P7}
+  permutation: {value: 7004, status: decided, decision: D-158, source: "D-158; D-126, D-127, D-134, D-119", proposed_by: Claude, decides: user, needed_by: final analysis}
+  positive_control: {value: 7005, status: decided, decision: D-158, source: "D-158; D-147", proposed_by: Claude, decides: user, needed_by: before P2's swap check}
+  power_grid: {value: 7006, status: decided, decision: D-158, source: "D-158; D-153", proposed_by: Claude, decides: user, needed_by: P8}
+  n5_control: {value: 7007, status: decided, decision: D-158, source: "D-158; plan v5 N5 note", proposed_by: Claude, decides: user, needed_by: N5 analysis}
+
+monitor:
+  n_cases: {value: 64, status: decided, decision: D-113, source: "D-113: stratified normal/abnormal, proportional (about 42/22)", proposed_by: ours, decides: user, needed_by: P3}
+
+lrcheck:
+  ceiling_hit_deadline: {value: "2026-12-18", status: decided, decision: D-115, source: "D-115", proposed_by: ours, decides: user, needed_by: P7}
+  deadline_instant: {value: "2026-12-18T23:59:59-05:00", status: decided, decision: D-158, source: "D-158 (amends D-115's clock note)", proposed_by: Claude, decides: user, needed_by: P7}
+  non_gpu_allowance_days: {value: 3, status: decided, decision: D-115, source: "D-115", proposed_by: ours, decides: user, needed_by: P7}
+
+split_rule:
+  multiplier: {value: 3.41, status: decided, decision: D-114, source: "D-114 item 6; reported only after D-153 item 4", proposed_by: ours, decides: user, needed_by: P8}
+  bootstrap_resamples: {value: 10000, status: decided, decision: D-114, source: "D-114 item 4", proposed_by: ours, decides: user, needed_by: P8}
+  se_percentile: {value: 90, status: decided, decision: D-114, source: "D-114 item 4; labelled 'our judgement'", proposed_by: ours, decides: user, needed_by: P8}
+  reachability: {value: procedure_aware_p10_power_ge_0.80, status: decided, decision: D-153, source: "D-153 item 3", proposed_by: ours, decides: user, needed_by: P8}
+  power_grid_draws_min: {value: 10000, status: decided, decision: D-153, source: "D-153 item 2", proposed_by: ours, decides: user, needed_by: P8}
+  alpha_step: {value: 0.0167, status: decided, decision: D-153, source: "D-153 item 2 (Holm step 1)", proposed_by: ours, decides: user, needed_by: P8}
+  true_seed_sd: {value: 0.0, status: decided, decision: D-153, source: "D-153 item 2 (stated assumption)", proposed_by: ours, decides: user, needed_by: P8}
+  power_grid:
+    sd_case: {value: "???", status: open, source: "D-153 item 5 freezes the grid; no file recommends values (research/s1_flags_choice.md l.199). Research before P8", proposed_by: ours, decides: user, needed_by: P8 (before V is scored)}
+    resid_share: {value: "???", status: open, source: "same as sd_case", proposed_by: ours, decides: user, needed_by: P8 (before V is scored)}
+  trigger: {value: gate_aware_g_ref, status: decided, decision: D-154, source: "D-154: GREEN always counts; an unpredictable primary counts", proposed_by: ours, decides: user, needed_by: P8}
+
+passes:
+  flip_probe: {value: false, status: decided, decision: D-109, source: "plan §5 v5 box (D-109)", proposed_by: ours, decides: user, needed_by: P6}
+  zero_shot: {value: false, status: decided, decision: D-015, source: "plan v6.7 box (D-015)", proposed_by: ours, decides: user, needed_by: P8}
+  medoid: {value: false, status: decided, decision: D-149, source: "plan v6.7 box (D-149: on for the image arm); false where the arm has no image input [inferred]", proposed_by: ours, decides: user, needed_by: P8}
+
+eval:
+  subsets: {value: [], status: decided, decision: D-117, source: "plan §5 v5 box (D-117)", proposed_by: ours, decides: user, needed_by: main test pass}
+
+analysis:
+  primary_contrast: {value: type_i_within_model, status: decided, decision: D-145, source: "D-145; secondary family type ii (D-135)", proposed_by: ours, decides: user, needed_by: P8}
+  alpha: {value: 0.05, status: decided, decision: D-145, source: "D-145: two-sided, Holm over 3", proposed_by: ours, decides: user, needed_by: final analysis}
+  tost_family: {value: holm_3_levels_0.967_0.95_0.90_order_by_max_p, status: decided, decision: D-145, source: "D-145", proposed_by: ours, decides: user, needed_by: final analysis}
+  margins:
+    primary: {value: {rougeL_f1: 0.01, radgraph_partial: 0.01, green_sig_count: 0.05}, status: decided, decision: D-146, source: "D-146", proposed_by: ours, decides: user, needed_by: before P2's swap check}
+    strict_tier: {value: {rougeL_f1: 0.0025, radgraph_partial: 0.0025, green_sig_count: 0.02}, status: decided, decision: D-146, source: "D-146: reported with equal prominence", proposed_by: ours, decides: user, needed_by: before P2's swap check}
+    grid: {value: {rougeL_f1: [0.0025, 0.005, 0.01, 0.02], radgraph_partial: [0.0025, 0.005, 0.01, 0.02], green_sig_count: [0.02, 0.05, 0.10]}, status: decided, decision: D-146, source: "D-146; research/p8_contrast_and_margins_choice.md YAML", proposed_by: ours, decides: user, needed_by: final analysis}
+    secondary_reference: {value: {green_score: 0.02, green_total_count: 0.05, radgraph_simple: 0.01, radgraph_complete: 0.01, radgraph_entity_f1: 0.01, radgraph_relation_f1: 0.01}, status: decided, decision: D-146, source: "D-146; research/p8_contrast_and_margins_choice.md YAML", proposed_by: ours, decides: user, needed_by: final analysis}
+  positive_control: {value: {rate: 0.10, mix: [laterality_swap, false_positive, false_negative], fill_order: [false_positive, false_negative, laterality_swap], rule: lower_bound_of_holm_step_interval_ge_delta}, status: decided, decision: D-147, source: "D-147 (rate = 2 x delta_count)", proposed_by: ours, decides: user, needed_by: before P2's swap check}
+
+tracking:
+  report_to: {value: [wandb], status: decided, decision: D-060, source: "D-060; considerations B1 (set explicitly)", proposed_by: ours, decides: user, needed_by: P3}
+  wandb_log_model: {value: "false", status: decided, decision: D-060, source: "D-060; plan §5 W&B row", proposed_by: ours, decides: user, needed_by: P3}
+  wandb_dir_is_job_folder: {value: true, status: decided, decision: D-144, source: "plan v6.4 box: wandb.init(dir=<run folder>)", proposed_by: Claude, decides: user, needed_by: P3}
+  naming: {value: {run_name: run_id, group: phase, job_type: stage}, status: decided, decision: D-144, source: "plan §5 W&B row; plan v6.4 box", proposed_by: Claude, decides: user, needed_by: P3}
+  wandb_project: vision-lang-sft

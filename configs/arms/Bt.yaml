@@ -1,0 +1,4 @@
+# Arm Bt: the separately trained text-only model (design A1+Bt, D-151). Arm-specific keys only (D-070).
+arm:
+  label: {value: Bt, status: decided, decision: D-151, source: "D-151 (arm design A1+Bt)", proposed_by: ours, decides: user, needed_by: every run}
+  input_conditions: {value: [no_image], status: decided, decision: D-151, source: "D-151; Bt never sees an image (D-054)", proposed_by: ours, decides: user, needed_by: every run}

@@ -24,8 +24,9 @@ dependencies = [
     "pillow",
     # Plan v6.9: the 86-character W&B key needs wandb >= 0.22.3.
     "wandb>=0.22.3",
-    # M0 config files.
+    # M0: config files; seed sub-streams (D-158).
     "pyyaml",
+    "numpy",
 ]
 
 [dependency-groups]

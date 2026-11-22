@@ -1,0 +1,6 @@
+# Arm A1: the image+text model, trained with the image (design A1+Bt, D-151). Arm-specific keys only (D-070).
+arm:
+  label: {value: A1, status: decided, decision: D-151, source: "D-151 (arm design A1+Bt)", proposed_by: ours, decides: user, needed_by: every run}
+  input_conditions: {value: [real], status: decided, decision: D-151, source: "D-151; trained with its image; evaluated also without it (type i, D-145)", proposed_by: ours, decides: user, needed_by: every run}
+passes:
+  medoid: {value: true, status: decided, decision: D-149, source: "plan v6.7 box (D-149: defaults on for the image arm)", proposed_by: ours, decides: user, needed_by: P8}

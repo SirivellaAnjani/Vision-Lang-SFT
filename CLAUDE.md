@@ -131,10 +131,11 @@ Claude never runs server commands. Claude writes one-line commands and the user 
 ## Commands
 - **Never `uv sync` or `uv run` this project on the laptop.** It would install torch (DLProject rule 3). The lock covers Linux x86_64 only, so a laptop sync stops with "not compatible with the lockfile's supported environments".
 - **Laptop tests (light; no training stack):**
-  `uv run --isolated --no-project --python 3.11 --with pytest==9.2.0 --with hypothesis==6.170.17 --with pyyaml==6.0.4 -- pytest -m "not gpu and not slow and not radeval and not train_env"`
+  `uv run --isolated --no-project --python 3.11 --with pytest==9.2.0 --with hypothesis==6.170.17 --with pyyaml==6.0.4 --with numpy==2.4.6 -- pytest -m "not gpu and not slow and not radeval and not train_env"`
 - **Laptop lint:** `uvx ruff@0.17.6 check .` and `uvx ruff@0.17.6 format --check .`
 - **Laptop lock checks:** `uv lock --check`, then `uv sync --locked --dry-run --python-platform x86_64-manylinux_2_31` (installs nothing).
 - **Pre-commit (once per clone):** `uvx pre-commit install`. It runs Ruff and the file checks, including `detect-private-key`, on every commit.
 - **CI and server tests:** `uv run --locked pytest -m "not gpu and not slow and not radeval"` (CI `fast` and `server-mimic`); GPU tests: `uv run --locked pytest -m gpu` (server only).
 - **pytest markers:** `gpu`, `slow`, `radeval`, `train_env` (needs torch/transformers). `--strict-markers` is on; a skipped test is reported as skipped.
-- The folder constant and this tree are checked against each other by a pytest test (CI `fast` job; added at M0).
+- The folder constant (`src/vlsft/paths.py`) and this tree are checked against each other by `tests/test_paths.py` (CI `fast`). Change both together.
+- **Placeholder list:** after any config change, regenerate `PLACEHOLDERS.md` (a test fails if it is stale): `PYTHONPATH=src` + the laptop command with `-- python -m vlsft.placeholders --write PLACEHOLDERS.md`.

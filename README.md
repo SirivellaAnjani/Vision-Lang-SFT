@@ -59,7 +59,20 @@ The full tree, with what goes where and how files are named, is in `CLAUDE.md`.
 | Path | What it holds | Milestone |
 |---|---|---|
 | `src/vlsft/` | the package (its top-level import never loads torch) | S0 |
-| `tests/` | pytest tests, with markers `gpu`, `slow`, `radeval`, `train_env` | S0 |
+| `src/vlsft/config.py` | config loader + status validator: labelled research keys, pilot banner, `requires_decided`, `???` fails when read | M0 |
+| `src/vlsft/runs.py` | run and analysis IDs (≤ 64 characters, UTC), fail-if-exists job folders, `STATUS`, `SOURCES` | M0 |
+| `src/vlsft/manifest.py` | the job manifest (no environment dump), `keys_read`, manifest diff and re-run list, secret-redacting log | M0 |
+| `src/vlsft/seeds.py` | seeds per purpose (D-087, D-089, D-158) and one `SeedSequence` stream per named use | M0 |
+| `src/vlsft/placeholders.py` | `placeholders.md` per run, `PLACEHOLDERS.md` for the repo, union for reports | M0 |
+| `src/vlsft/schema.py` | generation→scoring JSONL schema v1; run-ID variant codes ↔ input conditions | M0 |
+| `src/vlsft/paths.py` | the server folder constant, the tree parser, `--make-skeleton` | M0 |
+| `src/vlsft/summary.py` | the P-check summary block and exit code; provisional-threshold verdicts | M0 |
+| `src/vlsft/frozen.py` | frozen inputs (`data/processed/<name>-v<N>/`) and model hash files | M0 |
+| `src/vlsft/check_results.py` | laptop check of a pulled results folder | M0 |
+| `configs/base.yaml`, `configs/arms/{Bt,A1}.yaml` | shared keys, and the arm-specific keys per arm (D-070) | M0 |
+| `scripts/push_results.sh` | server: push one finished job's allow-listed files to the results repo | M0 |
+| `PLACEHOLDERS.md` | generated list of every non-final config value, per arm | M0 |
+| `tests/` | pytest tests, with markers `gpu`, `slow`, `radeval`, `train_env` | S0, M0 |
 
 _Each milestone adds its modules here._
 

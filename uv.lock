@@ -1033,6 +1033,7 @@ version = "0.0.1"
 source = { editable = "." }
 dependencies = [
     { name = "accelerate" },
+    { name = "numpy" },
     { name = "peft" },
     { name = "pillow" },
     { name = "pyyaml" },
@@ -1053,6 +1054,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "accelerate", specifier = "==1.10.1" },
+    { name = "numpy" },
     { name = "peft", specifier = "==0.17.1" },
     { name = "pillow" },
     { name = "pyyaml" },

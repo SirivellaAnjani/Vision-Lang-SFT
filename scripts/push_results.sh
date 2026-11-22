@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Push one finished job's small files to the results repo (M0 spec §2.8; D-061, D-144).
+#   usage (one line, in the container):  bash scripts/push_results.sh <run ID or analysis ID>
+# - Copies only allow-listed top-level files of runs/<ID>/ or analysis/<ID>/ into
+#   results/runs/<ID>/ or results/analysis/<ID>/, writes SHA256SUMS, commits and pushes.
+# - Never copies sub-folders (checkpoints/, wandb/, ...) or secrets; refuses any file over 50 MiB.
+# - Refuses to run unless the results repo's .gitignore has the required patterns (plan v6.9).
+# - Refuses a job whose STATUS is still "running", and an ID already pushed.
+# Never add `set -x` or `env` here: env.sh exports WANDB_API_KEY (plan v6.9).
+set -euo pipefail
+
+die() { printf 'push_results: %s\n' "$*" >&2; exit 1; }
+
+ID="${1:-}"
+[[ -n "$ID" ]] || die "usage: bash scripts/push_results.sh <run ID or analysis ID>"
+[[ "$ID" =~ ^[A-Za-z0-9-]+$ ]] || die "bad ID: $ID"
+
+ROOT="${DLPROJECT_ROOT:-/data/DLproject}"
+RESULTS="$ROOT/results"
+MAX_BYTES=52428800  # 50 MiB
+
+# Allow-list (extend per milestone; a coding choice, spec §2.8).
+ALLOW_EXACT=(
+  config.resolved.yaml placeholders.md code.txt env.txt seeds.json inputs.sha256 run_meta.json
+  keys_read.json STATUS SOURCES log.txt metrics.jsonl generations.jsonl
+)
+ALLOW_GLOBS=('scores*.jsonl' '*_summary.txt')
+REQUIRED_IGNORES=(checkpoints/ secrets/ 'id_ecdsa*' '*_deploy' .netrc data/)
+
+if [[ -d "$ROOT/runs/$ID" ]]; then KIND=runs
+elif [[ -d "$ROOT/analysis/$ID" ]]; then KIND=analysis
+else die "no runs/$ID or analysis/$ID under $ROOT"
+fi
+SRC="$ROOT/$KIND/$ID"
+DEST="$RESULTS/$KIND/$ID"
+
+[[ -d "$RESULTS/.git" ]] || die "$RESULTS is not a git clone"
+[[ -f "$RESULTS/.gitignore" ]] || die "$RESULTS/.gitignore is missing"
+for pat in "${REQUIRED_IGNORES[@]}"; do
+  grep -qxF -- "$pat" "$RESULTS/.gitignore" || die "results .gitignore lacks '$pat'"
+done
+
+[[ -f "$SRC/STATUS" ]] || die "$SRC has no STATUS"
+status="$(head -c 200 "$SRC/STATUS" | tr -d '\n')"
+[[ "$status" != "running" ]] || die "$ID is still running"
+[[ ! -e "$DEST" ]] || die "$KIND/$ID was already pushed"
+
+allowed() {
+  local name="$1" item
+  for item in "${ALLOW_EXACT[@]}"; do [[ "$name" == "$item" ]] && return 0; done
+  for item in "${ALLOW_GLOBS[@]}"; do
+    # shellcheck disable=SC2053  # glob match on purpose
+    [[ "$name" == $item ]] && return 0
+  done
+  return 1
+}
+
+files=()
+for path in "$SRC"/*; do
+  [[ -f "$path" && ! -L "$path" ]] || continue
+  name="$(basename -- "$path")"
+  allowed "$name" || continue
+  size="$(stat -c %s -- "$path")"
+  (( size <= MAX_BYTES )) || die "$name is $size bytes (over 50 MiB); not pushed"
+  files+=("$name")
+done
+(( ${#files[@]} > 0 )) || die "no allow-listed files in $SRC"
+
+mkdir -p "$RESULTS/$KIND"
+mkdir "$DEST"
+for name in "${files[@]}"; do cp -p -- "$SRC/$name" "$DEST/$name"; done
+(cd "$DEST" && sha256sum -- "${files[@]}" | sort -k2 > SHA256SUMS)
+
+git -C "$RESULTS" add -- "$KIND/$ID"
+git -C "$RESULTS" commit -q -m "results: $KIND/$ID"
+if [[ "${PUSH_RESULTS_SKIP_PUSH:-0}" != "1" ]]; then
+  git -C "$RESULTS" push -q
+fi
+printf 'pushed %s/%s (%d files)\n' "$KIND" "$ID" "${#files[@]}"
