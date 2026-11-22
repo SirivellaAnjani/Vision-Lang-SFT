@@ -105,14 +105,20 @@ def validate_generation_row(row: Mapping[str, Any]) -> None:
 
 
 def write_generations(path: Path, rows: Iterable[Mapping[str, Any]]) -> int:
-    """Validate and write rows; refuses to overwrite an existing file."""
-    n = 0
-    with path.open("x", encoding="utf-8", newline="\n") as fh:
-        for row in rows:
+    """Validate every row first, then write; refuses to overwrite an existing file.
+
+    Validating first means a bad row never leaves a partial file behind (review m-8).
+    """
+    checked = list(rows)
+    for i, row in enumerate(checked):
+        try:
             validate_generation_row(row)
+        except SchemaError as exc:
+            raise SchemaError(f"row {i}: {exc}") from exc
+    with path.open("x", encoding="utf-8", newline="\n") as fh:
+        for row in checked:
             fh.write(json.dumps(row, sort_keys=True, ensure_ascii=False) + "\n")
-            n += 1
-    return n
+    return len(checked)
 
 
 def read_generations(path: Path) -> Iterator[dict[str, Any]]:

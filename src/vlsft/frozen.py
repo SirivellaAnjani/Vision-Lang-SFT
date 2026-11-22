@@ -71,11 +71,18 @@ def freeze(
     if not NAME_RE.match(name) or version < 1:
         raise ValueError(f"bad frozen-input name/version: {name!r}, {version!r}")
     target = processed_root / f"{name}-v{version}"
+    rels = sorted(set(files))
+    if not rels:
+        raise ValueError("nothing to freeze")
+    for rel in rels:  # check everything before the version folder exists (review m-9)
+        parts = Path(rel).parts
+        if Path(rel).is_absolute() or ".." in parts or not parts:
+            raise ValueError(f"{rel!r} must be a relative path inside the run folder")
+        if not (run_folder / rel).is_file():
+            raise FileNotFoundError(run_folder / rel)
     target.mkdir(exist_ok=False)
-    for rel in sorted(set(files)):
+    for rel in rels:
         src = run_folder / rel
-        if not src.is_file():
-            raise FileNotFoundError(src)
         dst = target / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)

@@ -68,6 +68,23 @@ def build_run_id(
     return run_id
 
 
+_PHASE_STAGE = {"pilot": "pilot", "fixes": "fixes", "main": "main", "run2": "run2"}
+
+
+def check_phase_matches_stage(phase: str, stage: str) -> None:
+    """The run ID's phase must match the config's ``run.stage`` (review m-10).
+
+    ``abl<A#>`` needs stage ``ablation``; ``x<tag>`` (extra runs between phases) is allowed in
+    any stage.
+    """
+    _check("phase", phase, PHASE_RE)
+    if phase.startswith("x"):
+        return
+    expected = "ablation" if phase.startswith("abl") else _PHASE_STAGE[phase]
+    if stage != expected:
+        raise RunIdError(f"phase {phase!r} needs run.stage {expected!r}, got {stage!r}")
+
+
 def build_analysis_id(*, phase: str, what: str, now: datetime | None = None) -> str:
     _check("phase", phase, PHASE_RE)
     _check("what", what, WHAT_RE)

@@ -82,7 +82,7 @@ def parse_tree_block(text: str) -> tuple[str, ...]:
         block = text.split("TREE-START", 1)[1].split("TREE-END", 1)[0]
     except IndexError as exc:
         raise ValueError("no TREE-START ... TREE-END block") from exc
-    stack: list[str] = []
+    stack: list[str | None] = []
     out: list[str] = []
     for line in block.splitlines():
         match = _ENTRY_RE.match(line)
@@ -95,10 +95,12 @@ def parse_tree_block(text: str) -> tuple[str, ...]:
             rest = line[match.end("name") :]
             name = name + rest[: rest.index(">") + 1] + rest[rest.index(">") + 1 :].split()[0]
         del stack[depth:]
-        parent = "".join(stack)
-        for expanded in _expand_braces(name):
-            out.append(parent + expanded)
-        stack.append(name)
+        if stack and stack[-1] is None:
+            raise ValueError(f"a {{a,b}} entry can't have children in this parser: {line!r}")
+        parent = "".join(s for s in stack if s)
+        expanded_names = _expand_braces(name)
+        out.extend(parent + expanded for expanded in expanded_names)
+        stack.append(name if len(expanded_names) == 1 else None)
     return tuple(out)
 
 

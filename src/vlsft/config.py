@@ -16,8 +16,10 @@ Rules:
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import math
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -170,9 +172,35 @@ def _flatten(node: Any, prefix: str = "") -> dict[str, Any]:
     return out
 
 
+class _StrictLoader(yaml.SafeLoader):
+    """SafeLoader that raises on duplicate keys and reads ``1e-5`` as a float (review M-4).
+
+    PyYAML follows YAML 1.1: a duplicate key silently keeps the last value, and ``2e-4`` (no dot)
+    is read as a string.
+    """
+
+
+def _construct_mapping(loader: _StrictLoader, node: yaml.MappingNode) -> dict[Any, Any]:
+    seen: set[Any] = set()
+    for key_node, _ in node.value:
+        key = loader.construct_object(key_node, deep=True)
+        if key in seen:
+            raise ConfigError(f"duplicate key {key!r} at line {key_node.start_mark.line + 1}")
+        seen.add(key)
+    return loader.construct_mapping(node, deep=True)
+
+
+_StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping)
+_StrictLoader.add_implicit_resolver(
+    "tag:yaml.org,2002:float",
+    re.compile(r"^[-+]?(?:[0-9][0-9_]*)(?:\.[0-9_]*)?[eE][-+]?[0-9]+$"),
+    list("-+0123456789"),
+)
+
+
 def _read_yaml(path: Path) -> Any:
     with path.open(encoding="utf-8") as fh:
-        data = yaml.safe_load(fh)
+        data = yaml.load(fh, Loader=_StrictLoader)
     if data is None:
         raise ConfigError(f"{path}: empty file")
     return data
@@ -185,11 +213,21 @@ class Config:
     entries: dict[str, Any]
     pilot: bool
     keys_read: set[str] = field(default_factory=set)
+    seed_uses: dict[str, set[str]] = field(default_factory=dict)
 
     def get(self, key: str) -> Any:
+        """The value of ``key``; the read is recorded for D-094's re-run rule (C10)."""
+        value = self.peek(key)
+        self.keys_read.add(key)
+        return value
+
+    def peek(self, key: str) -> Any:
+        """Like :meth:`get` but not recorded (for the manifest's own bookkeeping).
+
+        Returns a copy, so a caller can't change the config after its hash is taken (review m-6).
+        """
         if key not in self.entries:
             raise KeyError(f"config has no key {key!r}")
-        self.keys_read.add(key)
         entry = self.entries[key]
         if isinstance(entry, Leaf):
             if entry.is_missing:
@@ -197,8 +235,8 @@ class Config:
                     f"{key} is {MISSING} (missing; needed by {entry.needed_by}). "
                     f"Source: {entry.source}"
                 )
-            return entry.value
-        return entry
+            return copy.deepcopy(entry.value)
+        return copy.deepcopy(entry)
 
     def leaf(self, key: str) -> Leaf | None:
         entry = self.entries.get(key)
@@ -262,6 +300,7 @@ def load_config(base_path: Path | str, arm_path: Path | str, *, stage: str, pilo
     base["run.stage"] = Leaf(**{**stage_leaf.as_dict(), "value": stage, "key": "run.stage"})
     cfg = Config(entries=base, pilot=pilot)
     _check_ablation_switches(cfg, stage)
+    _check_derived_values(cfg)
     if not pilot:
         _refuse_placeholders(cfg)
     return cfg
@@ -280,6 +319,20 @@ def _check_ablation_switches(cfg: Config, stage: str) -> None:
                 f"{key} = {_value_of(cfg.entries[key])!r} is an ablation-only setting; "
                 f"outside run.stage 'ablation' it must be {allowed!r} (D-052)"
             )
+
+
+def _check_derived_values(cfg: Config) -> None:
+    """Values stored twice must agree (review m-12)."""
+    e = cfg.entries
+    if "lrcheck.ceiling_hit_deadline" in e and "lrcheck.deadline_instant" in e:
+        date = str(_value_of(e["lrcheck.ceiling_hit_deadline"]))
+        if not str(_value_of(e["lrcheck.deadline_instant"])).startswith(date + "T"):
+            raise ConfigError("lrcheck.deadline_instant must fall on lrcheck.ceiling_hit_deadline")
+    if "analysis.positive_control" in e and "analysis.margins.primary" in e:
+        rate = _value_of(e["analysis.positive_control"])["rate"]
+        delta = _value_of(e["analysis.margins.primary"])["green_sig_count"]
+        if not math.isclose(rate, 2 * delta):
+            raise ConfigError(f"positive_control.rate {rate} != 2 x green_sig_count margin {delta}")
 
 
 def _refuse_placeholders(cfg: Config) -> None:

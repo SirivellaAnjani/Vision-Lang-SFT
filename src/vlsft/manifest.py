@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import platform
+import re
 import subprocess
 import sys
 from collections.abc import Iterable, Mapping
@@ -37,8 +38,11 @@ MANIFEST_FILES = (
     "seeds.json",
     "inputs.sha256",
     "run_meta.json",
+    "keys_read.json",
 )
-FINAL_FILES = ("keys_read.json",)
+FINAL_FILES = ("seed_uses.json",)
+# W&B-key-like assignments in free text (spec M3); exact secret values are redacted too.
+KEY_ASSIGNMENT_RE = re.compile(r"(?i)((?:wandb[_-]?)?api[_-]?key\s*[=:]\s*['\"]?)[^\s'\"]+")
 
 # Named slots from considerations B75; M3 fills them.
 B75_SLOTS = (
@@ -54,19 +58,27 @@ B75_SLOTS = (
 )
 
 
+class ManifestError(RuntimeError):
+    """The manifest can't record what the job ran with; the job must not start."""
+
+
 def _git(repo: Path, *args: str) -> str:
     try:
         out = subprocess.run(
             ["git", *args], cwd=repo, capture_output=True, text=True, check=True, timeout=60
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return f"(git {' '.join(args)} unavailable: {type(exc).__name__})"
+        raise ManifestError(f"git {' '.join(args)} failed in {repo}: {exc}") from exc
     return out.stdout
 
 
 def code_txt(repo: Path) -> str:
+    """Commit, status and diff. A job without a known commit must not start (review M-3)."""
+    commit = _git(repo, "rev-parse", "HEAD").strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ManifestError(f"no commit hash from git in {repo}: {commit!r}")
     return (
-        f"commit: {_git(repo, 'rev-parse', 'HEAD').strip()}\n"
+        f"commit: {commit}\n"
         f"--- git status --porcelain ---\n{_git(repo, 'status', '--porcelain')}"
         f"--- git diff ---\n{_git(repo, 'diff')}"
     )
@@ -134,13 +146,20 @@ def write_manifest(
     (folder / "run_meta.json").write_text(
         json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
+    write_keys_read(folder, cfg)  # rewritten at the end; present even if the job dies
 
 
-def finalize_manifest(folder: Path, cfg: Config) -> None:
-    """Record which keys the job read (C10), at the end of the job."""
+def write_keys_read(folder: Path, cfg: Config) -> None:
     (folder / "keys_read.json").write_text(
         json.dumps(sorted(cfg.keys_read), indent=2) + "\n", encoding="utf-8"
     )
+
+
+def finalize_manifest(folder: Path, cfg: Config) -> None:
+    """At the end of a job (also a failed one): every key read (C10) and every seed use drawn."""
+    write_keys_read(folder, cfg)
+    uses = {purpose: sorted(names) for purpose, names in sorted(cfg.seed_uses.items())}
+    (folder / "seed_uses.json").write_text(json.dumps(uses, indent=2) + "\n", encoding="utf-8")
 
 
 def _flat_values(nested: Mapping[str, Any], prefix: str = "") -> dict[str, Any]:
@@ -161,44 +180,75 @@ def load_resolved(folder: Path) -> dict[str, Any]:
     return _flat_values(yaml.safe_load(text))
 
 
+_ABSENT = object()
+
+
+def _value(entry: Any) -> Any:
+    if isinstance(entry, Mapping) and "status" in entry and "value" in entry:
+        return entry["value"]
+    return entry
+
+
 def diff_manifests(a: Path, b: Path) -> list[str]:
-    """Keys whose value or status differs between two job folders' resolved configs (D-094)."""
+    """Keys whose *value* differs between two job folders' resolved configs (D-094).
+
+    A change of status, source or another label alone is not a value change (review M-5).
+    """
     fa, fb = load_resolved(a), load_resolved(b)
-    return sorted(k for k in set(fa) | set(fb) if fa.get(k) != fb.get(k))
+    return sorted(
+        k for k in set(fa) | set(fb) if _value(fa.get(k, _ABSENT)) != _value(fb.get(k, _ABSENT))
+    )
 
 
 def runs_to_rerun(changed: Iterable[str], folders: Iterable[Path]) -> list[Path]:
-    """Job folders whose ``keys_read.json`` names a changed key (D-094's re-run rule)."""
+    """Job folders that read a changed key (D-094's re-run rule). Deliberately conservative.
+
+    - A failed job (``STATUS`` "failed: ...") feeds no result, so it is skipped.
+    - A folder without ``keys_read.json`` is listed: over-listing costs a re-run, while
+      under-listing could leave a stale number (review M-5).
+    """
     changed_set = set(changed)
     out = []
     for folder in folders:
-        read = set(json.loads((folder / "keys_read.json").read_text(encoding="utf-8")))
-        if read & changed_set:
+        status_file = folder / "STATUS"
+        if status_file.is_file() and status_file.read_text(encoding="utf-8").startswith("failed"):
+            continue
+        keys_file = folder / "keys_read.json"
+        if not keys_file.is_file():
+            out.append(folder)
+            continue
+        if set(json.loads(keys_file.read_text(encoding="utf-8"))) & changed_set:
             out.append(folder)
     return sorted(out)
 
 
-class SecretRedactingFilter(logging.Filter):
-    """Replace the exact value of each secret variable in log messages (spec M3)."""
+def redact(text: str) -> str:
+    """Remove secret values and W&B-key-like assignments from text (spec M3).
 
-    def __init__(self) -> None:
-        super().__init__()
-        self._secrets = [v for name in SECRET_ENV_VARS if (v := os.environ.get(name))]
+    The secret values are read at call time, so a key set after logging starts is still caught.
+    """
+    for name in SECRET_ENV_VARS:
+        secret = os.environ.get(name)
+        if secret:
+            text = text.replace(secret, REDACTED)
+    return KEY_ASSIGNMENT_RE.sub(lambda m: m.group(1) + REDACTED, text)
 
-    def filter(self, record: logging.LogRecord) -> bool:
-        if self._secrets:
-            message = record.getMessage()
-            for secret in self._secrets:
-                message = message.replace(secret, REDACTED)
-            record.msg, record.args = message, None
-        return True
+
+class RedactingFormatter(logging.Formatter):
+    """Redacts the whole formatted record, tracebacks and stack info included (review M-1).
+
+    Formatting errors happen inside ``Handler.emit``, which reports them instead of raising
+    into the caller (review m-4).
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact(super().format(record))
 
 
 def setup_job_logging(folder: Path) -> logging.Handler:
     """Send this process's logs to ``log.txt`` in the job folder, secrets redacted."""
     handler = logging.FileHandler(folder / "log.txt", encoding="utf-8")
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
-    handler.addFilter(SecretRedactingFilter())
+    handler.setFormatter(RedactingFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     logging.getLogger().addHandler(handler)
     logging.getLogger().setLevel(logging.INFO)
     return handler

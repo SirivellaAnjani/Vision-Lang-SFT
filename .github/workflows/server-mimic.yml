@@ -48,6 +48,11 @@ jobs:
       - name: Server root
         run: mkdir -p /data/DLproject
 
+      # The server container has git 2.25 (runbook); the plain image has none. The
+      # manifest needs it for the commit hash, and push_results.sh for the results repo.
+      - name: git (present on the server)
+        run: apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends git ca-certificates
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0

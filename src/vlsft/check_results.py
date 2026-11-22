@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 from vlsft.frozen import HashMismatchError, verify_sums
-from vlsft.manifest import MANIFEST_FILES
+from vlsft.manifest import FINAL_FILES, MANIFEST_FILES
 
 ANALYSIS_REQUIRED = ("SOURCES",)
 
@@ -23,7 +23,11 @@ def check_folder(folder: Path) -> list[str]:
         verify_sums(folder)
     except (HashMismatchError, FileNotFoundError) as exc:
         problems.append(str(exc))
-    required = ANALYSIS_REQUIRED if folder.parent.name == "analysis" else MANIFEST_FILES
+    required = (
+        ANALYSIS_REQUIRED
+        if folder.parent.name == "analysis"
+        else (*MANIFEST_FILES, *FINAL_FILES)  # review m-14
+    )
     problems.extend(f"missing {name}" for name in required if not (folder / name).is_file())
     if not (folder / "STATUS").is_file():
         problems.append("missing STATUS")

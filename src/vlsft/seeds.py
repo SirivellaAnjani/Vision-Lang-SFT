@@ -42,13 +42,15 @@ class SeedError(ValueError):
 
 def seed_values(cfg: Config) -> dict[str, Any]:
     """All seeds from the config: split, main, pilot and the auxiliary purposes."""
+    # peek, not get: recording the manifest's own reads would make every job "read" every seed
+    # and flag it for re-run on any seed change (review M-5).
     out: dict[str, Any] = {
-        "split": cfg.get("seeds.split"),
-        "main": list(cfg.get("seeds.main")),
-        "pilot": list(cfg.get("seeds.pilot")),
+        "split": cfg.peek("seeds.split"),
+        "main": list(cfg.peek("seeds.main")),
+        "pilot": list(cfg.peek("seeds.pilot")),
     }
     for purpose in AUX_PURPOSES:
-        out[purpose] = cfg.get(f"seeds.{purpose}")
+        out[purpose] = cfg.peek(f"seeds.{purpose}")
     check_distinct(out)
     return out
 
@@ -86,12 +88,14 @@ def seed_sequence(seed: int, purpose: str, use: str) -> np.random.SeedSequence:
 def stream(cfg: Config, purpose: str, use: str) -> np.random.Generator:
     """The random generator for one named use of one purpose."""
     _spawn_index(purpose, use)  # unknown purpose or use raises before the config is read
+    cfg.seed_uses.setdefault(purpose, set()).add(use)  # for seed_uses.json (review m-5)
     return np.random.default_rng(seed_sequence(cfg.get(f"seeds.{purpose}"), purpose, use))
 
 
 def sklearn_seed(cfg: Config, purpose: str, use: str) -> int:
     """A 32-bit integer from the same stream, for libraries that take only an int."""
     _spawn_index(purpose, use)
+    cfg.seed_uses.setdefault(purpose, set()).add(use)
     return int(seed_sequence(cfg.get(f"seeds.{purpose}"), purpose, use).generate_state(1)[0])
 
 

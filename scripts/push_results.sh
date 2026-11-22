@@ -4,8 +4,14 @@
 # - Copies only allow-listed top-level files of runs/<ID>/ or analysis/<ID>/ into
 #   results/runs/<ID>/ or results/analysis/<ID>/, writes SHA256SUMS, commits and pushes.
 # - Never copies sub-folders (checkpoints/, wandb/, ...) or secrets; refuses any file over 50 MiB.
-# - Refuses to run unless the results repo's .gitignore has the required patterns (plan v6.9).
-# - Refuses a job whose STATUS is still "running", and an ID already pushed.
+# - Refuses to run unless the results repo's .gitignore has the required patterns (plan v6.9)
+#   and its .gitattributes has `* -text` (plan §5 results-repo row; keeps hashes stable on the
+#   Windows laptop, review M-2).
+# - Refuses a job whose STATUS is still "running", and an ID already pushed. If an earlier
+#   attempt committed but the push failed, a re-run only retries the push.
+# - If anything fails before the commit, the half-made results folder is removed again.
+# - The server root comes from DLPROJECT_ROOT (default /data/DLproject), which must equal the
+#   config key paths.server_root.
 # Never add `set -x` or `env` here: env.sh exports WANDB_API_KEY (plan v6.9).
 set -euo pipefail
 
@@ -22,7 +28,7 @@ MAX_BYTES=52428800  # 50 MiB
 # Allow-list (extend per milestone; a coding choice, spec §2.8).
 ALLOW_EXACT=(
   config.resolved.yaml placeholders.md code.txt env.txt seeds.json inputs.sha256 run_meta.json
-  keys_read.json STATUS SOURCES log.txt metrics.jsonl generations.jsonl
+  keys_read.json seed_uses.json STATUS SOURCES log.txt metrics.jsonl generations.jsonl
 )
 ALLOW_GLOBS=('scores*.jsonl' '*_summary.txt')
 REQUIRED_IGNORES=(checkpoints/ secrets/ 'id_ecdsa*' '*_deploy' .netrc data/)
@@ -39,11 +45,24 @@ DEST="$RESULTS/$KIND/$ID"
 for pat in "${REQUIRED_IGNORES[@]}"; do
   grep -qxF -- "$pat" "$RESULTS/.gitignore" || die "results .gitignore lacks '$pat'"
 done
+[[ -f "$RESULTS/.gitattributes" ]] && grep -qxF -- '* -text' "$RESULTS/.gitattributes" \
+  || die "results .gitattributes lacks '* -text'"
 
 [[ -f "$SRC/STATUS" ]] || die "$SRC has no STATUS"
 status="$(head -c 200 "$SRC/STATUS" | tr -d '\n')"
 [[ "$status" != "running" ]] || die "$ID is still running"
-[[ ! -e "$DEST" ]] || die "$KIND/$ID was already pushed"
+if [[ -e "$DEST" ]]; then
+  [[ -n "$(git -C "$RESULTS" ls-tree -d HEAD -- "$KIND/$ID")" ]] \
+    || die "$DEST exists but is not committed; ask before removing it"
+  # Committed earlier; if the upstream branch lacks it, the earlier push failed: retry it.
+  if git -C "$RESULTS" rev-parse -q --verify '@{u}' >/dev/null \
+     && [[ -z "$(git -C "$RESULTS" ls-tree -d '@{u}' -- "$KIND/$ID")" ]]; then
+    [[ "${PUSH_RESULTS_SKIP_PUSH:-0}" == "1" ]] || git -C "$RESULTS" push -q
+    printf 'retried the push of %s/%s\n' "$KIND" "$ID"
+    exit 0
+  fi
+  die "$KIND/$ID was already pushed"
+fi
 
 allowed() {
   local name="$1" item
@@ -66,6 +85,14 @@ for path in "$SRC"/*; do
 done
 (( ${#files[@]} > 0 )) || die "no allow-listed files in $SRC"
 
+committed=0
+rollback() {
+  if [[ "$committed" != 1 && -d "$DEST" ]]; then
+    git -C "$RESULTS" reset -q -- "$KIND/$ID" 2>/dev/null || true
+    rm -rf -- "$DEST"
+  fi
+}
+trap rollback EXIT
 mkdir -p "$RESULTS/$KIND"
 mkdir "$DEST"
 for name in "${files[@]}"; do cp -p -- "$SRC/$name" "$DEST/$name"; done
@@ -73,6 +100,7 @@ for name in "${files[@]}"; do cp -p -- "$SRC/$name" "$DEST/$name"; done
 
 git -C "$RESULTS" add -- "$KIND/$ID"
 git -C "$RESULTS" commit -q -m "results: $KIND/$ID"
+committed=1
 if [[ "${PUSH_RESULTS_SKIP_PUSH:-0}" != "1" ]]; then
   git -C "$RESULTS" push -q
 fi

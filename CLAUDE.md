@@ -77,7 +77,7 @@ Claude never runs server commands. Claude writes one-line commands and the user 
     - an intentional repeat adds `-r2`.
   - `cfg6`: the first 6 hex characters of the SHA-256 of the resolved config, computed **before** the run ID is added to it.
   - Example: `pilot-train-Bt-s9000-lr2e-4-20261123-141502-a3f91c`.
-  - The run ID is also the W&B run name. Phase and arm also go to W&B `group` and `job_type`.
+  - The run ID is also the W&B run name. The phase goes to W&B `group` and the stage to `job_type` (plan v6.4 box); the arm goes to the run's tags.
 - **Analysis ID:** `<phase>-<what>-<YYYYMMDD-HHMMSS>`, e.g. `pilot-p7cmp-20261124-101500`. It has a `SOURCES` file listing every run ID it read.
 - **Frozen input:** `<name>-v<N>`. It holds a `SOURCE` file (the run ID that made it) and `SHA256SUMS`. Configs pin the name, the version and the expected hash. Loading checks the hash and stops on a mismatch.
 

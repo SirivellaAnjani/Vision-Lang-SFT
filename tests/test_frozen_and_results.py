@@ -19,7 +19,7 @@ from vlsft.frozen import (
     verify_model,
     write_model_sha256,
 )
-from vlsft.manifest import MANIFEST_FILES
+from vlsft.manifest import FINAL_FILES, MANIFEST_FILES
 
 
 def _run_folder(tmp_path: Path) -> Path:
@@ -67,7 +67,7 @@ def test_model_hashes(tmp_path: Path) -> None:
 def _pushed_folder(tmp_path: Path) -> Path:
     folder = tmp_path / "results" / "runs" / "r1"
     folder.mkdir(parents=True)
-    for name in (*MANIFEST_FILES, "STATUS"):
+    for name in (*MANIFEST_FILES, *FINAL_FILES, "STATUS"):
         (folder / name).write_text(name + "\n", encoding="utf-8")
     lines = "".join(
         f"{sha256_file(folder / n)}  {n}\n" for n in sorted(p.name for p in folder.iterdir())
@@ -97,7 +97,7 @@ def _git(cwd: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
 
 
-def _server(tmp_path: Path, ignores: str = IGNORES) -> Path:
+def _server(tmp_path: Path, ignores: str = IGNORES, attributes: bool = True) -> Path:
     root = tmp_path / "server"
     run = root / "runs" / RUN_ID
     (run / "checkpoints").mkdir(parents=True)
@@ -110,7 +110,9 @@ def _server(tmp_path: Path, ignores: str = IGNORES) -> Path:
     _git(results, "config", "user.email", "test@example.invalid")
     _git(results, "config", "user.name", "test")
     (results / ".gitignore").write_text(ignores, encoding="utf-8")
-    _git(results, "add", ".gitignore")
+    if attributes:
+        (results / ".gitattributes").write_text("* -text\n", encoding="utf-8")
+    _git(results, "add", ".")
     _git(results, "commit", "-q", "-m", "init")
     return root
 
@@ -133,9 +135,8 @@ def test_push_copies_only_the_allow_list(tmp_path: Path) -> None:
         "metrics.jsonl",
         "p4_summary.txt",
     ]
-    assert check_folder(dest) == [
-        "missing " + n for n in MANIFEST_FILES if n != "config.resolved.yaml"
-    ]
+    expected = [*MANIFEST_FILES, *FINAL_FILES]
+    assert check_folder(dest) == [f"missing {n}" for n in expected if n != "config.resolved.yaml"]
     again = _push(root)
     assert again.returncode != 0 and "already pushed" in again.stderr
 
@@ -158,3 +159,22 @@ def test_push_refuses_a_running_job(tmp_path: Path) -> None:
     (root / "runs" / RUN_ID / "STATUS").write_text("running\n", encoding="utf-8")
     out = _push(root)
     assert out.returncode != 0 and "still running" in out.stderr
+
+
+@needs_linux
+def test_push_refuses_without_gitattributes(tmp_path: Path) -> None:
+    out = _push(_server(tmp_path, attributes=False))
+    assert out.returncode != 0 and "gitattributes" in out.stderr
+
+
+@needs_linux
+def test_failed_commit_leaves_no_half_made_folder(tmp_path: Path) -> None:
+    root = _server(tmp_path)
+    hook = root / "results" / ".git" / "hooks" / "pre-commit"
+    hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    hook.chmod(0o755)
+    out = _push(root)
+    assert out.returncode != 0
+    assert not (root / "results" / "runs" / RUN_ID).exists()
+    hook.unlink()
+    assert _push(root).returncode == 0
