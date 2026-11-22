@@ -1,0 +1,140 @@
+# Where files go (agent guide for the code repo)
+
+<!-- Copied from the DLProject draft planning/server_skeleton/CLAUDE.md at S0 (2026-11-22, D-144). This file is now the source.
+     No usernames or user-specific paths in this file: this repo is pushed to GitHub. -->
+
+Read this before writing code that saves a file, or a server command that creates one.
+Claude never runs server commands. Claude writes one-line commands and the user pastes them, one line at a time, inside the container.
+
+## Hard rules
+- **Never overwrite.** Every job writes a **new** folder, created fail-if-exists (`exist_ok=False`). Container files are owned by root and can't be cleaned from outside.
+- **Never edit** raw data (`data/open-i-790f3151/`), frozen inputs (`data/processed/*`) or model weights (`models/*`). A change means a new version folder.
+- **Never delete** a run folder, failed runs included. Deleting anything happens only inside the container, and only when the user says so.
+- **Paths:**
+  - the server root comes from **one config key** (name set in M0; default `/data/DLproject`);
+  - never write `~` (it means `/root` in the container);
+  - never write a username or a host-side path.
+- **No secrets** in code, configs, logs or any repo. The W&B key lives only in `secrets/wandb.env`.
+- **Outputs never go inside `code/`.** `WANDB_DIR` and every cache point outside it (`env.sh`).
+- **Long work** runs as a script in this repo, started by one pasted line in tmux. Never use multi-line pastes.
+- **No `git pull` in `code/` while a run is going.** The manifest records the commit.
+
+## The server tree
+<!-- TREE-START: the drift test compares this block with the folder constant in the code -->
+```
+/data/DLproject/                     # the project root (root-owned; nothing overwritten)
+├── README.md                        # short pointer for people (skeleton step)
+├── env.sh                           # exports only, no secrets; written once; sources secrets/wandb.env
+├── secrets/                         # mode 700: wandb.env. Never in git.
+├── code/                            # clone of THIS repo (read-only deploy key). Code only.
+├── results/                         # clone of the results repo (write key). Written only by scripts/push_results.sh
+├── data/
+│   ├── open-i-790f3151/             # raw dataset, pinned HF commit. Never edited.
+│   ├── open-i-790f3151.sha256       # its published hashes
+│   └── processed/<name>-v<N>/       # frozen, versioned inputs + SHA256SUMS + SOURCE
+├── models/
+│   ├── Qwen2.5-VL-3B-Instruct/      # base weights, pinned revision
+│   ├── Qwen2.5-VL-3B-Instruct.sha256
+│   └── <name>-<rev8>/               # any further model, + <name>-<rev8>.sha256
+├── envs/{train,score}/              # the two uv environments
+├── tools/                           # uv and its Python builds
+├── cache/{hf,uv,xdg,torch,pip,triton,wandb}/   # tool caches only (safe to delete)
+├── runs/<run ID>/                   # one folder per job. Fail-if-exists. Never deleted.
+├── analysis/<analysis ID>/          # results that read several runs
+└── scratch/<ID>/                    # ad-hoc checks that feed nothing. Never cited, never pushed.
+```
+<!-- TREE-END -->
+
+**Names that differ from common templates:**
+- `models/` holds **base** weights only. Trained adapters live in `runs/<train ID>/checkpoints/`.
+- `results/` is a git clone of **small** files, never checkpoints.
+- There is no `data/raw/`. `data/open-i-790f3151/` plays that role.
+
+## Placement table
+| I have … | It goes in … | Named … | In git? | May overwrite? | Created by |
+|---|---|---|---|---|---|
+| code, configs, tests, docs, `uv.lock` | this repo | repo layout | this repo | via commits only (laptop) | Claude |
+| a human decision a job needs (e.g. near-duplicate hand-look verdicts) | this repo, as a small data file under `configs/` | `<what>-v<N>.csv` | this repo | no: a new version | the user decides, Claude commits |
+| raw dataset | `data/open-i-790f3151/` | pinned commit in the name | no | **never** | the download steps |
+| frozen derived input (split, cohort table, monitor IDs, N6 subset, audit files) | `data/processed/<name>-v<N>/` | `split-v1`, `n6-v1`, … | no; hash in every manifest | **never**; a new `-v<N+1>` instead | one copy line, after the user's sign-off |
+| model weights | `models/<name>/` or `models/<name>-<rev8>/` + `.sha256` | HF name (+ revision) | no | **never** | the download step |
+| one job's outputs (training, a generation pass, a scoring pass, a P-check) | `runs/<run ID>/` | run-ID rule below | small files → results repo | **never** | the job's code |
+| a result that reads several runs (P7 table, P8/P9 reports, 5-seed analysis) | `analysis/<analysis ID>/` | analysis-ID rule below | small files → results repo | **never** | the analysis code |
+| a throwaway check that feeds no gate, config value or number | `scratch/<YYYYMMDD-HHMMSS>-<what>/` | free | no | may be deleted on the user's say | the user or the code |
+| tool caches | `cache/<tool>/` | the tool's own | no | the tools manage them | `env.sh` |
+| the W&B key | `secrets/wandb.env` | — | **never** | no | runbook step B2 |
+
+**Not scratch:** every pilot check (P0–P9), the same-seed-twice check, and any dry run whose timing feeds the launch estimate. These are real runs in `runs/`.
+
+## Names
+- **Run ID:** `<phase>-<stage>-<arm>-s<seed>-<variant>-<YYYYMMDD-HHMMSS>-<cfg6>`, **at most 64 characters**. The ID builder refuses longer IDs.
+  - `phase`: `pilot`, `fixes`, `main`, `run2`, `abl<A#>` (e.g. `ablA2`), or `x<tag>` for extra runs between phases.
+  - `stage`: `prep`, `train`, `gen`, `score`. A pilot check uses its own tag (`p1`, `p5`, `p6`, `ssd`).
+  - `arm`: the arm label (e.g. `Bt`, `A1`).
+  - `variant`: what differs, using `[A-Za-z0-9-]` only. Examples:
+    - `lr2e-4`, `cosine`, `base`;
+    - for passes: the condition (`img`, `noimg`, `mism`, `flip`) plus the checkpoint step (`c1400`);
+    - an intentional repeat adds `-r2`.
+  - `cfg6`: the first 6 hex characters of the SHA-256 of the resolved config, computed **before** the run ID is added to it.
+  - Example: `pilot-train-Bt-s9000-lr2e-4-20261123-141502-a3f91c`.
+  - The run ID is also the W&B run name. Phase and arm also go to W&B `group` and `job_type`.
+- **Analysis ID:** `<phase>-<what>-<YYYYMMDD-HHMMSS>`, e.g. `pilot-p7cmp-20261124-101500`. It has a `SOURCES` file listing every run ID it read.
+- **Frozen input:** `<name>-v<N>`. It holds a `SOURCE` file (the run ID that made it) and `SHA256SUMS`. Configs pin the name, the version and the expected hash. Loading checks the hash and stops on a mismatch.
+
+## What a job folder holds
+- **Manifest:**
+  - `config.resolved.yaml` (every value with its status);
+  - `placeholders.md`;
+  - `code.txt` (commit + diff);
+  - `env.txt` (`pip freeze`, CUDA, GPU);
+  - `seeds.json`;
+  - the hashes of every input it read (frozen inputs, model);
+  - `parent_run` and `checkpoint` for a generation or scoring pass.
+- **Outputs:**
+  - `log.txt`, `metrics.jsonl`;
+  - `STATUS` (`running` / `done` / `failed: <reason>`);
+  - `checkpoints/` (training only; every half-epoch checkpoint is kept);
+  - `generations.jsonl` (generation passes);
+  - scores (scoring passes, written by the RadEval environment);
+  - W&B's local files (`dir=<run folder>`).
+- **A failed job keeps its folder.** Its re-run gets a new ID.
+
+## How a result travels
+1. The user pastes one launch line in tmux, in the container.
+2. The job creates `runs/<run ID>/` (fail-if-exists) and writes its manifest first.
+3. When it finishes, `STATUS` reads `done` (or `failed: …`).
+4. The user pastes `bash scripts/push_results.sh <run ID>`. That copies the small files (never `checkpoints/`) into `results/runs/<run ID>/` with a SHA-256 manifest, then commits and pushes. Analyses go to `results/analysis/<analysis ID>/` the same way.
+5. On the laptop, Claude pulls the results repo and checks the manifest. Notes, reports and the claim ledger live in the laptop notes, not on the server.
+
+## Git across the three repos
+- **This repo** (private GitHub; `code/` on the server):
+  - holds code, configs, tests, docs and lock files;
+  - **never** data, weights, run outputs, secrets, `.env` or environments.
+- **Results repo** (private GitHub; `results/` on the server):
+  - holds small run and analysis files with SHA-256 manifests;
+  - **never** checkpoints (GitHub blocks files over 100 MiB) or secrets.
+- **Laptop notes repo:**
+  - local only, never pushed;
+  - ignores `code/` and the laptop results clone.
+
+## Who creates what
+- **The skeleton line** creates:
+  - `runs/`, `analysis/`, `scratch/`;
+  - `data/processed/`, `models/`, `envs/`, `tools/`;
+  - the cache sub-folders;
+  - `README.md`.
+- **The set-up runbook** creates `secrets/` (B1), `results/` (C5) and `code/` (D5). The skeleton never creates these three: those steps stop if the folder exists.
+- **The dataset steps** create `data/open-i-790f3151/` and its `.sha256` file.
+- **`env.sh`** is written once, never overwritten.
+- **The code** creates every `runs/`, `analysis/` and `data/processed/` sub-folder, always fail-if-exists.
+
+## Commands
+- **Never `uv sync` or `uv run` this project on the laptop.** It would install torch (DLProject rule 3). The lock covers Linux x86_64 only, so a laptop sync stops with "not compatible with the lockfile's supported environments".
+- **Laptop tests (light; no training stack):**
+  `uv run --isolated --no-project --python 3.11 --with pytest==9.2.0 --with hypothesis==6.170.17 --with pyyaml==6.0.4 -- pytest -m "not gpu and not slow and not radeval and not train_env"`
+- **Laptop lint:** `uvx ruff@0.17.6 check .` and `uvx ruff@0.17.6 format --check .`
+- **Laptop lock checks:** `uv lock --check`, then `uv sync --locked --dry-run --python-platform x86_64-manylinux_2_31` (installs nothing).
+- **Pre-commit (once per clone):** `uvx pre-commit install`. It runs Ruff and the file checks, including `detect-private-key`, on every commit.
+- **CI and server tests:** `uv run --locked pytest -m "not gpu and not slow and not radeval"` (CI `fast` and `server-mimic`); GPU tests: `uv run --locked pytest -m gpu` (server only).
+- **pytest markers:** `gpu`, `slow`, `radeval`, `train_env` (needs torch/transformers). `--strict-markers` is on; a skipped test is reported as skipped.
+- The folder constant and this tree are checked against each other by a pytest test (CI `fast` job; added at M0).

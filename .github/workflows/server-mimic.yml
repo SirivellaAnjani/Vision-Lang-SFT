@@ -1,0 +1,73 @@
+# CI job `server-mimic` (plan §8 level 2b, D-138; design: DLProject research/server_mimic_test_env.md §3).
+# A plain Ubuntu 20.04 container as root, like the server's (glibc 2.31; SERVER_BASE = 20.04).
+# Runs only when a lock, a pyproject or a CI file changes, or by hand.
+# Not here yet: the scoring (RadEval) environment, added at M5; flash-attn, dropped (sdpa, plan §9.1).
+name: server-mimic
+
+on:
+  push:
+    paths:
+      - "**/pyproject.toml"
+      - "**/uv.lock"
+      - ".github/workflows/**"
+  pull_request:
+    paths:
+      - "**/pyproject.toml"
+      - "**/uv.lock"
+      - ".github/workflows/**"
+  workflow_dispatch:
+
+concurrency:
+  group: server-mimic-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  server-mimic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container:
+      image: ubuntu:20.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      # The same places as on the server (plan §5.1; the server tree in CLAUDE.md).
+      UV_PROJECT_ENVIRONMENT: /data/DLproject/envs/train
+      UV_CACHE_DIR: /data/DLproject/cache/uv
+      UV_PYTHON_INSTALL_DIR: /data/DLproject/tools/python
+    steps:
+      - name: Disk space at start
+        run: df -h
+
+      - name: glibc (the server reports 2.31)
+        run: ldd --version | head -1
+
+      - name: Server folders
+        run: mkdir -p /data/DLproject/{envs,tools,runs,analysis,scratch,models,data/processed} /data/DLproject/cache/{hf,uv,xdg,torch,pip,triton,wandb}
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false
+
+      - name: Install the training environment from the lock
+        run: uv sync --locked
+
+      - name: Import check
+        run: >-
+          uv run --locked python -c "import torch, torchvision, transformers, trl, peft, accelerate, wandb, PIL;
+          print('torch', torch.__version__, 'cuda', torch.version.cuda, 'cxx11abi', torch.compiled_with_cxx11_abi());
+          assert torch.__version__ == '2.8.0+cu126' and torch.version.cuda == '12.6';
+          assert not torch.cuda.is_available();
+          print('transformers', transformers.__version__, 'trl', trl.__version__, 'peft', peft.__version__, 'PIL', PIL.__version__)"
+
+      - name: Tests (CPU, in the server-like container)
+        run: uv run --locked pytest -m "not gpu and not slow and not radeval"
+
+      - name: Disk space at end
+        if: always()
+        run: df -h

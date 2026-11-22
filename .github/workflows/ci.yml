@@ -1,0 +1,45 @@
+# CI job `fast` (plan §8 level 2b, D-138; design: DLProject research/server_mimic_test_env.md §3).
+# Runs on every push. The `server-mimic` job lives in server-mimic.yml, because GitHub's `paths`
+# filter works per workflow, not per job (plan §9.1, S0 row).
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Disk space at start
+        run: df -h
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Install the training environment from the lock
+        run: uv sync --locked
+
+      - name: Ruff
+        run: |
+          uv run --locked ruff check .
+          uv run --locked ruff format --check .
+
+      - name: Tests (CPU)
+        run: uv run --locked pytest -m "not gpu and not slow and not radeval"
+
+      - name: Disk space at end
+        if: always()
+        run: df -h

@@ -1,0 +1,80 @@
+# Training environment (envs/train on the server). The scoring environment (RadEval) gets its
+# own pyproject.toml + uv.lock under score/ at M5 (D-036); its RadEval pin is not decided yet.
+#
+# Laptop rule (DLProject CLAUDE.md rule 3): never `uv sync` / `uv run` this project on the laptop.
+# The lock only covers Linux x86_64 (tool.uv.environments), so a sync there fails instead of
+# installing torch. Laptop tests use the light command in README.md.
+
+[project]
+name = "vlsft"
+version = "0.0.1"
+description = "CP8321 Project Nine: LoRA SFT of Qwen2.5-VL-3B-Instruct on IU-Xray (findings to impression)."
+readme = "README.md"
+requires-python = "==3.11.*"
+dependencies = [
+    # D-036: training stack.
+    "transformers==4.57.6",
+    "trl==0.25.0",
+    "peft==0.17.1",
+    # D-074: torch + torchvision from the cu126 index (see [tool.uv.sources]); accelerate pinned.
+    "torch==2.8.0",
+    "torchvision==0.23.0",
+    "accelerate==1.10.1",
+    # D-084: Pillow is pinned by the lock file.
+    "pillow",
+    # Plan v6.9: the 86-character W&B key needs wandb >= 0.22.3.
+    "wandb>=0.22.3",
+    # M0 config files.
+    "pyyaml",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "hypothesis==6.170.17",
+    "ruff==0.17.6",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vlsft"]
+
+[tool.uv]
+# Lock for the server and CI only (Linux x86_64). Plan §9.1, S0 row.
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu126" }]
+torchvision = [{ index = "pytorch-cu126" }]
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = ["--strict-markers", "--strict-config", "-ra"]
+markers = [
+    "gpu: needs a CUDA GPU (server only)",
+    "slow: takes more than about a minute",
+    "radeval: needs the RadEval scoring environment",
+    "train_env: needs the full training environment (torch, transformers); deselected on the laptop",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+# Plan §9 item 1.
+select = ["E", "F", "W", "B", "I", "UP", "PTH", "C4", "ARG", "NPY", "RUF"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["vlsft"]

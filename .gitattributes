@@ -1,0 +1,5 @@
+# Everything is stored and checked out with LF line endings, so scripts written on the Windows
+# laptop run on the Linux server (plan §9.1, S0 row).
+* text=auto eol=lf
+*.png binary
+*.jpg binary
