@@ -55,6 +55,11 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # CI only: the checkout belongs to the runner's user while this container runs as root, so
+      # git refuses the repo ("dubious ownership"). On the server root owns code/ and runs jobs.
+      - name: Trust the checkout (CI only)
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: false

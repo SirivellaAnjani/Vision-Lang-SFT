@@ -67,6 +67,9 @@ def _git(repo: Path, *args: str) -> str:
         out = subprocess.run(
             ["git", *args], cwd=repo, capture_output=True, text=True, check=True, timeout=60
         )
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip()
+        raise ManifestError(f"git {' '.join(args)} failed in {repo}: {detail or exc}") from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise ManifestError(f"git {' '.join(args)} failed in {repo}: {exc}") from exc
     return out.stdout
