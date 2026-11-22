@@ -43,7 +43,7 @@ jobs:
         run: df -h
 
       - name: glibc (the server reports 2.31)
-        run: ldd --version | head -1
+        run: ldd --version | sed -n 1p  # sed reads all input: no SIGPIPE under pipefail
 
       - name: Server folders
         run: mkdir -p /data/DLproject/{envs,tools,runs,analysis,scratch,models,data/processed} /data/DLproject/cache/{hf,uv,xdg,torch,pip,triton,wandb}
