@@ -27,6 +27,8 @@ dependencies = [
     # M0: config files; seed sub-streams (D-158).
     "pyyaml",
     "numpy",
+    # M2 stats (track code-lane-2, P1): 1.17.x is the last SciPy for Python 3.11; `rng=` needs >= 1.15.
+    "scipy==1.17.1",
 ]
 
 [dependency-groups]

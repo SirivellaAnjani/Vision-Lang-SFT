@@ -26,6 +26,7 @@ USE_INDEX: Mapping[str, Mapping[str, int]] = {
         "s1_case_bootstrap": 1,
         "final_intervals": 2,
         "lr_check": 3,
+        "shadow_check": 4,  # D-031 shadow replay (code-lane-2 P2, appended 2026-11-22)
     },
     "permutation": {"sign_flip_confirmatory": 0, "helped_hurt": 1, "mismatched_family": 2, "n5": 3},
     "positive_control": {"injection": 0},  # D-147
