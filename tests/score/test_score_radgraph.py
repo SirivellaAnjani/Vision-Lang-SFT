@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 
+import _score_helpers  # noqa: F401  (puts score/ on sys.path)
 import pytest
 from vlsft_score import radgraph_f1 as rg
 

@@ -1,13 +1,27 @@
-"""Shared helpers for tests/score (imported by basename; tests/ has no __init__.py)."""
+"""Shared helpers for tests/score (M5 spec §6), imported by basename (tests/ has no __init__.py).
+
+Importing this module puts ``<repo>/score`` on ``sys.path`` so ``vlsft_score`` imports, as
+``score/score.py`` does on the server (spec §2.2). Every test file in tests/score imports it
+before ``vlsft_score``. There is no tests/score/conftest.py: a second ``conftest`` module would
+shadow tests/conftest.py, which other tests import by name (``from conftest import leaf``).
+
+- Core tests import only the standard library, NumPy, PyYAML and ``vlsft``.
+- Shell tests carry ``@pytest.mark.radeval`` and import RadEval, torch or scikit-learn inside the
+  test body, because CI still imports deselected files (spec §2.3).
+- No code of ours does ``import tests...``: RadEval's wheel installs a top-level ``tests``.
+"""
 
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 REPO = Path(__file__).resolve().parents[2]
+if str(REPO / "score") not in sys.path:
+    sys.path.insert(0, str(REPO / "score"))
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 TEXT_RULES = REPO / "tests" / "fixtures" / "text_rules.json"  # M1's shared fixture (D-174)
 
