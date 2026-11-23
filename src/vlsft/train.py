@@ -355,6 +355,7 @@ def train_job(
         "arm": arm,
         "seed": seed,
         "phase": phase,
+        "variant": variant,
         "stage": cfg.get("run.stage"),
         "pilot": cfg.pilot,
         "lr": cfg.get("optim.lr"),
@@ -372,8 +373,8 @@ def train_job(
     try:
         print(pilot_banner(cfg), flush=True)
         has_image = M.arm_has_image(arm)
-        rows = M.make_rows(train_cases, arm)
-        eval_rows = M.make_rows(eval_cases, arm) if eval_cases else None
+        train_ds = M.CaseDataset(train_cases, arm)  # rows built per fetch (memory)
+        eval_ds = M.CaseDataset(eval_cases, arm) if eval_cases else None
         proc = M.load_processor(model_dir, cfg)
         model = M.load_model(model_dir, dtype, device)
         if cfg.get("merger.train"):
@@ -400,7 +401,7 @@ def train_job(
             run_id=run_id,
             seed=seed,
             plan=plan,
-            has_eval=eval_rows is not None,
+            has_eval=eval_ds is not None,
             report_to=report_to,
             cuda=cuda,
         )
@@ -410,8 +411,8 @@ def train_job(
         trainer = Trainer(
             model=model,
             args=args,
-            train_dataset=M.RowDataset(rows),
-            eval_dataset=M.RowDataset(eval_rows) if eval_rows else None,
+            train_dataset=train_ds,
+            eval_dataset=eval_ds,
             processing_class=proc,
             peft_config=M.lora_config(cfg),
             callbacks=[Jsonl(folder / "metrics.jsonl"), steps_cb],
@@ -512,6 +513,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--variant", default=None, help="run-ID variant (default: the LR tag)")
     p.add_argument("--server-root", type=Path, default=None)
     p.add_argument("--no-wandb", action="store_true")
+    p.add_argument("--out-file", type=Path, default=None, help="write the run folder path here")
     a = p.parse_args(argv)
     require_one_gpu()
     cfg = load_cfg(a.arm)
@@ -535,7 +537,7 @@ def main(argv: list[str] | None = None) -> int:
     frozen.verify_model(model_dir, M.sha_file_of(model_dir))
     cases, inputs = M.load_cases(cfg, root, ["R", "V"])
     inputs = {**inputs, M.sha_file_of(model_dir).name: frozen.sha256_file(M.sha_file_of(model_dir))}
-    train_job(
+    folder, _, _ = train_job(
         cfg,
         root,
         a.arm,
@@ -549,6 +551,8 @@ def main(argv: list[str] | None = None) -> int:
         inputs=inputs,
         report_to=[] if a.no_wandb else list(cfg.get("tracking.report_to")),
     )
+    if a.out_file:
+        a.out_file.write_text(str(folder) + "\n", encoding="utf-8")
     return 0
 
 

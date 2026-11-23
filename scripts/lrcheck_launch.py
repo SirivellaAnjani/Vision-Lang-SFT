@@ -17,21 +17,29 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 from vlsft.train import load_cfg, lr_tag
 
 
-def new_folder(runs_dir: Path, before: set[str], prefix: str) -> Path:
-    made = sorted(
-        p for p in runs_dir.iterdir() if p.name not in before and p.name.startswith(prefix)
-    )
-    if len(made) != 1:
-        raise SystemExit(f"expected one new {prefix}* folder in {runs_dir}, found {made}")
-    return made[0]
+def run_job(cmd: list[str], what: str) -> Path | None:
+    """Run one job in its own process; it writes its run folder to a private temp file
+    (/tmp is container-local, never /data), so parallel launchers can't confuse folders."""
+    fd, tmp = tempfile.mkstemp(prefix="lrcheck-", suffix=".txt")
+    os.close(fd)
+    out = Path(tmp)
+    try:
+        print(f"=== {time.strftime('%H:%M:%S')} {what}: {' '.join(cmd)}", flush=True)
+        if subprocess.run([*cmd, "--out-file", str(out)]).returncode:
+            return None
+        return Path(out.read_text(encoding="utf-8").strip())
+    finally:
+        out.unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -47,11 +55,9 @@ def main(argv: list[str] | None = None) -> int:
     seed = a.seed if a.seed is not None else cfg.get("seeds.pilot")[1]
     lrs = a.lrs or cfg.get("lrcheck.grid")
     root = a.server_root or Path(cfg.get("paths.server_root"))
-    runs_dir = root / "runs"
     done = []
     for lr in lrs:
         variant = lr_tag(lr) + ("-const" if a.sched == "constant" else "")
-        before = {q.name for q in runs_dir.iterdir()}
         cmd = [
             sys.executable,
             "-m",
@@ -69,18 +75,15 @@ def main(argv: list[str] | None = None) -> int:
         ]
         cmd += ["--server-root", str(root)] if a.server_root else []
         cmd += ["--no-wandb"] if a.no_wandb else []
-        print(f"=== {time.strftime('%H:%M:%S')} train: {' '.join(cmd)}", flush=True)
-        if subprocess.run(cmd).returncode:
+        train = run_job(cmd, "train")
+        if train is None:
             print(f"training failed at LR {lr}; stopping", flush=True)
             return 1
-        train = new_folder(runs_dir, before, f"pilot-train-{a.arm}-s{seed}-{variant}-")
-        before = {q.name for q in runs_dir.iterdir()}
         cmd = [sys.executable, "-m", "vlsft.nll", "--train-run", str(train), "--slice", "V"]
-        print(f"=== {time.strftime('%H:%M:%S')} F5: {' '.join(cmd)}", flush=True)
-        if subprocess.run(cmd).returncode:
+        nll_run = run_job(cmd, "F5")
+        if nll_run is None:
             print(f"F5 failed for {train.name}; stopping", flush=True)
             return 1
-        nll_run = new_folder(runs_dir, before, f"pilot-nll-{a.arm}-s{seed}-")
         done.append({"lr": lr, "train_run": train.name, "nll_run": nll_run.name})
         print(json.dumps(done[-1]), flush=True)
     print("LR check runs done:\n" + json.dumps(done, indent=2), flush=True)

@@ -21,7 +21,7 @@ import json
 import logging
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -43,7 +43,7 @@ def autocast(device: str, enabled: bool) -> Any:
 def per_case_nll(
     model: Any,
     proc: Any,
-    rows: Sequence[Mapping[str, Any]],
+    rows: Iterable[Mapping[str, Any]],
     device: str,
     *,
     amp: bool = True,
@@ -95,51 +95,57 @@ def checkpoints(train_folder: Path) -> list[Path]:
     return found
 
 
-def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="python -m vlsft.nll", description=__doc__.splitlines()[0])
-    p.add_argument("--train-run", type=Path, required=True, help="runs/<train run ID> folder")
-    p.add_argument("--slice", default="V", choices=("V", "R", "T10", "T20"))
-    p.add_argument("--steps", type=int, nargs="*", help="checkpoint steps (default: all + 0)")
-    p.add_argument("--no-step0", action="store_true", help="skip the base-model reference")
-    a = p.parse_args(argv)
+def nll_job(
+    cfg: Any,
+    root: Path,
+    *,
+    arm: str,
+    seed: int,
+    train_meta: Mapping[str, Any],
+    train_run: Path,
+    model_dir: Path,
+    cases: Sequence[Any],
+    slice_: str,
+    inputs: Mapping[str, str],
+    steps: Sequence[int] | None = None,
+    step0: bool = True,
+    device: str = "cuda",
+    dtype: Any = None,
+) -> Path:
+    """One F5 job: per-case NLL at step 0 (base) and at each checkpoint, in its own folder."""
     import torch
 
-    from vlsft.train import job_config, require_one_gpu
-
-    require_one_gpu()
-    cfg, root, arm, seed, train_meta = job_config(a.train_run)
-    model_dir = root / "models" / M.MODEL_NAME
-    cases, inputs = M.load_cases(cfg, root, [a.slice])
-    rows = M.make_rows(cases[a.slice], arm)
-    amp = True  # matches the Trainer's eval forward (bf16 autocast); P4 checks the two agree
+    dtype = dtype or torch.bfloat16
+    amp = True  # matches the Trainer's eval forward (bf16 autocast; generation_autocast_choice.md)
+    tag = train_meta.get("variant")
     run_id = runs.build_run_id(
         phase=train_meta["phase"],
         stage="nll",
         arm=arm,
         seed=seed,
-        variant=f"{a.slice}",
+        variant=f"{slice_}-{tag}" if tag else slice_,
         cfg6=cfg.cfg6(),
     )
     folder = runs.create_job_folder(root / "runs", run_id)
     handler = manifest.setup_job_logging(folder)
-    manifest.write_manifest(
-        folder,
-        cfg,
-        run_id=run_id,
-        repo=REPO,
-        run_seed=seed,
-        inputs_sha256=inputs,
-        determinism="set_seed only (D-071)",
-        parent_run=a.train_run.name,
-        checkpoint="all" if not a.steps else ",".join(map(str, a.steps)),
-    )
-    summary: dict[str, Any] = {"slice": a.slice, "n_cases": len(rows), "autocast_bf16": amp}
+    summary: dict[str, Any] = {"slice": slice_, "n_cases": len(cases), "autocast_bf16": amp}
     try:
+        manifest.write_manifest(
+            folder,
+            cfg,
+            run_id=run_id,
+            repo=REPO,
+            run_seed=seed,
+            inputs_sha256=inputs,
+            determinism="set_seed only (D-071)",
+            parent_run=train_run.name,
+            checkpoint="all" if not steps else ",".join(map(str, steps)),
+        )
         proc = M.load_processor(model_dir, cfg)
-        ckpts = checkpoints(a.train_run)
-        if a.steps:
-            ckpts = [c for c in ckpts if int(c.name.split("-")[1]) in set(a.steps)]
-        todo: list[tuple[int, Path | None]] = [] if a.no_step0 else [(0, None)]
+        ckpts = checkpoints(train_run)
+        if steps:
+            ckpts = [c for c in ckpts if int(c.name.split("-")[1]) in set(steps)]
+        todo: list[tuple[int, Path | None]] = [(0, None)] if step0 else []
         todo += [(int(c.name.split("-")[1]), c) for c in ckpts]
         with (folder / "nll.csv").open("x", encoding="utf-8", newline="") as fh:
             w = csv.writer(fh, lineterminator="\n")
@@ -147,30 +153,24 @@ def main(argv: list[str] | None = None) -> int:
             for step, ckpt in todo:
                 t0 = time.perf_counter()
                 if ckpt is None:
-                    model = M.load_model(model_dir, torch.bfloat16, "cuda")
+                    model = M.load_model(model_dir, dtype, device)
                     if cfg.get("merger.train"):
                         M.cast_merger_fp32(model)  # the P4b reference for A1 (D-093)
                     model.eval()
                 else:
-                    model, _ = M.load_trained(model_dir, ckpt, cfg, torch.bfloat16, "cuda")
-                pairs = per_case_nll(model, proc, rows, "cuda", amp=amp)
-                for c, (nll, tok) in zip(cases[a.slice], pairs, strict=True):
-                    w.writerow([step, c.uid, repr(nll), tok])
+                    model, _ = M.load_trained(model_dir, ckpt, cfg, dtype, device)
+                pairs = per_case_nll(model, proc, M.iter_rows(cases, arm), device, amp=amp)
+                for c, (x, tok) in zip(cases, pairs, strict=True):
+                    w.writerow([step, c.uid, repr(x), tok])
                 fh.flush()
                 summary[f"loss_step{step}"] = token_loss(pairs)
-                log.info(
-                    "step %d: token loss %.6f (%.0f s)",
-                    step,
-                    token_loss(pairs),
-                    time.perf_counter() - t0,
-                )
-                print(
-                    f"step {step}: token-averaged {a.slice} loss {token_loss(pairs):.6f}",
-                    flush=True,
-                )
+                msg = f"step {step}: token-averaged {slice_} loss {token_loss(pairs):.6f}"
+                log.info("%s (%.0f s)", msg, time.perf_counter() - t0)
+                print(msg, flush=True)
                 del model
                 gc.collect()
-                torch.cuda.empty_cache()
+                if device == "cuda":
+                    torch.cuda.empty_cache()
         (folder / "nll_summary.json").write_text(json.dumps(summary, indent=2) + "\n", "utf-8")
         runs.set_status(folder, runs.DONE)
     except BaseException as e:
@@ -180,6 +180,38 @@ def main(argv: list[str] | None = None) -> int:
         manifest.finalize_manifest(folder, cfg)
         logging.getLogger().removeHandler(handler)
         handler.close()
+    return folder
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="python -m vlsft.nll", description=__doc__.splitlines()[0])
+    p.add_argument("--train-run", type=Path, required=True, help="runs/<train run ID> folder")
+    p.add_argument("--slice", default="V", choices=("V", "R", "T10", "T20"))
+    p.add_argument("--steps", type=int, nargs="*", help="checkpoint steps (default: all + 0)")
+    p.add_argument("--no-step0", action="store_true", help="skip the base-model reference")
+    p.add_argument("--out-file", type=Path, default=None, help="write the job folder path here")
+    a = p.parse_args(argv)
+    from vlsft.train import job_config, require_one_gpu
+
+    require_one_gpu()
+    cfg, root, arm, seed, train_meta = job_config(a.train_run)
+    cases, inputs = M.load_cases(cfg, root, [a.slice])
+    folder = nll_job(
+        cfg,
+        root,
+        arm=arm,
+        seed=seed,
+        train_meta=train_meta,
+        train_run=a.train_run,
+        model_dir=root / "models" / M.MODEL_NAME,
+        cases=cases[a.slice],
+        slice_=a.slice,
+        inputs=inputs,
+        steps=a.steps,
+        step0=not a.no_step0,
+    )
+    if a.out_file:
+        a.out_file.write_text(str(folder) + "\n", encoding="utf-8")
     print(f"nll job {folder}", flush=True)
     return 0
 

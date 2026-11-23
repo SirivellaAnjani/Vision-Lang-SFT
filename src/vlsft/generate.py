@@ -17,7 +17,7 @@ import json
 import logging
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -62,7 +62,7 @@ def render(proc: Any, row: Mapping[str, Any]) -> str:
 def generate(
     model: Any,
     proc: Any,
-    rows: Sequence[Mapping[str, Any]],
+    rows: Iterable[Mapping[str, Any]],
     device: str,
     dec: Mapping[str, Any],
     *,
@@ -177,7 +177,7 @@ def gen_job(
         )
         dec = decoding(cfg)
         amp = bool(cfg.get("generation.autocast_bf16"))
-        outs = generate(model, proc, M.make_rows(cases, arm, condition), device, dec, amp=amp)
+        outs = generate(model, proc, M.iter_rows(cases, arm, condition), device, dec, amp=amp)
         rows = generation_rows(
             run_id=run_id,
             parent_run=parent_run,

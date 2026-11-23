@@ -96,7 +96,11 @@ def test_english_proxy() -> None:
 @pytest.fixture
 def cases(tmp_path: Path) -> list[cohort.Case]:
     rows = [
-        synth.row(uid, f"Finding {uid}: heart size normal, lungs clear.", f"Impression {uid}.")
+        synth.row(
+            uid,
+            f"Finding {uid}: heart size normal, lungs clear.",
+            f"No acute disease {uid}." if uid % 2 == 0 else f"Impression {uid}.",
+        )
         for uid in range(1, 13)
     ]
     sums = synth.write_shards(rows, tmp_path / "shards")
@@ -292,3 +296,173 @@ def test_per_case_nll_matches_the_trainer_eval_loss_form(tmp_path, hf_assets, ca
     assert all(t > 0 and x > 0 for x, t in pairs)
     ev = trainer.evaluate()["eval_loss"]
     assert nll.batch_mean_loss(pairs, cfg.get("train.eval_batch")) == pytest.approx(ev, abs=1e-4)
+
+
+# ----- train_env: every job the user will paste, on the tiny model (CPU) -----
+
+
+def _check(tmp_path: Path, cfg: Any, tag: str, arm: str) -> pchecks.Check:
+    (tmp_path / "runs").mkdir(exist_ok=True)
+    return pchecks.Check(
+        cfg,
+        tmp_path,
+        tag=tag,
+        arm=arm,
+        seed=8000,
+        variant="tiny",
+        inputs={"synthetic": "0" * 64},
+        determinism="test",
+    )
+
+
+def _result(chk: pchecks.Check) -> dict:
+    from vlsft import runs
+
+    assert runs.read_status(chk.folder) == runs.DONE
+    return json.loads((chk.folder / f"{chk.tag}_result.json").read_text("utf-8"))
+
+
+@pytest.mark.train_env
+@pytest.mark.parametrize("arm", ["Bt", "A1"])
+def test_p1_runs_and_writes_schema_valid_generations(tmp_path, hf_assets, cases, arm):
+    torch = pytest.importorskip("torch")
+    cfg = tiny_cfg(arm)
+    chk = _check(tmp_path, cfg, "p1", arm)
+    chk.run(
+        lambda c: pchecks.p1_body(
+            c,
+            model_dir=hf_assets(conftest.TINY),
+            cases=cases[8:10],
+            arm=arm,
+            seed=8000,
+            root=tmp_path,
+            inputs={"synthetic": "0" * 64},
+            device="cpu",
+            dtype=torch.float32,
+        )
+    )
+    res = _result(chk)
+    assert res["criteria"]["system message present"]["verdict"] == "PASS"
+    gen = tmp_path / "runs" / res["info"]["gen_run"]
+    got = list(schema.read_generations(gen / "generations.jsonl"))
+    assert len(got) == 2 and all(g["parent_run"] == chk.run_id for g in got)
+    assert not (chk.folder / "log.txt").read_text("utf-8").count("finding: Finding")
+
+
+@pytest.mark.train_env
+@pytest.mark.parametrize("arm", ["Bt", "A1"])
+def test_p3_mask_audit_passes(tmp_path, hf_assets, cases, arm):
+    chk = _check(tmp_path, tiny_cfg(arm), "p3", arm)
+    ok = chk.run(
+        lambda c: pchecks.p3_body(
+            c,
+            model_dir=hf_assets(conftest.TINY),
+            slices={"R": cases[:8], "V": cases[8:10]},
+            arm=arm,
+        )
+    )
+    assert ok, _result(chk)
+    assert _result(chk)["info"]["n_rows"] == 10
+
+
+@pytest.mark.train_env
+@pytest.mark.parametrize("arm", ["Bt", "A1"])
+def test_p4_step0_checks_pass(tmp_path, hf_assets, cases, arm):
+    torch = pytest.importorskip("torch")
+    chk = _check(tmp_path, tiny_cfg(arm), "p4", arm)
+    ok = chk.run(
+        lambda c: pchecks.p4_body(
+            c,
+            model_dir=hf_assets(conftest.TINY),
+            r_cases=cases[:8],
+            v_cases=cases[8:10],
+            arm=arm,
+            seed=8000,
+            device="cpu",
+            dtype=torch.float32,
+            train_sum=True,
+        )
+    )
+    res = _result(chk)
+    assert ok, res
+    assert (
+        res["criteria"]["P4b |step-0 val loss - reference| < 1e-3 (all of V)"]["verdict"] == "PASS"
+    )
+    assert res["info"]["d044_base_train_sum"]["n_cases"] == 8
+
+
+@pytest.mark.train_env
+@pytest.mark.parametrize("check", ["p5", "p6"])
+@pytest.mark.parametrize("arm", ["Bt", "A1"])
+def test_p5_p6_run_end_to_end(tmp_path, hf_assets, cases, monkeypatch, check, arm):
+    torch = pytest.importorskip("torch")
+    for name, value in (("P5_N", 4), ("P5_STEPS", 2), ("P6_STEPS", 2), ("P6_N", 2)):
+        monkeypatch.setattr(pchecks, name, value)
+    (tmp_path / "runs").mkdir()
+    pchecks.run_p5_p6(
+        check,
+        tiny_cfg(arm),
+        tmp_path,
+        arm,
+        8000,
+        model_dir=hf_assets(conftest.TINY),
+        slices={"R": cases[:8], "V": cases[8:10]},
+        inputs={"synthetic": "0" * 64},
+        report_to=[],
+        warn_only=False,
+        device="cpu",
+        dtype=torch.float32,
+    )
+    (judge,) = (tmp_path / "runs").glob(f"pilot-{check}judge-*")
+    res = json.loads((judge / f"{check}judge_result.json").read_text("utf-8"))
+    assert res["overall"] in ("PASS", "FAIL")  # ran to the end; the tiny model can't overfit
+    if check == "p6":
+        crit = res["criteria"]
+        assert crit["2/2 identical greedy outputs after reload (batch 1)"]["verdict"] == "PASS"
+        assert crit["trained tensors equal after reload (bitwise, dtype)"]["verdict"] == "PASS"
+        assert crit["LoRA gets gradients; vision tower none"]["verdict"] == "PASS"
+    else:
+        assert len(res["info"]["case_ids"]) == 4
+
+
+@pytest.mark.train_env
+def test_nll_job_and_job_config_read_a_training_run(tmp_path, hf_assets, cases):
+    torch = pytest.importorskip("torch")
+    from vlsft.train import job_config
+
+    folder, _, _, _ = train_tiny(tmp_path, hf_assets, "A1", cases)
+    _cfg, root, arm, seed, meta = job_config(folder)
+    assert (root, arm, seed, meta["variant"]) == (tmp_path, "A1", 8000, "tiny")
+    out = nll.nll_job(
+        tiny_cfg("A1"),
+        tmp_path,
+        arm=arm,
+        seed=seed,
+        train_meta=meta,
+        train_run=folder,
+        model_dir=hf_assets(conftest.TINY),
+        cases=cases[8:10],
+        slice_="V",
+        inputs={"synthetic": "0" * 64},
+        device="cpu",
+        dtype=torch.float32,
+    )
+    lines = (out / "nll.csv").read_text("utf-8").splitlines()
+    assert lines[0] == "step,case_id,nll_sum,n_tokens"
+    assert sorted({int(x.split(",")[0]) for x in lines[1:]}) == [0, 2, 4]
+    assert len(lines) == 1 + 3 * 2
+    assert out.name.startswith("pilot-nll-A1-s8000-V-tiny-")
+
+
+def test_launcher_reads_the_folder_from_the_out_file(tmp_path) -> None:
+    import importlib.util
+    import sys
+
+    path = Path(__file__).resolve().parent.parent / "scripts" / "lrcheck_launch.py"
+    spec = importlib.util.spec_from_file_location("lrcheck_launch", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    target = tmp_path / "runs" / "pilot-train-Bt-s9000-lr1e-4-x"
+    code = f"import sys, pathlib; pathlib.Path(sys.argv[2]).write_text({str(target)!r})"
+    assert mod.run_job([sys.executable, "-c", code], "test") == target
+    assert mod.run_job([sys.executable, "-c", "raise SystemExit(3)"], "test") is None

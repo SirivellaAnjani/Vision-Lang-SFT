@@ -17,7 +17,7 @@ import copy
 import csv
 import io
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -105,6 +105,31 @@ def make_rows(
     ]
     prompts.check_rows(rows)
     return rows
+
+
+def iter_rows(
+    cases: Sequence[cohort.Case], arm: str, condition: str | None = None
+) -> Iterator[dict[str, Any]]:
+    """Rows one case at a time, so at most one decoded X-ray is held (a full-size frontal is
+    ~5 MB once PIL decodes it; ~2,000 kept rows would hold ~10 GB) [inferred arithmetic]."""
+    for c in cases:
+        yield make_rows([c], arm, condition)[0]
+
+
+class CaseDataset:
+    """The training/eval dataset: each fetch builds a fresh row from the case (image opened from
+    bytes then), so neither the main process nor a loader worker keeps decoded images."""
+
+    def __init__(self, cases: Sequence[cohort.Case], arm: str, condition: str | None = None):
+        self.cases, self.arm, self.condition = list(cases), arm, condition
+        make_rows(self.cases[:1], arm, condition)  # fail early on a prompt-rule break
+
+    def __len__(self) -> int:
+        return len(self.cases)
+
+    def __getitem__(self, i: int) -> dict[str, Any]:
+        r = make_rows([self.cases[i]], self.arm, self.condition)[0]
+        return {"prompt": r["prompt"], "completion": r["completion"], "images": r["images"]}
 
 
 class RowDataset:

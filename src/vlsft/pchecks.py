@@ -110,9 +110,10 @@ def is_english(text: str) -> bool:
     )
 
 
-def pick_p5_cases(cases: Sequence[Any], n: int = P5_N) -> list[Any]:
+def pick_p5_cases(cases: Sequence[Any], n: int | None = None) -> list[Any]:
     """D-093: 16 training cases with distinct findings and impressions, 8 normal + 8 abnormal,
     taken in uid order (a fixed, documented rule; no random draw)."""
+    n = P5_N if n is None else n
     seen_f: set[str] = set()
     seen_i: set[str] = set()
     picked = {True: [], False: []}
@@ -155,7 +156,7 @@ def p1_body(
 
     cfg = chk.cfg
     proc = M.load_processor(model_dir, cfg)
-    rows = M.make_rows(cases, arm)
+    rows = M.make_rows(cases[:1], arm)
     text = G.render(proc, rows[0])
     print(f"[p1] rendered prompt of case {cases[0].uid}:\n{text}", flush=True)  # not logged
     (chk.folder / "p1_rendered_prompt.txt").write_text(text, encoding="utf-8")
@@ -193,7 +194,7 @@ def p3_body(chk: Check, *, model_dir: Path, slices: Mapping[str, Sequence[Any]],
     pad_id = proc.tokenizer.convert_tokens_to_ids(M.IMAGE_PAD)
     bad, image_bad, longest, examples = [], [], (0, None), []
     for name, cases in slices.items():
-        for c, r in zip(cases, M.make_rows(cases, arm), strict=True):
+        for c, r in zip(cases, M.iter_rows(cases, arm), strict=True):
             batch = coll([M.RowDataset([r])[0]])
             ids, labels = batch["input_ids"][0], batch["labels"][0]
             sup = proc.tokenizer.decode(ids[labels != -100].tolist())
@@ -249,15 +250,14 @@ def p4_body(
     cfg = chk.cfg
     cuda = device == "cuda"
     proc = M.load_processor(model_dir, cfg)
-    v_rows = M.make_rows(v_cases, arm)
     base = M.load_model(model_dir, dtype, device)
     if cfg.get("merger.train"):
         M.cast_merger_fp32(base)  # D-093: A1's reference is the base with the merger in fp32
     base.eval()
     expected = M.expected_trainable(base, cfg)
-    ref = nll.per_case_nll(base, proc, v_rows, device, amp=cuda)
+    ref = nll.per_case_nll(base, proc, M.iter_rows(v_cases, arm), device, amp=cuda)
     if train_sum:  # D-044 (a): base summed loss over the training impressions
-        tr = nll.per_case_nll(base, proc, M.make_rows(r_cases, arm), device, amp=cuda)
+        tr = nll.per_case_nll(base, proc, M.iter_rows(r_cases, arm), device, amp=cuda)
         nats = sum(x for x, _ in tr)
         chk.result["info"]["d044_base_train_sum"] = {
             "nats": nats,
@@ -279,8 +279,8 @@ def p4_body(
             report_to=[],
             cuda=cuda,
         ),
-        train_dataset=M.RowDataset(M.make_rows(r_cases, arm)),
-        eval_dataset=M.RowDataset(v_rows),
+        train_dataset=M.CaseDataset(r_cases, arm),
+        eval_dataset=M.CaseDataset(v_cases, arm),
         processing_class=proc,
         peft_config=M.lora_config(cfg),
         merger_lr=cfg.get("merger.lr") if cfg.get("merger.train") else None,
@@ -304,7 +304,9 @@ def p4_body(
         True,
         {"wrappers": rep.n_wrappers, "merger_dtype": rep.merger_dtype},
     )
-    with_adapter = nll.per_case_nll(trainer.model, proc, v_rows, device, amp=cuda)
+    with_adapter = nll.per_case_nll(
+        trainer.model, proc, M.iter_rows(v_cases, arm), device, amp=cuda
+    )
     l_ref, l_ad = nll.token_loss(ref), nll.token_loss(with_adapter)
     gaps = [abs(a[0] / a[1] - b[0] / b[1]) for a, b in zip(with_adapter, ref, strict=True)]
     chk.crit(
@@ -643,7 +645,7 @@ def run_p5_p6(
         amp = bool(cfg.get("generation.autocast_bf16"))
         condition = "real" if M.arm_has_image(arm) else "no_image"
         before = G.generate(
-            model, proc, M.make_rows(gen_cases, arm, condition), device, dec, amp=amp
+            model, proc, M.iter_rows(gen_cases, arm, condition), device, dec, amp=amp
         )
         live = adapter_state(model)
         trainer.model = None
