@@ -71,3 +71,26 @@ def test_open_keys_are_missing_not_guessed(cfg) -> None:
     for key in ("split.final_scheme", "medoid.method"):
         with pytest.raises(MissingValueError):
             cfg.get(key)
+
+
+def test_check_m1_config_passes_and_records_every_key(cfg) -> None:
+    pytest.importorskip("PIL")
+    pytest.importorskip("sklearn")
+    from vlsft.m1_config import EXPECTED, check_m1_config
+
+    keys = check_m1_config(cfg)
+    assert set(keys) == set(EXPECTED)
+    assert set(EXPECTED) <= set(cfg.keys_read)  # D-094: P0 records what it read
+
+
+def test_check_m1_config_refuses_a_changed_value(cfg) -> None:
+    pytest.importorskip("PIL")
+    pytest.importorskip("sklearn")
+    from vlsft.m1_config import M1ConfigError, check_m1_config
+
+    class Changed:
+        def get(self, key):
+            return ["findings", "impression"] if key == "data.cohort.require" else cfg.get(key)
+
+    with pytest.raises(M1ConfigError, match=r"data.cohort.require"):
+        check_m1_config(Changed())

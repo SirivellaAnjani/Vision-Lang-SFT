@@ -75,47 +75,66 @@ def server(tmp_path: Path):
     return tmp_path, cfg
 
 
+def verdict_file(p0a: Path, path: Path, extra: str = "") -> Path:
+    """The team's verdicts: a header tying it to P0a's pair list, then one row per pair."""
+    import hashlib
+
+    from vlsft.data.near_dup import VERDICT_HEADER
+
+    sha = hashlib.sha256((p0a / "near_dup_pairs.csv").read_bytes()).hexdigest()
+    pairs = list(csv.DictReader((p0a / "near_dup_pairs.csv").open(encoding="utf-8")))
+    body = "".join(f"{q['uid_a']},{q['uid_b']},different\n" for q in pairs)
+    path.write_text(
+        VERDICT_HEADER + sha + "\nuid_a,uid_b,verdict\n" + body + extra, encoding="utf-8"
+    )
+    return path
+
+
+def p0a(root: Path, cfg, name: str) -> Path:
+    a = runs.create_job_folder(root / "runs", f"pilot-p0a-all-s42-cohort-20261123-000000-{name}")
+    PD.run_p0a(cfg, root, a)
+    runs.set_status(a, runs.DONE)
+    return a
+
+
 def test_p0a_then_p0b(server, tmp_path: Path) -> None:
     root, cfg = server
-    a = runs.create_job_folder(root / "runs", "pilot-p0a-A1-s42-cohort-20261123-000000-aaaaaa")
-    res = PD.run_p0a(cfg, root, a, "A1", tokenize=None)
+    a = runs.create_job_folder(root / "runs", "pilot-p0a-all-s42-cohort-20261123-000000-aaaaaa")
+    res = PD.run_p0a(cfg, root, a, tokenize=None)
     verdicts = {r.check: r.verdict for r in res}
     assert verdicts["P0a-source"] == "PASS" and verdicts["P0a-counts"] == "PASS"
     assert verdicts["P0a-stop-check"] == "PASS"
+    assert verdicts["P0a-calibration (report)"] == "NOT RUN"  # never a silent PASS (S4 MJ-3)
+    assert verdicts["P0a-spacy-tokenizer (report)"] == "NOT RUN"
     for name in (
         "cohort.csv",
+        "groups.csv",
         "funnel.json",
         "stop_check.json",
         "near_dup_pairs.csv",
+        "near_dup_summary.json",
         "near_dup_sheet.html",
         PD.THUMBS,
         PD.THUMB_UIDS,
         "ncc_max.csv",
+        PD.P0A_SUMS,
     ):
         assert (a / name).is_file(), name
+    funnel = json.loads((a / "funnel.json").read_text(encoding="utf-8"))
+    assert "findings_changed_by_whitespace" in funnel
+    assert "mesh_values_normal_or_indexing" in funnel
     runs.set_status(a, runs.DONE)
 
-    pairs = list(csv.DictReader((a / "near_dup_pairs.csv").open(encoding="utf-8")))
-    vf = tmp_path / "verdicts.csv"
-    vf.write_text(
-        "uid_a,uid_b,verdict\n" + "".join(f"{p['uid_a']},{p['uid_b']},different\n" for p in pairs),
-        encoding="utf-8",
-    )
-    b = runs.create_job_folder(root / "runs", "pilot-p0b-A1-s42-split-20261123-000100-bbbbbb")
-    res = PD.run_p0b(cfg, root, b, a, vf, "A1")
-    checks = {r.check for r in res}
-    assert {"P0b-split", "P0b-leaks", "P0b-monitor"} <= checks
-    for name in (
-        "split.csv",
-        "references.jsonl",
-        "near_dup_pairs.csv",
-        "split_attempts.jsonl",
-        "placement_log.csv",
-        "slice_table.csv",
-        "monitor_ids.csv",
-        *PD.P0A_CARRIED,
-    ):
-        assert (b / name).is_file(), name
+    vf = verdict_file(a, tmp_path / "verdicts.csv")
+    b = runs.create_job_folder(root / "runs", "pilot-p0b-all-s42-split-20261123-000100-bbbbbb")
+    res = PD.run_p0b(cfg, root, b, a, vf)
+    checks = {r.check: r.verdict for r in res}
+    assert checks["P0b-leaks"] == "PASS" and checks["P0b-monitor"] == "PASS"
+    assert checks["P0b-split"] in ("PASS", "FALLBACK (your sign-off)")  # never FAIL (S4 m-2)
+    from vlsft.frozen import PRESETS
+
+    for name in (*PRESETS["split"], "monitor_ids.csv"):
+        assert (b / name).is_file(), name  # everything the freeze preset copies exists
     split_rows = list(csv.DictReader((b / "split.csv").open(encoding="utf-8")))
     assert len(split_rows) == 700
     refs = [
@@ -126,31 +145,96 @@ def test_p0a_then_p0b(server, tmp_path: Path) -> None:
     ids = (b / "monitor_ids.csv").read_text(encoding="utf-8").split()[1:]
     v = {r["uid"] for r in split_rows if r["slice"] == "V"}
     assert len(ids) == 64 and set(ids) <= v
+    tol = json.loads((b / "split_tolerances.json").read_text(encoding="utf-8"))
+    assert set(tol) == {"T20", "T10", "V", "R"}
 
 
-def test_p0b_refuses_without_verdicts_or_a_done_parent(server, tmp_path: Path) -> None:
+def test_p0b_refusals(server, tmp_path: Path) -> None:
     root, cfg = server
-    a = runs.create_job_folder(root / "runs", "pilot-p0a-A1-s42-cohort-20261123-000000-cccccc")
-    PD.run_p0a(cfg, root, a, "A1")
-    b = runs.create_job_folder(root / "runs", "pilot-p0b-A1-s42-split-20261123-000100-dddddd")
+    a = runs.create_job_folder(root / "runs", "pilot-p0a-all-s42-cohort-20261123-000000-cccccc")
+    PD.run_p0a(cfg, root, a)
+    b = runs.create_job_folder(root / "runs", "pilot-p0b-all-s42-split-20261123-000100-dddddd")
     with pytest.raises(RuntimeError, match="not done"):
-        PD.run_p0b(cfg, root, b, a, tmp_path / "none.csv", "A1")
+        PD.run_p0b(cfg, root, b, a, tmp_path / "none.csv")
     runs.set_status(a, runs.DONE)
     from vlsft.data.near_dup import NearDupError
 
     with pytest.raises(NearDupError, match="missing"):
-        PD.run_p0b(cfg, root, b, a, tmp_path / "none.csv", "A1")
+        PD.run_p0b(cfg, root, b, a, tmp_path / "none.csv")
+    vf = verdict_file(a, tmp_path / "v.csv", extra="999998,999999,different\n")
+    with pytest.raises(NearDupError, match="not on the list"):
+        PD.run_p0b(cfg, root, b, a, vf)
+    # a P0a file changed after P0a wrote it (S4 m-4)
+    (a / "stop_check.json").write_text('{"passed": true}', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="changed since"):
+        PD.run_p0b(cfg, root, b, a, verdict_file(a, tmp_path / "v2.csv"))
 
 
-def test_p0a_stop_check_fails_and_p0b_refuses(server, tmp_path: Path) -> None:
+def test_p0b_refuses_a_different_cohort(server, tmp_path: Path) -> None:
+    import hashlib
+
     root, cfg = server
-    cfg._over["data.dedup.stop_component_share"] = 0.01  # the 28-case template group is > 1%
-    a = runs.create_job_folder(root / "runs", "pilot-p0a-A1-s42-cohort-20261123-000000-eeeeee")
-    res = PD.run_p0a(cfg, root, a, "A1")
-    assert {r.check: r.verdict for r in res}["P0a-stop-check"] == "FAIL"
+    a = p0a(root, cfg, "eeeeee")
+    cohort_csv = a / "cohort.csv"
+    text = cohort_csv.read_text(encoding="utf-8").replace(",1,", ",0,", 1)
+    cohort_csv.write_text(text, encoding="utf-8")
+    # keep the sums consistent so the cohort check, not the hash check, is what fires
+    sums = (a / PD.P0A_SUMS).read_text(encoding="utf-8").splitlines()
+    new = hashlib.sha256(cohort_csv.read_bytes()).hexdigest()
+    lines = [(new + "  cohort.csv" if s.endswith("cohort.csv") else s) + "\n" for s in sums]
+    (a / PD.P0A_SUMS).write_text("".join(lines), encoding="utf-8")
+    b = runs.create_job_folder(root / "runs", "pilot-p0b-all-s42-split-20261123-000100-ffffff")
+    with pytest.raises(RuntimeError, match="cohort differs"):
+        PD.run_p0b(cfg, root, b, a, verdict_file(a, tmp_path / "v.csv"))
+
+
+def test_p0a_count_and_stop_check_fails(server, tmp_path: Path, monkeypatch) -> None:
+    from vlsft import m1_config
+
+    root, cfg = server
+    cfg._over["data.cohort.expected_pairs"] = 3331
+    # The 28-case template group is > 1% of N: a stop at 1% (config and code moved together).
+    cfg._over["data.dedup.stop_component_share"] = 0.01
+    monkeypatch.setitem(m1_config.EXPECTED, "data.dedup.stop_component_share", 0.01)
+    a = runs.create_job_folder(root / "runs", "pilot-p0a-all-s42-cohort-20261123-000000-gggggg")
+    res = {r.check: r.verdict for r in PD.run_p0a(cfg, root, a)}
+    assert res["P0a-counts"] == "FAIL" and res["P0a-stop-check"] == "FAIL"
     runs.set_status(a, runs.DONE)
-    vf = tmp_path / "v.csv"
-    vf.write_text("uid_a,uid_b,verdict\n", encoding="utf-8")
-    b = runs.create_job_folder(root / "runs", "pilot-p0b-A1-s42-split-20261123-000100-ffffff")
+    b = runs.create_job_folder(root / "runs", "pilot-p0b-all-s42-split-20261123-000100-hhhhhh")
     with pytest.raises(RuntimeError, match="stop check"):
-        PD.run_p0b(cfg, root, b, a, vf, "A1")
+        PD.run_p0b(cfg, root, b, a, verdict_file(a, tmp_path / "v.csv"))
+
+
+def test_main_end_to_end_writes_the_manifest_and_status(tmp_path: Path) -> None:
+    """``main()``: argument checks first, the manifest, keys read, STATUS, exit code."""
+    import shutil
+
+    import yaml
+
+    rows = make_rows()
+    root = tmp_path / "server"
+    sums = synth.write_shards(rows, root / "data" / "open-i-test")
+    (root / "runs").mkdir()
+    configs = tmp_path / "configs"
+    shutil.copytree(CONFIGS, configs)
+    base = yaml.safe_load((configs / "base.yaml").read_text(encoding="utf-8"))
+    both = sum(1 for r in rows if r["findings"] and r["impression"])
+    base["data"]["source"]["local_dir"]["value"] = "data/open-i-test"
+    base["data"]["source"]["shard_sha256"]["value"] = sums
+    base["data"]["source"]["expected_rows"]["value"] = len(rows)
+    base["data"]["cohort"]["expected_pairs"] = both
+    base["data"]["cohort"]["expected_frontal"] = both
+    (configs / "base.yaml").write_text(yaml.safe_dump(base, sort_keys=False), encoding="utf-8")
+    with pytest.raises(SystemExit):  # p0b without --parent: refused before any folder exists
+        PD.main(["--stage", "p0b", "--server-root", str(root), "--configs", str(configs)])
+    assert list((root / "runs").iterdir()) == []
+    code = PD.main(
+        ["--stage", "p0a", "--server-root", str(root), "--configs", str(configs)],
+        tokenizer_factory=lambda: None,
+    )
+    (folder,) = list((root / "runs").iterdir())
+    assert folder.name.startswith("pilot-p0a-all-s42-cohort-")
+    assert code == 0 and runs.read_status(folder) == runs.DONE
+    keys = json.loads((folder / "keys_read.json").read_text(encoding="utf-8"))
+    assert "split.fold_map" in keys and "data.cohort.require" in keys  # S4 MJ-1
+    assert (folder / "p0_summary.txt").is_file() and (folder / "config.resolved.yaml").is_file()

@@ -99,3 +99,34 @@ def test_real_tokenizer_matches_blank_english() -> None:
     blank = spacy.blank("en")
     for s in ["5-mm nodule at T12-L1.", "No acute disease.", "Heart size normal; lungs clear."]:
         assert [t.text for t in nlp.tokenizer(s)] == [t.text for t in blank.tokenizer(s)]
+
+
+def test_verify_punkt_checks_zip_hash_and_extracted_files(tmp_path) -> None:
+    import hashlib
+    import zipfile
+
+    z = tmp_path / CM.PUNKT_ZIP
+    with zipfile.ZipFile(z, "w") as zf:
+        zf.writestr("punkt_tab/english/sentence_starters.txt", "a\n")
+    sha = hashlib.sha256(z.read_bytes()).hexdigest()
+    with zipfile.ZipFile(z) as zf:
+        zf.extractall(tmp_path / "tokenizers")
+    CM.verify_punkt(tmp_path, sha)
+    with pytest.raises(CM.CopyMeasureError, match="pinned"):
+        CM.verify_punkt(tmp_path, "0" * 64)
+    (tmp_path / "tokenizers" / "punkt_tab" / "english" / "sentence_starters.txt").write_text("b\n")
+    with pytest.raises(CM.CopyMeasureError, match="differs"):
+        CM.verify_punkt(tmp_path, sha)
+
+
+@pytest.mark.train_env
+def test_real_pipeline_on_iu_like_text(hf_assets) -> None:
+    """The fetched punkt_tab + en_core_web_sm: fixed sentence splits and tokens (S4 MJ-3)."""
+    pytest.importorskip("spacy")
+    pytest.importorskip("nltk")
+    tok = CM.trienes_tokenizer(hf_assets("nltk-punkt_tab-4f15a3d8"))
+    sents = tok("Heart size normal. Lungs are clear. A 5-mm nodule at T12-L1.")
+    assert len(sents) == 3
+    assert sents[0] == ["Heart", "size", "normal", "."]
+    toks, n = CM.tokens("A 5-mm nodule. No XXXX of effusion.", tok)
+    assert n == 2 and "xxxx" not in toks and "nodule" in toks

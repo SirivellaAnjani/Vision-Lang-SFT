@@ -25,10 +25,33 @@ from vlsft.vendor.summeval_fragments import Fragments
 Tokenize = Callable[[str], list[list[str]]]  # text -> sentences of tokens
 NGRAM_N = (1, 2)
 CALIBRATION_TARGETS = {"novel_1": 59.8, "novel_2": 86.8}  # Trienes et al. (D-040)
+# NLTK punkt_tab @ nltk_data 4f15a3d8: the sha256 in nltk_data's index.xml (D-174 §4.4).
+PUNKT_TAB_SHA256 = "e57f64187974277726a3417ca6f181ec5403676c717672eef6a748a7b20e0106"
+PUNKT_ZIP = "punkt_tab.zip"
 
 
 class CopyMeasureError(RuntimeError):
     """A required tokenizer file is missing (never downloaded at run time)."""
+
+
+def verify_punkt(root: Path, sha256: str = PUNKT_TAB_SHA256) -> None:
+    """The pinned ``punkt_tab.zip`` is present with its hash, and every extracted file under
+    ``root/tokenizers/`` equals the zip's copy (a changed or partial extraction raises)."""
+    import hashlib
+    import zipfile
+
+    zpath = root / PUNKT_ZIP
+    if not zpath.is_file():
+        raise CopyMeasureError(f"{zpath} is missing (fetch it with scripts/fetch_test_assets.py)")
+    if hashlib.sha256(zpath.read_bytes()).hexdigest() != sha256:
+        raise CopyMeasureError(f"{zpath} does not have the pinned sha256 {sha256}")
+    with zipfile.ZipFile(zpath) as z:
+        for name in z.namelist():
+            if name.endswith("/"):
+                continue
+            target = root / "tokenizers" / name
+            if not target.is_file() or target.read_bytes() != z.read(name):
+                raise CopyMeasureError(f"extracted file {target} differs from {zpath.name}")
 
 
 def trienes_tokenizer(punkt_dir: Path, model: str = "en_core_web_sm") -> Tokenize:
@@ -44,6 +67,7 @@ def trienes_tokenizer(punkt_dir: Path, model: str = "en_core_web_sm") -> Tokeniz
         raise CopyMeasureError(f"copy measures need spaCy and NLTK: {e}") from e
     if not (punkt_dir / "tokenizers" / "punkt_tab").is_dir():
         raise CopyMeasureError(f"punkt_tab not found under {punkt_dir} (install it; no downloads)")
+    verify_punkt(punkt_dir)
     nltk.data.path[:] = [str(punkt_dir)]
     try:
         nlp = spacy.load(model)

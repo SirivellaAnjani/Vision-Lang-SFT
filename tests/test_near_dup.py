@@ -69,15 +69,24 @@ def test_verdicts_required_for_every_listed_pair(tmp_path: Path) -> None:
     pairs = [
         {"uid_a": 1, "uid_b": 2, "ncc": 0.99, "phash_distance": 0, "candidate": True, "verdict": ""}
     ]
+    h = "ab" * 32
+    head = N.VERDICT_HEADER + h + "\n"
     with pytest.raises(N.NearDupError, match="missing"):
-        N.apply_verdicts(pairs, tmp_path / "none.csv")
+        N.apply_verdicts(pairs, tmp_path / "none.csv", h)
     vf = tmp_path / "v.csv"
-    vf.write_text("uid_a,uid_b,verdict\n2,1,different\n", encoding="utf-8")
-    out = N.apply_verdicts(pairs, vf)
+    vf.write_text(head + "uid_a,uid_b,verdict\n2,1,different\n", encoding="utf-8")
+    out = N.apply_verdicts(pairs, vf, h)
     assert out[0]["verdict"] == "different"
-    vf.write_text("uid_a,uid_b,verdict\n1,2,maybe\n", encoding="utf-8")
+    with pytest.raises(N.NearDupError, match="another pair list"):
+        N.apply_verdicts(pairs, vf, "cd" * 32)
+    vf.write_text(head + "uid_a,uid_b,verdict\n1,2,maybe\n", encoding="utf-8")
     with pytest.raises(N.NearDupError, match="not in"):
-        N.apply_verdicts(pairs, vf)
+        N.apply_verdicts(pairs, vf, h)
+    vf.write_text(
+        head + "uid_a,uid_b,verdict\n1,2,same_acquisition\n5,6,different\n", encoding="utf-8"
+    )
+    with pytest.raises(N.NearDupError, match="not on the list"):
+        N.apply_verdicts(pairs, vf, h)
 
 
 def test_donor_rule_ignores_verdicts_but_respects_the_alarm() -> None:
@@ -98,3 +107,25 @@ def test_pairs_round_trip_and_sheet(tmp_path: Path) -> None:
     N.write_sheet(tmp_path / "s.html", pairs, {1: img(1), 2: img(2)})
     text = (tmp_path / "s.html").read_text(encoding="utf-8")
     assert "data:image/png;base64," in text and "0.9900" in text
+
+
+def test_sheet_refuses_too_many_pairs(tmp_path: Path) -> None:
+    pairs = [
+        {
+            "uid_a": i,
+            "uid_b": i + 1,
+            "ncc": 0.99,
+            "phash_distance": 0,
+            "candidate": True,
+            "verdict": "",
+        }
+        for i in range(N.MAX_SHEET_PAIRS + 1)
+    ]
+    with pytest.raises(N.NearDupError, match="ask the user"):
+        N.write_sheet(tmp_path / "s.html", pairs, {})
+
+
+def test_summary_records_the_alarm() -> None:
+    a = N.audit([1, 2, 3], N.thumbs([img(1), img(1), img(2)]), None)
+    s = N.summary(a, 0.98)
+    assert s["alarm"] is True and s["n_candidates"] == 1 and s["n_images"] == 3

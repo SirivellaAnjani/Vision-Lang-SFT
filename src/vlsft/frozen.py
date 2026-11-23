@@ -124,6 +124,26 @@ def verify_model(model_dir: Path, sha_file: Path) -> None:
         raise HashMismatchError(f"{model_dir}: differs from {sha_file.name} in {bad}")
 
 
+# File lists per frozen input (M1 spec S11; S4 review m-3), so nothing is typed by hand.
+PRESETS = {
+    "split": (
+        "split.csv",
+        "references.jsonl",
+        "near_dup_pairs.csv",
+        "near_dup_summary.json",
+        "thumbs64.npy",
+        "thumbs64_uids.txt",
+        "split_attempts.jsonl",
+        "split_tolerances.json",
+        "placement_log.csv",
+        "slice_table.csv",
+        "funnel.json",
+        "stop_check.json",
+    ),
+    "monitor_ids": ("monitor_ids.csv",),
+}
+
+
 def main(argv: list[str] | None = None) -> int:
     """``python -m vlsft.frozen freeze --run R --name N --version V --processed P FILE...``.
 
@@ -138,7 +158,8 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--name", required=True)
     f.add_argument("--version", type=int, required=True)
     f.add_argument("--processed", type=Path, required=True, help="data/processed root")
-    f.add_argument("files", nargs="+", help="paths relative to the run folder")
+    f.add_argument("files", nargs="*", help="paths relative to the run folder")
+    f.add_argument("--preset", choices=sorted(PRESETS), help="the file list for a known input")
     c = sub.add_parser("check", help="re-hash a frozen folder against a pin")
     c.add_argument("--processed", type=Path, required=True)
     c.add_argument("--name", required=True)
@@ -146,9 +167,15 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--sha256", required=True)
     args = parser.parse_args(argv)
     if args.cmd == "freeze":
+        status = (args.run / "STATUS").read_text(encoding="utf-8").strip()
+        if status != "done":
+            parser.error(f"run {args.run.name} has STATUS {status!r}; only a done run is frozen")
+        files = list(args.files) + list(PRESETS.get(args.preset, ()))
+        if not files:
+            parser.error("give --preset or the files to freeze")
         folder, pin = freeze(
             run_folder=args.run,
-            files=args.files,
+            files=files,
             processed_root=args.processed,
             name=args.name,
             version=args.version,

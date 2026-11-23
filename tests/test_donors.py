@@ -99,3 +99,38 @@ def test_donor_map_csv() -> None:
     lines = text.strip().split("\n")
     assert lines[0].split(",") == list(D.DONOR_FIELDS)
     assert len(lines) == 7 and all(",7001,opposite_label," in line for line in lines[1:])
+
+
+def split_rows(n: int = 60):
+    rows = []
+    for i in range(n):
+        rows.append(
+            {
+                "uid": str(1 + i),
+                "slice": "V" if i % 2 == 0 else ("T20" if i % 4 == 1 else "R"),
+                "label_normal": "1" if i % 3 else "0",
+                "group_id": str(1 + i),
+                "frontal_bytes_sha256": f"b{i}",
+                "frontal_pixel_sha256": f"p{i}",
+            }
+        )
+    return rows
+
+
+def test_p2_plumbing_map_uses_v_only() -> None:
+    rows = split_rows()
+    v = {int(r["uid"]) for r in rows if r["slice"] == "V"}
+    m = D.p2_plumbing_map(rows, np.random.default_rng(7001))
+    assert {p.recipient for p in m.pairs} == v
+    assert {p.donor for p in m.pairs} <= v
+    assert m.pass_name == "opposite_label"
+
+
+def test_soft_rule_swap_repair_is_reached_and_reported() -> None:
+    # a same-label stratum where one group holds half the cases: random draws rarely avoid it
+    group_of = {100 + i: 100 for i in range(10)}
+    xs = items(20, 0, group_of=group_of)
+    m = D.same_label_pass(xs, np.random.default_rng(1), max_tries=1)
+    assert m.repaired["normal<-normal"] is True
+    assert all(p.recipient != p.donor for p in m.pairs)
+    assert sum(not p.soft_ok for p in m.pairs) <= 2

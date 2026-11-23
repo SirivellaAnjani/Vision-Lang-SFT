@@ -1,12 +1,13 @@
 # Plan §5.1 v6.4 box (D-144) and §9 item 5. This repo holds code, configs, tests, docs and lock files only.
 
-# Server folders (outputs never go inside code/)
-data/
-models/
-runs/
-analysis/
-scratch/
-results/
+# Server folders (outputs never go inside code/). Anchored to the repo root, so source folders
+# with the same names (src/vlsft/data/) are not ignored (M1 S4 review C-1).
+/data/
+/models/
+/runs/
+/analysis/
+/scratch/
+/results/
 checkpoints/
 wandb/
 

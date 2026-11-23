@@ -51,7 +51,11 @@ def test_split_passes_and_keeps_groups_whole() -> None:
     r = S.make_split(cases, g)
     # At n = 400 the D-099 bands are under one case wide for V and T10, so re-draws are expected;
     # the real cohort (N ≈ 3,193) is what the bands were simulated on (D-099 context).
-    assert 1 <= len(r.attempts) <= 11 and r.seed == r.attempts[-1].seed if r.passed else True
+    assert 1 <= len(r.attempts) <= 11
+    if r.passed:
+        assert r.seed == r.attempts[-1].seed  # the first passing draw is kept
+    else:
+        assert len(r.attempts) == 11  # all 11 draws tried before the fallback
     big_slices = {s for u, s in zip(r.uids, r.slices, strict=True) if g[u] == 1000}
     assert len(big_slices) == 1
     counts = {s: r.slices.count(s) for s in S.SLICES}
@@ -198,3 +202,26 @@ def test_placement_log_and_slice_table() -> None:
     ]
     t = {r["slice"]: r for r in S.slice_table(rows)}
     assert t["V"]["n"] == 12 and t["V"]["ge10_share"] == 1.0 and t["R"]["multi_share"] == 0.0
+
+
+def test_make_split_raises_when_groups_miss_a_shared_image() -> None:
+    # two cases share an image hash but sit in different groups: a bug upstream must not pass
+    cases, g = cohort()
+    a, b = cases[100], cases[101]
+    cases[101] = C(b.uid, b.label_normal, a.frontal_bytes_sha256, b.frontal_pixel_sha256)
+    with pytest.raises(S.SplitError, match="image hash"):
+        for _ in range(5):  # the two may land together by chance; try a few seeds
+            S.make_split(cases, g, seed0=42 + 1000 * _, max_redraws=0)
+
+
+def test_numpy_bools_print_as_0_1() -> None:
+    rows = [row(1, label_normal=np.bool_(True), big_group=np.bool_(False))]
+    line = S.split_csv_text(rows).split("\n")[1]
+    assert "True" not in line and "False" not in line
+
+
+def test_realistic_cohort_passes_d099() -> None:
+    """N = 3,000 with a few template groups: the D-099 bands should pass within the 11 draws."""
+    cases, g = cohort(n=3000, big=45)
+    r = S.make_split(cases, g)
+    assert r.passed

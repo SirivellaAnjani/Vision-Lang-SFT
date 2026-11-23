@@ -17,27 +17,32 @@ pytestmark = pytest.mark.train_env
 PAD_ID = 151655  # <|image_pad|>
 IM_END_ID = 151645
 NEWLINE_ID = 198
-MIN_PIXELS = 3136  # D-083
-MAX_PIXELS = 401408  # D-083: 512 * 28 * 28
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def processor(request):
     pytest.importorskip("torch")
     transformers = pytest.importorskip("transformers")
     import conftest
+    from vlsft.config import load_config
 
+    cfg = load_config(
+        conftest.CONFIGS / "base.yaml",
+        conftest.CONFIGS / "arms" / "A1.yaml",
+        stage="pilot",
+        pilot=True,
+    )
     path = str(request.getfixturevalue("hf_assets")(conftest.TINY))
     proc = transformers.AutoProcessor.from_pretrained(path)
     proc.image_processor = transformers.Qwen2VLImageProcessor.from_pretrained(
-        path, min_pixels=MIN_PIXELS, max_pixels=MAX_PIXELS
-    )
+        path, min_pixels=cfg.get("processor.min_pixels"), max_pixels=cfg.get("processor.max_pixels")
+    )  # D-083; the slow class (D-084)
     assert type(proc.image_processor).__name__ == "Qwen2VLImageProcessor"  # slow (D-084)
     assert type(proc.tokenizer).__name__ == "Qwen2TokenizerFast"
     return proc
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def collator(processor):
     from trl.trainer.sft_trainer import DataCollatorForVisionLanguageModeling
 

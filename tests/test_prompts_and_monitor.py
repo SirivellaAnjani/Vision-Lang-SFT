@@ -85,6 +85,8 @@ def test_flags_are_counted_not_raised() -> None:
     f = P.Flags()
     build("no_image", findings="IMPRESSION: No acute disease. Lungs clear.", flags=f)
     assert f.impression_in_prompt == 1 and f.impression_header_in_findings == 1
+    build("no_image", findings="no acute disease. Lungs clear.", flags=f)  # case differs
+    assert f.impression_in_prompt == 1
 
 
 def test_xxxx_and_case_are_kept() -> None:

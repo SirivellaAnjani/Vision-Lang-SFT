@@ -53,9 +53,9 @@ data:
         data/train-00004-of-00005-208b7d689f1c7b70.parquet: 86ffa191e612e3c7b250f9ce2e15e5f0d0d32d34dbef85822ad549c1606ebf7b
 
   # M1 (spec planning/specs/M1.md v1.0 §3; D-174)
+  views: {value: frontal_only, status: candidate, source: "register #6 (pinned D-094); TA Q10", proposed_by: ours, decides: user, needed_by: P0}
   cohort:
     require: {value: [findings, impression, img_frontal], status: candidate, source: "register #5 (single candidate, pinned D-094); research/01_dataset.md §3", proposed_by: ours, decides: user, needed_by: P0}
-    views: {value: frontal_only, status: candidate, source: "register #6 (pinned D-094); TA Q10", proposed_by: ours, decides: user, needed_by: P0}
     expected_pairs: 3331
     expected_frontal: 3193
   xxxx:
@@ -193,6 +193,8 @@ near_dup:
   donor_rule_reads: {value: candidate_list_whatever_verdict, status: decided, decision: D-174, source: "D-174 §4.10", proposed_by: ours, decides: user, needed_by: main test donor maps}
   verdicts_file: configs/near_duplicate_verdicts-v1.csv
 split:
+  method: {value: sgkf_seeded_map, status: decided, decision: D-099, source: "D-089, D-099 consequences (SGKF)", proposed_by: ours, decides: user, needed_by: P0}
+  n_folds: {value: 10, status: candidate, source: "register #8 (candidate [Claude])", proposed_by: Claude, decides: user, needed_by: P0}
   slices: {value: {T20: 0.20, T10: 0.10, V: 0.10, R: 0.60}, status: decided, decision: D-089, source: "D-024 procedure; research/11_validation_pilot_spread.md §5.2; D-089", proposed_by: ours, decides: user, needed_by: P0}
   fold_map: {value: {T20: [0, 1], T10: [2], V: [3], R: [4, 5, 6, 7, 8, 9]}, status: candidate, source: "register #8 (candidate [Claude]); 10 folds, then the seeded permutation", proposed_by: Claude, decides: user, needed_by: P0}
   size_tolerance_rel: {value: 0.02, status: decided, decision: D-099, source: "D-099", proposed_by: ours, decides: user, needed_by: P0}
@@ -211,6 +213,7 @@ donors:
   passes: {value: [opposite_label, same_label], status: decided, decision: D-039, source: "D-039 (dealt; derangement)", proposed_by: ours, decides: user, needed_by: main test donor maps}
   pool: {value: frozen_test_set, status: decided, decision: D-039, source: "D-039; test set per split.final_scheme", proposed_by: ours, decides: user, needed_by: main test donor maps}
   soft_rules: {value: [same_dup_group, near_dup_candidate], status: decided, decision: D-039, source: "D-039, D-105", proposed_by: ours, decides: user, needed_by: main test donor maps}
+  cap: {value: ceil_recipients_over_donors, status: decided, decision: D-039, source: "D-039 (expected 2; reported if 3)", proposed_by: ours, decides: user, needed_by: main test donor maps}
   max_tries: 1000
 copy:
   ngram_n: {value: [1, 2], status: decided, decision: D-040, source: "D-040", proposed_by: ours, decides: user, needed_by: P6}

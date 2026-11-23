@@ -218,3 +218,37 @@ def donor_map_csv(m: DonorMap, seed: int, use: str) -> str:
             ]
         )
     return buf.getvalue()
+
+
+def items_from_split(rows: Sequence[dict[str, str]], slices: Collection[str]) -> list[Item]:
+    """Donor items for the cases of ``slices``, from ``split.csv`` rows (frontal hashes only:
+    the donor image is the frontal)."""
+    out = []
+    for r in rows:
+        if r["slice"] not in slices:
+            continue
+        out.append(
+            Item(
+                uid=int(r["uid"]),
+                label_normal=r["label_normal"] in ("1", "True", "true", True),
+                group_id=int(r["group_id"]),
+                image_keys=frozenset({r["frontal_bytes_sha256"], r["frontal_pixel_sha256"]}),
+            )
+        )
+    return sorted(out, key=lambda x: x.uid)
+
+
+def p2_plumbing_map(
+    split_rows: Sequence[dict[str, str]],
+    rng: np.random.Generator,
+    barred: Collection[tuple[int, int]] = (),
+) -> DonorMap:
+    """P2's "text + donor image" input: the opposite-label pass on V only (spec R6, D-174 §4.3).
+
+    Use ``seeds.stream(cfg, "donor_map", "p2_plumbing")``; rows are "plumbing, not a result".
+    Never reads a T slice.
+    """
+    items = items_from_split(split_rows, {"V"})
+    if not items:
+        raise DonorError("no V cases in split.csv")
+    return opposite_label_pass(items, rng, barred)

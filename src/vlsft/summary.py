@@ -14,6 +14,10 @@ from vlsft.config import Config
 PASS = "PASS"
 PROVISIONAL = "PASS (provisional threshold)"
 FAIL = "FAIL"
+# M1 (S4 review m-2, MJ-3): verdicts that don't fail the run but must not read as PASS.
+NOT_RUN = "NOT RUN"  # a report that could not run (e.g. a missing tokenizer)
+FALLBACK = "FALLBACK (your sign-off)"  # D-089 item 4: no draw passed; least deviation kept
+VERDICTS = (PASS, PROVISIONAL, FAIL, NOT_RUN, FALLBACK)
 
 
 @dataclass(frozen=True)
@@ -40,7 +44,7 @@ def render_summary(run_id: str, results: Sequence[CheckResult]) -> str:
         raise ValueError("no check results to summarise")
     lines = ["=== P-check summary ==="]
     for r in results:
-        if r.verdict not in (PASS, PROVISIONAL, FAIL):
+        if r.verdict not in VERDICTS:
             raise ValueError(f"bad verdict {r.verdict!r}")
         lines.append(f"{r.check} {r.arm} {r.verdict}" + (f" | {r.detail}" if r.detail else ""))
     lines.append(f"run: {run_id}")

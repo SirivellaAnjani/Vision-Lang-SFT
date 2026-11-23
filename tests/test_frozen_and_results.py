@@ -187,6 +187,7 @@ def test_freeze_command_line(tmp_path, capsys) -> None:
     run = tmp_path / "runs" / "pilot-prep-A1-s42-p0b-20261123-000000-abcdef"
     run.mkdir(parents=True)
     (run / "split.csv").write_text("uid\n1\n", encoding="utf-8")
+    (run / "STATUS").write_text("done\n", encoding="utf-8")
     processed = tmp_path / "processed"
     processed.mkdir()
     args = ["freeze", "--run", str(run), "--name", "split", "--version", "1"]

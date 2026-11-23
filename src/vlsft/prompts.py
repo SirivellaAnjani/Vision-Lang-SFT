@@ -90,7 +90,7 @@ def build_row(
     if IM_END in target:
         raise PromptError(f"case {case_id}: the target already contains {IM_END}")
     if flags is not None and findings is not None:
-        if target and target.lower() in model_input_text(findings).lower():
+        if target and target in model_input_text(findings):  # exact, as F8 words it
             flags.impression_in_prompt += 1
         if "impression:" in findings.lower():
             flags.impression_header_in_findings += 1
