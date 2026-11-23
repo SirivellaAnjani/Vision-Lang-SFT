@@ -273,7 +273,7 @@ def test_output_changed_score_tied() -> None:  # B51, job-level
         item("C2", "Clear.", "Clear.", run="rB", arm="Bt"),
     ]
     res = run(items, forms=("raw",))
-    tied = res.job_guards["output_changed_score_tied"]
+    tied = res.job_guards["output_changed_score_tied"]["raw"]
     assert tied["pairs_changed"] == 1
     assert tied["rougeL_f1"] == 1.0  # both 0.5 in the fake
 
