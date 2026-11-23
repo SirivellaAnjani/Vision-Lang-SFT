@@ -1,0 +1,39 @@
+# Scoring environment (envs/score on the server): RadEval and its scorers (M5; DLProject
+# planning/specs/M5.md §2.1; D-036, D-172). Separate from the training project, whose pins
+# (transformers 4.57.6, torch 2.8.0) clash with RadEval's (transformers >= 5.0).
+#
+# Our own code is not installed here: score/score.py puts <repo>/src and <repo>/score on sys.path
+# (spec §2.2). Laptop rule (DLProject CLAUDE.md rule 3): never `uv sync` / `uv run` this project
+# on the laptop; the lock covers Linux x86_64 only.
+
+[project]
+name = "vlsft-score"
+version = "0.0.1"
+description = "CP8321 Project Nine: the RadEval scoring environment."
+requires-python = "==3.11.*"
+dependencies = [
+    # D-172 R1: RadEval at GitHub commit d412dc2 (setup.py 2.2.2), with its README's
+    # known-good stack (research/radeval_version_choice.md v1.1 §2.2-2.3).
+    "radeval",
+    "torch==2.9.1",
+    "torchvision==0.24.1",
+    "transformers==5.6.2",
+    "tokenizers==0.22.2",
+    # vlsft's torch-free modules (schema, runs, frozen, config, manifest, placeholders, seeds).
+    "pyyaml",
+    "numpy",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==9.2.0",
+    "hypothesis==6.170.17",
+]
+
+[tool.uv]
+package = false
+# Lock for the server and CI only (Linux x86_64), as in the training project.
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[tool.uv.sources]
+radeval = { git = "https://github.com/jbdel/RadEval", rev = "d412dc2da7df92f72d0b7128aee57b0237ec1b9a" }
