@@ -1,0 +1,22 @@
+# pairs_sha256=7a32ba8ee38b6cefb0b6550ecdf58e07c9b0069e40887c53c577d2e3a5e77d5b
+uid_a,uid_b,verdict
+1449,2301,different
+273,1638,different
+715,3094,different
+595,1440,different
+595,1580,different
+1638,2301,different
+596,1388,different
+715,2383,different
+2701,3539,different
+1320,3777,different
+2270,3406,different
+1440,1580,different
+2383,3094,different
+2469,3074,different
+1449,1638,different
+309,3474,different
+3352,3606,different
+3342,3591,different
+723,2150,different
+2326,2383,different
