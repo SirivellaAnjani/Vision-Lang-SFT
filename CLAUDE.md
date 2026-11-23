@@ -16,6 +16,10 @@ Claude never runs server commands. Claude writes one-line commands and the user 
   - never write a username or a host-side path.
 - **No secrets** in code, configs, logs or any repo. The W&B key lives only in `secrets/wandb.env`.
 - **Outputs never go inside `code/`.** `WANDB_DIR` and every cache point outside it (`env.sh`).
+- **File locks (D-173):** anything that takes a file lock runs on `/opt/dlproject`, never on `/data` or `/root` (NFS; locks never return).
+  - Every server command and launch script sets `UV_PROJECT_ENVIRONMENT=/opt/dlproject/envs/train` (or `envs/score`), and never relies on plain `python` (the user's shell may have another venv active).
+  - Never point `TMPDIR` at `/data` or `/root`; never `hf … local_dir=` onto `/data`; no `file://` rendezvous on `/data`.
+  - Tests on the server run from `scratch/` with `uv run --project /data/DLproject/code`, `PYTHONDONTWRITEBYTECODE=1` and `-p no:cacheprovider`, so nothing is written under `code/`.
 - **Long work** runs as a script in this repo, started by one pasted line in tmux. Never use multi-line pastes.
 - **No `git pull` in `code/` while a run is going.** The manifest records the commit.
 
@@ -25,6 +29,7 @@ Claude never runs server commands. Claude writes one-line commands and the user 
 /data/DLproject/                     # the project root (root-owned; nothing overwritten)
 ├── README.md                        # short pointer for people (skeleton step)
 ├── env.sh                           # exports only, no secrets; written once; sources secrets/wandb.env
+├── env.local.sh                     # D-173: write-once; points every lock-taking path at /opt/dlproject
 ├── secrets/                         # mode 700: wandb.env. Never in git.
 ├── code/                            # clone of THIS repo (read-only deploy key). Code only.
 ├── results/                         # clone of the results repo (write key). Written only by scripts/push_results.sh
@@ -35,15 +40,29 @@ Claude never runs server commands. Claude writes one-line commands and the user 
 ├── models/
 │   ├── Qwen2.5-VL-3B-Instruct/      # base weights, pinned revision
 │   ├── Qwen2.5-VL-3B-Instruct.sha256
-│   └── <name>-<rev8>/               # any further model, + <name>-<rev8>.sha256
-├── envs/{train,score}/              # the two uv environments
-├── tools/                           # uv and its Python builds
-├── cache/{hf,uv,xdg,torch,pip,triton,wandb}/   # tool caches only (safe to delete)
+│   ├── scorers-v1/                  # RadEval's scorer models (M5, D-172), versioned, + scorers-v1.sha256
+│   └── <name>-<rev8>/               # any further model (e.g. nltk-punkt_tab-4f15a3d8), + <name>-<rev8>.sha256
+├── envs/{train,score}/              # retired by D-173 (file locks hang on NFS): unused, see /opt/dlproject
+├── tools/                           # retired by D-173: unused (uv's Python is on /opt/dlproject)
+├── cache/{hf,uv,xdg,torch,pip,triton,wandb}/   # retired by D-173: unused (caches are on /opt/dlproject)
 ├── runs/<run ID>/                   # one folder per job. Fail-if-exists. Never deleted.
 ├── analysis/<analysis ID>/          # results that read several runs
 └── scratch/<ID>/                    # ad-hoc checks that feed nothing. Never cited, never pushed.
 ```
 <!-- TREE-END -->
+
+**The container's local disk** (D-173): everything that takes file locks. File locks never return on the NFS `/data` and `/root`, so uv, its Python, both environments and every lock-taking cache live here. It is lost if the container is re-created; the environments are rebuilt from `uv.lock`.
+<!-- LOCAL-TREE-START: the drift test compares this block with LOCAL_TREE in the code -->
+```
+/opt/dlproject/                      # container-local disk (D-173); nothing here is a result
+├── envs/{train,score}/              # the two uv environments (UV_PROJECT_ENVIRONMENT, set per command)
+├── tools/
+│   └── python/                      # uv-managed Python 3.11 (UV_PYTHON_INSTALL_DIR)
+├── cache/{uv,hf,xdg,nv,torch,pip,triton,wandb}/   # lock-taking caches (env.local.sh); safe to delete
+├── wandb/                           # WANDB_DIR; per-run W&B files still go to the run folder on /data
+└── test-assets/                     # U4a test assets + NLTK punkt_tab copy for tests (re-fetchable; M1)
+```
+<!-- LOCAL-TREE-END -->
 
 **Names that differ from common templates:**
 - `models/` holds **base** weights only. Trained adapters live in `runs/<train ID>/checkpoints/`.
@@ -61,7 +80,7 @@ Claude never runs server commands. Claude writes one-line commands and the user 
 | one job's outputs (training, a generation pass, a scoring pass, a P-check) | `runs/<run ID>/` | run-ID rule below | small files → results repo | **never** | the job's code |
 | a result that reads several runs (P7 table, P8/P9 reports, 5-seed analysis) | `analysis/<analysis ID>/` | analysis-ID rule below | small files → results repo | **never** | the analysis code |
 | a throwaway check that feeds no gate, config value or number | `scratch/<YYYYMMDD-HHMMSS>-<what>/` | free | no | may be deleted on the user's say | the user or the code |
-| tool caches | `cache/<tool>/` | the tool's own | no | the tools manage them | `env.sh` |
+| tool caches, uv environments, uv's Python | `/opt/dlproject/` (container-local, D-173) | the tool's own | no | the tools manage them | `env.local.sh`; `UV_PROJECT_ENVIRONMENT` per command |
 | the W&B key | `secrets/wandb.env` | — | **never** | no | runbook step B2 |
 
 **Not scratch:** every pilot check (P0–P9), the same-seed-twice check, and any dry run whose timing feeds the launch estimate. These are real runs in `runs/`.
@@ -120,8 +139,8 @@ Claude never runs server commands. Claude writes one-line commands and the user 
 ## Who creates what
 - **The skeleton line** creates:
   - `runs/`, `analysis/`, `scratch/`;
-  - `data/processed/`, `models/`, `envs/`, `tools/`;
-  - the cache sub-folders;
+  - `data/processed/`, `models/`;
+  - and, on the local disk, `/opt/dlproject`'s folders (D-173; `python -m vlsft.paths --make-local /opt/dlproject`);
   - `README.md`.
 - **The set-up runbook** creates `secrets/` (B1), `results/` (C5) and `code/` (D5). The skeleton never creates these three: those steps stop if the folder exists.
 - **The dataset steps** create `data/open-i-790f3151/` and its `.sha256` file.
