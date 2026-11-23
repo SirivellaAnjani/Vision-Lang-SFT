@@ -5,14 +5,12 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 
 ## Arm A1
 
-32 value(s) not final.
+30 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
 | `data.cohort.require` | ['findings', 'impression', 'img_frontal'] | candidate | P0 | user | register #5 (single candidate, pinned D-094); research/01_dataset.md §3 |
 | `data.views` | 'frontal_only' | candidate | P0 | user | register #6 (pinned D-094); TA Q10 |
-| `frozen.monitor_ids` | '???' | **missing** | P3 | user | D-113: drawn once at P0, then frozen; research/pilot_rule_keys_choice.md l.592 |
-| `frozen.split` | '???' | **missing** | every run after P0 | user | D-089, D-144: {version, sha256} set at the P0 sign-off |
 | `lrcheck.edge_value_loses` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G3 |
 | `lrcheck.seed_gap_definition` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G5 |
 | `lrcheck.single_survivor` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G2 |
@@ -44,14 +42,12 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 
 ## Arm Bt
 
-32 value(s) not final.
+30 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
 | `data.cohort.require` | ['findings', 'impression', 'img_frontal'] | candidate | P0 | user | register #5 (single candidate, pinned D-094); research/01_dataset.md §3 |
 | `data.views` | 'frontal_only' | candidate | P0 | user | register #6 (pinned D-094); TA Q10 |
-| `frozen.monitor_ids` | '???' | **missing** | P3 | user | D-113: drawn once at P0, then frozen; research/pilot_rule_keys_choice.md l.592 |
-| `frozen.split` | '???' | **missing** | every run after P0 | user | D-089, D-144: {version, sha256} set at the P0 sign-off |
 | `lrcheck.edge_value_loses` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G3 |
 | `lrcheck.seed_gap_definition` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G5 |
 | `lrcheck.single_survivor` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G2 |

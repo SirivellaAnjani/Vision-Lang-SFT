@@ -165,5 +165,6 @@ def test_repo_configs_load_for_each_arm(arm: str) -> None:
 
 
 def test_repo_config_refuses_a_main_run_while_placeholders_remain() -> None:
-    with pytest.raises(NotFinalError, match=r"frozen\.split"):
+    # frozen.split was the example until the P0 sign-off pinned it (D-182); others remain.
+    with pytest.raises(NotFinalError):
         load_config(CONFIGS / "base.yaml", CONFIGS / "arms" / "Bt.yaml", stage="main", pilot=False)

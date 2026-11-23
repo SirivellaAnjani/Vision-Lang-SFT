@@ -78,8 +78,8 @@ runtime:
   hf_hub_offline: {value: true, status: decided, decision: D-143, source: "D-143 P-4; considerations B3", proposed_by: ours, decides: user, needed_by: every run}
 
 frozen:
-  split: {value: "???", status: pending, source: "D-089, D-144: {version, sha256} set at the P0 sign-off", proposed_by: ours, decides: user, needed_by: every run after P0}
-  monitor_ids: {value: "???", status: pending, source: "D-113: drawn once at P0, then frozen; research/pilot_rule_keys_choice.md l.592", proposed_by: ours, decides: user, needed_by: P3}
+  split: {value: {name: split, version: 1, sha256: b2c7d8d26f43f53b303e2b3703ce043d7c538f47f4c37ea967b2999911459afd}, status: decided, decision: D-182, source: "D-089, D-144; P0b run pilot-p0b-all-s42-split-20261123-160847-7d30d9; sha256 of split-v1/SHA256SUMS", proposed_by: ours, decides: user, needed_by: every run after P0}
+  monitor_ids: {value: {name: monitor_ids, version: 1, sha256: 8506888b8b4818a238397c3472c66c84340c5a2d42a86e6b96f236f73498bf3f}, status: decided, decision: D-182, source: "D-113; P0b run pilot-p0b-all-s42-split-20261123-160847-7d30d9; sha256 of monitor_ids-v1/SHA256SUMS", proposed_by: ours, decides: user, needed_by: P3}
 
 seeds:
   split: {value: 42, status: decided, decision: D-089, source: "D-089", proposed_by: ours, decides: user, needed_by: P0}
