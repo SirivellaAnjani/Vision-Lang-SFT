@@ -158,6 +158,15 @@ def _row(
     return row
 
 
+def _sentences(value: Mapping, settings: Settings) -> dict[str, dict[str, list[str]]]:
+    """Error phrases per category from the final (merged) parse; empty for a missing section."""
+    parse = merge_parses(value["green"]["texts"], settings.none_patterns)
+    return {
+        name: {x: list(parse.section(name).sentences.get(x, ())) for x in "abcdef"}
+        for name in ("sig", "insig")
+    }
+
+
 def score_items(
     items: Sequence[Item], *, scorers: Scorers, cache: PairCache, settings: Settings
 ) -> ScoreResult:
@@ -232,6 +241,7 @@ def score_items(
             "ref_ann": cache.get(k)["radgraph"]["ref_ann"],
             "ref_labels": cache.get(k)["ref_labels"],
             "hyp_labels": cache.get(k)["hyp_labels"],
+            "error_sentences": _sentences(cache.get(k), settings),  # spec §3.3 (S4 F-10)
         }
         for k in dict.fromkeys(p[2] for p in plan)
     ]

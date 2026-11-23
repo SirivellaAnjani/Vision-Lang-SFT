@@ -287,3 +287,34 @@ def test_pairs_mode_rows_carry_pair_ids() -> None:
     res = run([it], forms=("raw",))
     (row,) = res.rows
     assert row["pair_id"] == "p1" and row["label"] == "swap"
+
+
+def test_end_of_job_ic2_reads_other_jobs_and_skips_other_lineages(tmp_path: Path) -> None:
+    """S4 F-1: score.py checks every other score job's cache; another fingerprint is skipped."""
+    a = cache_mod.PairCache(FP, "scored_strings")
+    run([item("C1", "Clear.", "Opacity.")], cache=a)
+    other = cache_mod.PairCache(cache_mod.fingerprint({"batch_size": 8}), "scored_strings")
+    run(
+        [item("C1", "Clear.", "Opacity.")],
+        scorers=FakeScorers(
+            judge_texts={("Clear.", "Opacity."): judge_text(sig=(3, 0, 0, 0, 0, 0), matched=1)}
+        ),
+        cache=other,
+    )
+    fo = tmp_path / "other.jsonl"
+    other.write_new(fo)
+    a.check_ic2([fo], skip_other_fingerprints=True)  # a batch-8 lineage: not compared
+    with pytest.raises(cache_mod.CacheError, match="fingerprint"):
+        a.check_ic2([fo])
+
+
+def test_annotations_keep_error_sentences() -> None:  # spec §3.3, S4 F-10
+    text = judge_text(sig=(1, 0, 0, 0, 0, 0), matched=1)
+    res = run(
+        [item("C1", "Clear.", "Mass.")],
+        FakeScorers(judge_texts={("Clear.", "Mass."): text}),
+        forms=("raw",),
+    )
+    (ann,) = res.annotations
+    assert ann["error_sentences"]["sig"]["a"] == ["Finding one", "Finding two"]
+    assert ann["error_sentences"]["insig"]["b"] == []

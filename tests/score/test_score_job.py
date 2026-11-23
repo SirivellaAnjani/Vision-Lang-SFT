@@ -188,3 +188,42 @@ def test_batchcheck_report() -> None:
     assert b8["parse_failure_rate"]["sig"] == 0.25
     assert rep["arm_mean_delta"]["B1a"] == pytest.approx(1 - 2)
     assert rep["arm_mean_delta"]["B8-in"] == pytest.approx(1.5 - 2)
+
+
+def _score_entry():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("score_entry", REPO / "score" / "score.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_implemented_values_match_the_config_and_fail_loud() -> None:  # S4 F-3, F-5
+    entry = _score_entry()
+    cfg = load_config(
+        REPO / "configs" / "base.yaml",
+        REPO / "configs" / "arms" / "Bt.yaml",
+        stage="pilot",
+        pilot=True,
+    )
+    entry._check_implemented(cfg)
+
+    class Flipped:
+        def get(self, key):
+            return True if key == "scoring.too_short.as_missing" else cfg.get(key)
+
+        def peek(self, key):
+            return self.get(key)
+
+    with pytest.raises(NotImplementedError, match="as_missing"):
+        entry._check_implemented(Flipped())
+
+
+def test_only_done_inputs_are_read(tmp_path: Path) -> None:  # S4 F-2
+    entry = _score_entry()
+    (tmp_path / "STATUS").write_text("running\n", encoding="utf-8")
+    with pytest.raises(job.JobError, match="running"):
+        entry._require_done(tmp_path)
+    (tmp_path / "STATUS").write_text("done\n", encoding="utf-8")
+    entry._require_done(tmp_path)

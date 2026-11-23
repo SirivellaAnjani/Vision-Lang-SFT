@@ -52,6 +52,15 @@ def test_re1_cpu_regression_fixture() -> None:
         _close(got[key], fix["expected"]["per_sample"][key], fix["rel_tol"], key)
 
 
+def test_re1_direct_bleu_equals_radevals_aggregate() -> None:
+    """Every reported BLEU-4 comes from our direct call; it must match RadEval's (S4 F-15)."""
+    from vlsft_score import radeval_run
+
+    fix = load_fixture("radeval_regression_cpu.json")
+    ours = radeval_run.bleu_corpus(fix["refs"], fix["hyps"])
+    assert round(ours, 4) == fix["expected"]["default"]["bleu"]  # RadEval rounds to 4 places
+
+
 def test_re1_basics_aggregates() -> None:
     _model_dir("VLSFT_SCORERS_DIR")
     from radeval import RadEval

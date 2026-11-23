@@ -148,11 +148,20 @@ class PairCache:
                 fh.write(canonical({"key": k, "value": self.new[k]}) + "\n")
         return len(self.new)
 
-    def check_ic2(self, paths: Sequence[Path]) -> None:
-        """I-C2 at the end of a job: keys this job also finds in other caches must agree."""
+    def check_ic2(self, paths: Sequence[Path], *, skip_other_fingerprints: bool = False) -> None:
+        """I-C2 at the end of a job: keys this job also finds in other caches must agree.
+
+        ``score.py`` passes every other score job's cache in ``runs/``, including jobs that ran
+        at the same time; caches of another lineage (fingerprint or key rule) are skipped there.
+        """
         mine = {**self.old, **self.new}
         for path in paths:
             header, entries = _read(Path(path))
+            if skip_other_fingerprints and (
+                header.get("fingerprint") != self.fingerprint
+                or header.get("key_rule") != self.key_rule
+            ):
+                continue
             self._check_header(Path(path), header)
             bad = [
                 k for k, v in entries.items() if k in mine and canonical(mine[k]) != canonical(v)

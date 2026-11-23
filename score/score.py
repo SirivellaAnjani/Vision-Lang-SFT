@@ -46,6 +46,8 @@ from vlsft.manifest import finalize_manifest  # noqa: E402
 GEN_FILE = "generations.jsonl"
 JUDGE_FILE = "judge_texts.jsonl"
 PASSES = {"B1a": 1, "B1b": 1, "B1c": 1, "B8-in": 8, "B8-sh": 8}
+# Bump when our wrapper code changes a cached value (cache fingerprint; S4 F-9).
+SCORING_CODE_VERSION = 1
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -106,9 +108,57 @@ def _settings(cfg: Config, threshold: float) -> pipeline.Settings:
     )
 
 
+def _require_done(folder: Path) -> None:
+    """Only a finished input is read (S4 F-2): a failed or running job's files are partial."""
+    status = (folder / "STATUS").read_text(encoding="utf-8").strip()
+    if status != "done":
+        raise job.JobError(f"{folder.name} has STATUS {status!r}; only a done run is read")
+
+
+# Decided values the code implements without branching. Reading them records them in the
+# manifest's keys_read; a changed value stops the job instead of being ignored (S4 F-3, F-5).
+IMPLEMENTED = {
+    "scoring.text.normalize_refs": True,
+    "scoring.radgraph.entity_f1": "alias_simple",
+    "scoring.radgraph.relation_tuple": "radcliq",
+    "scoring.radgraph.relation_conditional_view": True,
+    "scoring.judge.rerun_on_parse_failure": 1,
+    "scoring.judge.rerun_scope": "failed_sections",
+    "scoring.green.num_gpus": 1,
+    "scoring.green.parse_rule": PARSE_RULE,
+    "scoring.offline": True,
+    "scoring.too_short.as_missing": False,  # true after P2 needs a rule not built yet
+    "scoring.parallel_cards": False,  # parallel jobs need the §3.9 cross-card pass first
+}
+
+
+def _check_implemented(cfg: Config) -> None:
+    for key, built in IMPLEMENTED.items():
+        if cfg.get(key) != built:
+            raise NotImplementedError(f"{key} = {cfg.peek(key)!r}; the code implements {built!r}")
+
+
+def _check_radeval_commit(cfg: Config, installed: dict[str, Any]) -> None:
+    """S4 F-9: the installed RadEval must be the pinned commit (None: installed from the kept
+    wheel, which has no VCS record; the header says so)."""
+    commit = installed.get("commit")
+    if commit is not None and commit != cfg.get("scoring.radeval.commit"):
+        raise job.JobError(f"installed RadEval {commit} != scoring.radeval.commit")
+
+
+def _other_caches(runs_dir: Path, own: Path) -> list[Path]:
+    """Every other score job's cache, for the end-of-job I-C2 check (S4 F-1)."""
+    return sorted(
+        p / "pair_cache.jsonl"
+        for p in runs_dir.iterdir()
+        if p != own and "-score-" in p.name and (p / "pair_cache.jsonl").is_file()
+    )
+
+
 def _fingerprint(cfg: Config, model_hashes: dict[str, str]) -> str:
     return cache_mod.fingerprint(
         {
+            "scoring_code_version": SCORING_CODE_VERSION,
             "radeval_commit": cfg.get("scoring.radeval.commit"),
             "green_revision": cfg.get("scoring.green.revision"),
             "model_sha256_files": model_hashes,
@@ -163,9 +213,18 @@ def _score(
     model_pairs = [(green_dir, _sha_file(green_dir)), (scorers_dir, _sha_file(scorers_dir))]
     model_hashes = models.verify_before(model_pairs)
     os.environ.update(models.offline_env(scorers_dir))
+    installed = radeval_version()
+    _check_radeval_commit(cfg, installed)
     cache = cache_mod.PairCache(_fingerprint(cfg, model_hashes), cfg.get("scoring.cache.key"))
+    for rid in args.cache_from:
+        _require_done(root / "runs" / rid)
     cache_paths = [root / "runs" / rid / "pair_cache.jsonl" for rid in args.cache_from]
     caches_read = cache.read_from(cache_paths)
+    extra = {
+        **extra,
+        "device": os.environ.get("CUDA_VISIBLE_DEVICES"),
+        "device_override": args.device,
+    }
     settings = _settings(cfg, threshold)
     run_id = job.score_run_id(
         phase=args.phase or args.stage, arms=arms, seed=seed, variant=variant, cfg6=cfg.cfg6()
@@ -191,12 +250,14 @@ def _score(
         )
         try:
             res = pipeline.score_items(items, scorers=scorers, cache=cache, settings=settings)
-            cache.write_new(folder / "pair_cache.jsonl")
-            cache.check_ic2(cache_paths)
+            # Checks first, writes last: a failed job leaves no reusable cache (S4 F-1, F-2).
+            cache.check_ic2(_other_caches(root / "runs", folder), skip_other_fingerprints=True)
             for d, snap in before.items():
                 models.check_unchanged(d, snap)
+            cache.write_new(folder / "pair_cache.jsonl")
             header = {
-                "radeval": radeval_version(),
+                "radeval": installed,
+                "scoring_code_version": SCORING_CODE_VERSION,
                 "green": {
                     "revision": cfg.get("scoring.green.revision"),
                     "batch_size": settings.batch_size,
@@ -224,6 +285,10 @@ def _score(
 
 def run_gen(args: argparse.Namespace, cfg: Config, root: Path) -> Path:
     refs, ref_file = _references(cfg, root)
+    if len(set(args.runs)) != len(args.runs):
+        raise job.JobError(f"a run ID is given twice: {args.runs}")
+    for rid in args.runs:
+        _require_done(root / "runs" / rid)
     paths = [root / "runs" / rid / GEN_FILE for rid in args.runs]
     rows, infos = load.load_generation_files(paths)
     t_slices = load.check_references(rows, refs, _check_scheme(cfg))
@@ -335,11 +400,15 @@ def run_refcheck(args: argparse.Namespace, cfg: Config, root: Path) -> Path:
             caches_read=[],
             extra={"mode": "refcheck"},
         )
+        before = models.snapshot(scorers_dir)
         try:
             scored = [scored_text(t, "stripped") for t in texts]  # the primary form
             anns = radgraph_run.annotate(scored, scorer=radgraph_run.load(scorers_dir / "radgraph"))
-            rate = radeval_run.optional("ratescore", scored, scored)
-            report = modes.refcheck_report(texts, anns, [v == 0 for v in rate])
+            filled = [t for t in scored if t]  # RaTEScore on empty text may fail (S4 F-13)
+            rate = iter(radeval_run.optional("ratescore", filled, filled))
+            zero = [next(rate) == 0 if t else True for t in scored]  # empty: no entity
+            models.check_unchanged(scorers_dir, before)
+            report = modes.refcheck_report(texts, anns, zero)
             report["ratescore_note"] = (
                 "RaTEScore of each stripped reference against itself; 0 read as no entity "
                 "[inferred, check at the first refcheck]"
@@ -354,6 +423,8 @@ def run_batchcheck(args: argparse.Namespace, cfg: Config, root: Path) -> Path:
     from vlsft_score import green_run
 
     refs, ref_file = _references(cfg, root)
+    for rid in args.runs:
+        _require_done(root / "runs" / rid)
     rows, infos = load.load_generation_files([root / "runs" / r / GEN_FILE for r in args.runs])
     load.check_references(rows, refs, _check_scheme(cfg))
     rows = sorted(rows, key=lambda r: (r["case_id"], r["arm"]))
@@ -368,7 +439,9 @@ def run_batchcheck(args: argparse.Namespace, cfg: Config, root: Path) -> Path:
     if args.pass_name == "B8-sh":
         order = modes.batchcheck_order(len(pairs), seeds.stream(cfg, "batchcheck", "shuffle"))
     green_dir = root / cfg.get("scoring.green.model_dir")
+    scorers_dir = root / cfg.get("scoring.models.scorers_dir")
     models.verify_before([(green_dir, _sha_file(green_dir))])
+    os.environ.update(models.offline_env(scorers_dir))  # NLTK and HF offline (S4 F-4)
     run_id = job.score_run_id(
         phase=args.phase or args.stage,
         arms=sorted({r["arm"] for r in rows}),
@@ -395,6 +468,7 @@ def run_batchcheck(args: argparse.Namespace, cfg: Config, root: Path) -> Path:
                 "device": os.environ.get("CUDA_VISIBLE_DEVICES"),
             },
         )
+        before = models.snapshot(green_dir)
         try:
             scorer = green_run.load_scorer(
                 green_dir, output_dir=folder, batch_size=PASSES[args.pass_name]
@@ -408,6 +482,7 @@ def run_batchcheck(args: argparse.Namespace, cfg: Config, root: Path) -> Path:
             texts = [""] * len(pairs)
             for pos, i in enumerate(order):
                 texts[i] = texts_in_order[pos]
+            models.check_unchanged(green_dir, before)
             table.write_jsonl(
                 folder / JUDGE_FILE,
                 (
@@ -423,9 +498,17 @@ def run_batchcheck(args: argparse.Namespace, cfg: Config, root: Path) -> Path:
 def run_batchcheck_report(args: argparse.Namespace, cfg: Config, root: Path) -> Path:
     passes: dict[str, list[str]] = {}
     arms: list[str] | None = None
+    keys: list[tuple[str, str]] | None = None
     for rid in args.passes:
+        _require_done(root / "runs" / rid)
         meta = json.loads((root / "runs" / rid / "score_inputs.json").read_text(encoding="utf-8"))
         rows = table.read_scores(root / "runs" / rid / JUDGE_FILE, numeric=())
+        if meta["pass"] in passes:
+            raise job.JobError(f"pass {meta['pass']} given twice (S4 F-11)")
+        pair_keys = [(r["case_id"], r["arm"]) for r in rows]
+        if keys is not None and pair_keys != keys:
+            raise job.JobError(f"{rid} judged other pairs than the first pass (S4 F-11)")
+        keys = pair_keys
         passes[meta["pass"]] = [r["text"] for r in rows]
         arms = arms or [r["arm"] for r in rows]
     report = modes.batchcheck_report(passes, arms or [], cfg.get("scoring.green.none_pattern"))
@@ -458,6 +541,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     cfg = load_config(args.base, args.arm, stage=args.stage, pilot=args.pilot)
     job.set_visible_devices(args.device or cfg.get("scoring.device"))  # before torch loads
+    _check_implemented(cfg)
     root = args.root or Path(cfg.get("paths.server_root"))
     run = {
         "gen": run_gen,

@@ -52,6 +52,10 @@ def load_generation_files(paths: Sequence[Path]) -> tuple[list[dict[str, Any]], 
             raise LoadError(f"I-L2: {path}: repeated (case_id, condition, donor pass) {dups[:5]}")
         rows.extend(file_rows)
         infos.append(FileInfo(Path(path), len(file_rows), sha256_file(Path(path))))
+    across = Counter((r["arm"], r["seed"], *row_key(r)) for r in rows)
+    twice = sorted(str(k) for k, n in across.items() if n > 1)
+    if twice:  # the same arm/seed/case/condition in two files would count twice (S4 F-12)
+        raise LoadError(f"I-L2: repeated across files (arm, seed, case, ...) {twice[:5]}")
     check_same_case_sets(rows)
     return rows, infos
 

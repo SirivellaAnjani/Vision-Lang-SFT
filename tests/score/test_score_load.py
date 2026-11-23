@@ -210,3 +210,10 @@ def test_jsonl_rows_are_plain_dicts(tmp_path: Path) -> None:
     p = two_case_file(tmp_path, "a.jsonl")
     rows, _ = load.load_generation_files([p])
     assert json.loads(json.dumps(rows[0])) == rows[0]
+
+
+def test_same_arm_seed_case_in_two_files_raises(tmp_path: Path) -> None:  # S4 F-12
+    a = two_case_file(tmp_path, "a.jsonl")
+    b = two_case_file(tmp_path, "b.jsonl", run_id="pilot-gen-A1-copy")
+    with pytest.raises(load.LoadError, match="across files"):
+        load.load_generation_files([a, b])
