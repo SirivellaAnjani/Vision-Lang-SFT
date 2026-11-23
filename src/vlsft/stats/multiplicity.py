@@ -1,7 +1,8 @@
 """Holm for the superiority family and the Holm TOST family (spec M2 §2.4; D-145, D-038, D-080).
 
 An untrusted test (D-080 item 7) counts as not rejected; it is tested as p = 1, so it sorts last
-and the family size stays the same (I-H7).
+(after trusted tests on ties) and the family size stays the same (I-H7; the ordering is a Tier 1
+coding choice, review T-2).
 """
 
 from __future__ import annotations
@@ -47,7 +48,7 @@ def holm(
     p = np.array([float(x) if ok else 1.0 for x, ok in zip(pvalues, t, strict=True)])
     if np.any(~np.isfinite(p)) or np.any((p < 0) | (p > 1)):
         raise StatsError("p-values must be in [0, 1]")
-    order = np.argsort(p, kind="stable")
+    order = np.lexsort((~np.array(t), p))  # untrusted after trusted on ties (review F-7)
     rejected = [False] * m
     adjusted = [0.0] * m
     step = [0] * m
@@ -93,7 +94,7 @@ def holm_tost(
         if set(pm) != set(TOST_METHODS):
             raise StatsError(f"need p-values for exactly {TOST_METHODS}, got {sorted(pm)}")
     keys = [max(pm.values()) if ok else 1.0 for pm, ok in zip(p_by_method, t, strict=True)]
-    order = np.argsort(np.array(keys), kind="stable")
+    order = np.lexsort((~np.array(t), np.array(keys)))  # untrusted last on ties (F-7)
     out: list[TostVerdict | None] = [None] * m
     stopped = False
     for j, i in enumerate(order, start=1):

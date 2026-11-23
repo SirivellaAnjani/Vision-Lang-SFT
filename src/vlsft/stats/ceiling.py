@@ -65,8 +65,12 @@ def ceiling_hit(
         n = nll.shape[1] if n is None else n
         if nll.shape[1] != n:
             raise StatsError("both seeds must be scored on the same validation cases")
+        if np.any(tok <= 0):
+            raise StatsError(f"seed {seed}: token counts must be positive")
         curve = nll.sum(axis=1) / tok.sum(axis=1)
-        i_best = int(np.argmin(curve))
+        if not np.all(np.isfinite(curve)):
+            raise StatsError(f"seed {seed}: non-finite val loss in the curve (review F-13)")
+        i_best = int(np.argmin(curve))  # first minimum: ties -> earlier (I-LR2)
         i_fin, i_cmp = eps.index(float(ceiling_epoch)), eps.index(comp_epoch)
         info[seed] = (eps[i_best], i_best == i_fin)
         series[(seed, "comp")] = (nll[i_cmp], tok[i_cmp])

@@ -14,6 +14,9 @@ import numpy as np
 from vlsft.stats.errors import StatsError, require_generator
 
 MIN_RESAMPLES = 1000  # I-R6
+# Cases count as "the same value" when they differ by float rounding only: a - b of two unrounded
+# scores can differ in the last bit although the true difference is constant (review F-2).
+SAME_VALUE_RTOL = 1e-12
 
 
 @dataclass(frozen=True)
@@ -24,6 +27,8 @@ class ClusterSums:
     N: np.ndarray
     labels: np.ndarray
     n_complete: np.ndarray  # cases per metric with finite numerator and denominator
+    lo: np.ndarray  # (G, k) smallest per-case ratio in the cluster (+inf if no complete case)
+    hi: np.ndarray  # (G, k) largest per-case ratio in the cluster (-inf if no complete case)
 
     @property
     def n_clusters(self) -> int:
@@ -67,7 +72,15 @@ def cluster_sums(num: Any, den: Any, clusters: Any) -> ClusterSums:
     N = np.zeros((G, k))
     np.add.at(S, inv, S_case)
     np.add.at(N, inv, N_case)
-    return ClusterSums(S=S, N=N, labels=labels, n_complete=ok.sum(axis=0))
+    # case-level spread, for exact "every case has the same value" tests (I-I4, I-I5; review F-2)
+    use = ok & (N_case > 0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        x = S_case / np.where(use, N_case, 1.0)
+    lo = np.full((G, k), np.inf)
+    hi = np.full((G, k), -np.inf)
+    np.minimum.at(lo, inv, np.where(use, x, np.inf))
+    np.maximum.at(hi, inv, np.where(use, x, -np.inf))
+    return ClusterSums(S=S, N=N, labels=labels, n_complete=ok.sum(axis=0), lo=lo, hi=hi)
 
 
 def draw_indices(rng: np.random.Generator, n_clusters: int, n_resamples: int) -> np.ndarray:
@@ -98,8 +111,9 @@ class Draws:
     m_hat: np.ndarray  # (k,)
     se_hat: np.ndarray  # (k,) cluster-robust SE of the ratio (I-I3)
     rstar: np.ndarray  # (B, k); NaN where the resample's denominator is 0
-    sestar: np.ndarray  # (B, k); exactly 0 where every drawn cluster has the same ratio
+    sestar: np.ndarray  # (B, k); exactly 0 where every drawn case has the same value
     zero_den: np.ndarray  # (k,) count of zero-denominator resamples (I-R5)
+    degenerate: np.ndarray  # (k,) every complete case has the same value (I-I5)
 
 
 def _se(W: np.ndarray, S: np.ndarray, N: np.ndarray, m: np.ndarray, den: np.ndarray) -> np.ndarray:
@@ -129,20 +143,27 @@ def bootstrap_draws(sums: ClusterSums, idx: np.ndarray) -> Draws:
     se_hat = np.empty(k)
     sestar = np.empty_like(rstar)
     ones = np.ones((1, G))
+    degenerate = np.zeros(k, dtype=bool)
     for j in range(k):
         S, N = sums.S[:, j], sums.N[:, j]
         se_hat[j] = _se(ones, S, N, m_hat[j : j + 1], tot_N[j : j + 1])[0]
         sestar[:, j] = _se(W, S, N, np.nan_to_num(rstar[:, j]), den[:, j])
-        # exact zero spread: every drawn cluster (with data) has the same ratio (I-I4)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            r = np.where(N > 0, S / np.where(N > 0, N, 1.0), np.nan)
-        drawn = r[idx]
-        has = ~np.isnan(drawn)
-        hi = np.where(has, drawn, -np.inf).max(axis=1)
-        lo = np.where(has, drawn, np.inf).min(axis=1)
-        flat = (hi == lo) & ~zero[:, j]
+        # exact zero spread, judged on the cases themselves: every drawn case has the same value
+        # (I-I4). Cluster ratios can differ in the last bit when cases are equal (review F-2).
+        lo, hi = sums.lo[:, j], sums.hi[:, j]
+        finite = np.isfinite(lo)
+        tol = SAME_VALUE_RTOL * max(1.0, float(np.abs(np.r_[lo[finite], hi[finite]]).max()))
+        flat = (hi[idx].max(axis=1) - lo[idx].min(axis=1) <= tol) & ~zero[:, j]
         sestar[flat, j] = 0.0
         sestar[zero[:, j], j] = np.nan
-        if np.isfinite(r).any() and np.nanmax(r) == np.nanmin(r):
+        degenerate[j] = bool(hi[finite].max() - lo[finite].min() <= tol)
+        if degenerate[j]:
             se_hat[j] = 0.0
-    return Draws(m_hat=m_hat, se_hat=se_hat, rstar=rstar, sestar=sestar, zero_den=zero.sum(axis=0))
+    return Draws(
+        m_hat=m_hat,
+        se_hat=se_hat,
+        rstar=rstar,
+        sestar=sestar,
+        zero_den=zero.sum(axis=0),
+        degenerate=degenerate,
+    )

@@ -11,6 +11,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+import scipy
+
 from vlsft.config import Config
 from vlsft.seeds import stream
 from vlsft.stats.ceiling import CeilingResult, CeilingRun, ceiling_hit
@@ -101,7 +103,7 @@ def final_contrast(
     if cfg.get("stats.resample_unit") != "duplicate_group":
         raise StatsError("D-100: the confirmatory contrast resamples D-037 groups")
     margins = cfg.get("analysis.margins.primary")
-    return paired_contrast(
+    res = paired_contrast(
         a,
         b,
         clusters=group_ids,
@@ -117,6 +119,16 @@ def final_contrast(
         rng_perm=stream(cfg, "permutation", "sign_flip_confirmatory"),
         trusted=trusted,
     )
+    res.provenance.update(  # I-C5 (review F-9)
+        seed_uses={"bootstrap": "final_intervals", "permutation": "sign_flip_confirmatory"},
+        seeds={
+            "bootstrap": cfg.get("seeds.bootstrap"),
+            "permutation": cfg.get("seeds.permutation"),
+        },
+        scipy=scipy.__version__,
+        perm_batch=PERM_BATCH,
+    )
+    return res
 
 
 def shadow_check(
@@ -125,6 +137,7 @@ def shadow_check(
     curve: Sequence[float],
     monitor: Mapping[int, Mapping[str, Any]],
     val_losses: Mapping[int, tuple[Any, Any]],
+    group_ids: Any,
     case_ids: Any,
 ) -> dict[str, Any]:
     """D-031: replay the curve; where a pick differs, compare the two checkpoints on the monitor
@@ -132,7 +145,8 @@ def shadow_check(
     settings are ``???`` until Ask 2 (G7), so this raises until both land.
 
     ``monitor``: checkpoint index -> {metric: per-case scores on the 64 monitor cases}.
-    ``val_losses``: checkpoint index -> (per-case NLL, tokens) on V.
+    ``val_losses``: checkpoint index -> (per-case NLL, tokens) on V. The val-loss gap uses the LR
+    check's unit (``lrcheck.resample_unit``; D-163) with the other unit beside it (review F-1).
     """
     rng = stream(cfg, "bootstrap", "shadow_check")
     metrics = cfg.get("shadow.monitor_metrics")
@@ -142,7 +156,7 @@ def shadow_check(
     mon_unit = cfg.get("shadow.monitor_resample_unit")
     if mon_unit != "case":
         raise StatsError(f"monitor resample unit {mon_unit!r} not implemented (G7)")
-    loss_unit = cfg.get("lrcheck.resample_unit")
+    decider, report = _units(cfg.get("lrcheck.resample_unit"), group_ids, case_ids)
     res = shadow_replay(curve, cfg.get("shadow.patience"), cfg.get("shadow.threshold"))
     out: dict[str, Any] = {"replay": res, "comparisons": {}}
     for p, r in res.replays.items():
@@ -155,16 +169,16 @@ def shadow_check(
         mon = paired_intervals(
             a, b, clusters=list(range(n_cases)), n_resamples=n_mon, level=level, rng=rng
         )
-        clusters = case_ids if loss_unit == "case" else None
-        if clusters is None:
-            raise StatsError("pass case ids; group ids for the val-loss gap arrive with M6")
-        gap = loss_differences(
-            {x: val_losses[x], y: val_losses[y]},
-            [(x, y)],
-            clusters=clusters,
-            n_resamples=n_loss,
-            level=level,
-            rng=rng,
-        )[(x, y)]
-        out["comparisons"][p] = {"monitor": mon, "val_loss_gap": gap}
+        gaps = {
+            name: loss_differences(
+                {x: val_losses[x], y: val_losses[y]},
+                [(x, y)],
+                clusters=cl,
+                n_resamples=n_loss,
+                level=level,
+                rng=rng,
+            )[(x, y)]
+            for name, cl in (("decider", decider), ("report_only", report))
+        }
+        out["comparisons"][p] = {"monitor": mon, "val_loss_gap": gaps}
     return out

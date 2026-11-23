@@ -140,5 +140,10 @@ def test_shadow_wrapper_waits_on_p2_and_g7(cfg):
     expected = MissingValueError if "shadow_check" in USE_INDEX["bootstrap"] else SeedError
     with pytest.raises(expected):
         params.shadow_check(
-            cfg, curve=[1.0, 0.9, 1.1], monitor={}, val_losses={}, case_ids=np.arange(N)
+            cfg,
+            curve=[1.0, 0.9, 1.1],
+            monitor={},
+            val_losses={},
+            group_ids=np.arange(N),
+            case_ids=np.arange(N),
         )

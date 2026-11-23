@@ -53,6 +53,8 @@ def _curve(run: LRRun) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         raise StatsError(f"lr {run.lr}: nll/tok must be (checkpoints x cases), one per epoch")
     if np.any(tok <= 0):
         raise StatsError(f"lr {run.lr}: token counts must be positive")
+    if any(float(e) <= 0 for e in run.epochs):
+        raise StatsError(f"lr {run.lr}: epochs must be > 0; step 0 is passed separately (F-15)")
     return nll, tok, nll.sum(axis=1) / tok.sum(axis=1)
 
 
@@ -104,6 +106,9 @@ def choose_lr(
             vetoed[lr] = "nan_inf"
             continue
         _, _, curve = _curve(run)
+        if not np.all(np.isfinite(curve)):
+            vetoed[lr] = "nan_inf"  # a non-finite val loss is NaN/inf, not "no learning" (F-14)
+            continue
         e1 = [i for i, e in enumerate(run.epochs) if float(e) == float(no_learning_epoch)]
         if len(e1) != 1:
             raise StatsError(f"lr {lr}: no checkpoint at epoch {no_learning_epoch}")
@@ -168,6 +173,10 @@ def choose_lr(
     extended = any(lr not in {float(v) for v in original_grid} for lr in grid)
     if winners:
         chosen, reason = winners[0], "rule6_winner"
+        if extended and extended_by_this_arm and winners[0] in {float(v) for v in original_grid}:
+            # the extra value lost, but the original edge winner is still clearly best: guide §4
+            # item 6 takes it (review F-3; spec I-LR9 wording clarified, not a G3 case)
+            notes.append(f"edge extension lost; {chosen} stays clearly best on the extended grid")
     elif extended and extended_by_this_arm:
         raise NeedsDecision(
             "lrcheck.edge_value_loses",

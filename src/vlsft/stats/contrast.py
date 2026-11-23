@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -29,6 +29,7 @@ class ContrastRow:
     ci_level: float
     p_perm: float
     p_perm_mc_se: float
+    p_perm_borderline: bool  # within 2 x MC SE of its Holm cut (D-163 item 2)
     perm_exact: bool
     p_holm_adjusted: float
     superiority_rejected: bool
@@ -51,6 +52,7 @@ class ContrastResult:
     superiority: HolmResult
     tost: list[TostVerdict]
     alpha: float
+    provenance: dict[str, Any] = field(default_factory=dict)  # I-C5: seed uses, SciPy version
 
 
 def _delta_matrix(
@@ -101,6 +103,9 @@ def paired_contrast(
     metrics = list(a)
     if set(metrics) != set(b) or set(metrics) != set(margins):
         raise StatsError("arms and margins must name the same metrics")
+    unknown = set(trusted or {}) - set(metrics)
+    if unknown:
+        raise StatsError(f"trusted names unknown metrics {sorted(unknown)} (review F-12)")
     trust = dict.fromkeys(metrics, True) | dict(trusted or {})
 
     delta, _n = _delta_matrix(a, b, metrics)
@@ -109,10 +114,16 @@ def paired_contrast(
     draws = bootstrap_draws(sums, idx)
 
     for j, m in enumerate(metrics):
-        if draws.se_hat[j] == 0:
+        if draws.degenerate[j]:
             raise NeedsDecision(
                 "stats.identical_delta_verdict",
                 f"{m}: every complete case has the same delta ({draws.m_hat[j]!r})",
+            )
+        scale = float(np.nanmax(np.abs(delta[:, j])))
+        if not draws.se_hat[j] > 1e-12 * max(scale, 1e-300):
+            raise StatsError(
+                f"{m}: the D-037 group means are all equal although cases differ; the "
+                "studentized SE is undefined (review F-8)"
             )
 
     perm = {}
@@ -150,6 +161,9 @@ def paired_contrast(
             p_perm=perm[m].p,
             p_perm_mc_se=perm[m].mc_se,
             perm_exact=perm[m].exact,
+            p_perm_borderline=bool(
+                abs(perm[m].p - alpha / (len(metrics) - sup.step[j] + 1)) <= 2 * perm[m].mc_se
+            ),
             p_holm_adjusted=float(sup.adjusted[j]),
             superiority_rejected=bool(sup.rejected[j]),
             tost_p=tost_p[m],
