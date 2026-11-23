@@ -81,7 +81,7 @@ def test_missing_values_drop_case_for_that_metric_only():
     m2 = np.array([1.0, 2.0, 3.0, 4.0])
     sums = cluster_sums(np.column_stack([m1, m2]), None, [0, 1, 2, 3])
     assert list(sums.n_complete) == [3, 4]
-    idx = draw_indices(np.random.default_rng(3), 4, 500)
+    idx = draw_indices(np.random.default_rng(3), 4, 1000)
     draws = bootstrap_draws(sums, idx)
     assert draws.m_hat[0] == pytest.approx(3.0)
     assert draws.m_hat[1] == pytest.approx(2.5)

@@ -1,0 +1,170 @@
+"""Config wrappers: the only place M2 reads config keys or calls ``vlsft.seeds.stream`` (spec M2
+§2, §3; D-029, D-158, D-163).
+
+Each wrapper reads its keys (flagged values, nothing research-valued hard-coded), draws its own
+named seed stream, and calls a pure function. Units: the decider's resample unit comes from the
+config; the other unit is computed beside it, report-only (D-163).
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from vlsft.config import Config
+from vlsft.seeds import stream
+from vlsft.stats.ceiling import CeilingResult, CeilingRun, ceiling_hit
+from vlsft.stats.contrast import ContrastResult, paired_contrast, paired_intervals
+from vlsft.stats.errors import StatsError
+from vlsft.stats.loss import loss_differences
+from vlsft.stats.lrcheck import LRDecision, LRRun, choose_lr
+from vlsft.stats.shadow import shadow_replay
+
+PERM_BATCH = 10_000  # I-P6 (memory bound; coding, Tier 2)
+UNITS = ("duplicate_group", "case")
+COMPARATOR_OFFSETS = {"final_minus_1": 1.0}
+
+
+def _units(unit: str, group_ids: Any, case_ids: Any) -> tuple[Any, Any]:
+    """(decider clusters, report-only clusters)."""
+    if unit == "duplicate_group":
+        return group_ids, case_ids
+    if unit == "case":
+        return case_ids, group_ids
+    raise StatsError(f"unknown resample unit {unit!r}; allowed {UNITS}")
+
+
+def lr_check(
+    cfg: Config,
+    runs: Sequence[LRRun],
+    *,
+    seed_gap: float | None,
+    extended_by_this_arm: bool,
+    group_ids: Any,
+    case_ids: Any,
+) -> LRDecision:
+    """Guide §4 rule with D-067, D-087, D-098, D-163 (stream ``bootstrap/lr_check``)."""
+    decider, report = _units(cfg.get("lrcheck.resample_unit"), group_ids, case_ids)
+    return choose_lr(
+        runs,
+        default_lr=cfg.get("lrcheck.default_lr"),
+        edge_values=cfg.get("lrcheck.edge_values"),
+        original_grid=cfg.get("lrcheck.grid"),
+        seed_gap=seed_gap,
+        clusters=decider,
+        report_clusters=report,
+        n_resamples=cfg.get("lrcheck.compare_resamples"),
+        level=cfg.get("lrcheck.compare_ci_level"),
+        rng=stream(cfg, "bootstrap", "lr_check"),
+        no_learning_epoch=cfg.get("lrcheck.no_learning_epoch"),
+        step_down_flag=cfg.get("lrcheck.step_down_flag"),
+        step_down_max=cfg.get("lrcheck.step_down_max"),
+        extended_by_this_arm=extended_by_this_arm,
+    )
+
+
+def ceiling_check(
+    cfg: Config,
+    runs: Mapping[int, CeilingRun],
+    *,
+    ceiling_epoch: float,
+    group_ids: Any,
+    case_ids: Any,
+) -> CeilingResult:
+    """D-111 items 3 and 7 (stream ``bootstrap/ceiling_hit_e5_vs_e4``)."""
+    decider, report = _units(cfg.get("ceiling_hit.resample_unit"), group_ids, case_ids)
+    comp = cfg.get("ceiling_hit.comparator_epoch")
+    if comp not in COMPARATOR_OFFSETS:
+        raise StatsError(f"unknown comparator epoch {comp!r}")
+    return ceiling_hit(
+        runs,
+        ceiling_epoch=ceiling_epoch,
+        comparator_offset=COMPARATOR_OFFSETS[comp],
+        clusters=decider,
+        report_clusters=report,
+        n_resamples=cfg.get("ceiling_hit.resamples"),
+        level=cfg.get("ceiling_hit.ci_level"),
+        rng=stream(cfg, "bootstrap", "ceiling_hit_e5_vs_e4"),
+    )
+
+
+def final_contrast(
+    cfg: Config,
+    a: Mapping[str, Any],
+    b: Mapping[str, Any],
+    *,
+    group_ids: Any,
+    trusted: Mapping[str, bool] | None = None,
+) -> ContrastResult:
+    """The F8 row per primary (D-038, D-100, D-145, D-163); streams ``bootstrap/final_intervals``
+    and ``permutation/sign_flip_confirmatory``."""
+    if cfg.get("stats.resample_unit") != "duplicate_group":
+        raise StatsError("D-100: the confirmatory contrast resamples D-037 groups")
+    margins = cfg.get("analysis.margins.primary")
+    return paired_contrast(
+        a,
+        b,
+        clusters=group_ids,
+        margins={m: margins[m] for m in a},
+        alpha=cfg.get("analysis.alpha"),
+        ci_level=cfg.get("stats.ci_level"),
+        ci_method=cfg.get("stats.ci_method"),
+        tost_methods=cfg.get("stats.tost_methods"),
+        n_boot=cfg.get("stats.bootstrap_resamples"),
+        n_perm=cfg.get("stats.permutation_resamples"),
+        perm_batch=PERM_BATCH,
+        rng_boot=stream(cfg, "bootstrap", "final_intervals"),
+        rng_perm=stream(cfg, "permutation", "sign_flip_confirmatory"),
+        trusted=trusted,
+    )
+
+
+def shadow_check(
+    cfg: Config,
+    *,
+    curve: Sequence[float],
+    monitor: Mapping[int, Mapping[str, Any]],
+    val_losses: Mapping[int, tuple[Any, Any]],
+    case_ids: Any,
+) -> dict[str, Any]:
+    """D-031: replay the curve; where a pick differs, compare the two checkpoints on the monitor
+    and on val loss. Stream ``bootstrap/shadow_check`` (in ``code/`` main from 5f1a6a0); its
+    settings are ``???`` until Ask 2 (G7), so this raises until both land.
+
+    ``monitor``: checkpoint index -> {metric: per-case scores on the 64 monitor cases}.
+    ``val_losses``: checkpoint index -> (per-case NLL, tokens) on V.
+    """
+    rng = stream(cfg, "bootstrap", "shadow_check")
+    metrics = cfg.get("shadow.monitor_metrics")
+    n_mon = cfg.get("shadow.monitor_resamples")
+    n_loss = cfg.get("shadow.loss_gap_resamples")
+    level = cfg.get("shadow.ci_level")
+    mon_unit = cfg.get("shadow.monitor_resample_unit")
+    if mon_unit != "case":
+        raise StatsError(f"monitor resample unit {mon_unit!r} not implemented (G7)")
+    loss_unit = cfg.get("lrcheck.resample_unit")
+    res = shadow_replay(curve, cfg.get("shadow.patience"), cfg.get("shadow.threshold"))
+    out: dict[str, Any] = {"replay": res, "comparisons": {}}
+    for p, r in res.replays.items():
+        if not res.differs[p]:
+            continue
+        x, y = r.pick, res.rule
+        a = {m: monitor[x][m] for m in metrics}
+        b = {m: monitor[y][m] for m in metrics}
+        n_cases = len(next(iter(a.values())))
+        mon = paired_intervals(
+            a, b, clusters=list(range(n_cases)), n_resamples=n_mon, level=level, rng=rng
+        )
+        clusters = case_ids if loss_unit == "case" else None
+        if clusters is None:
+            raise StatsError("pass case ids; group ids for the val-loss gap arrive with M6")
+        gap = loss_differences(
+            {x: val_losses[x], y: val_losses[y]},
+            [(x, y)],
+            clusters=clusters,
+            n_resamples=n_loss,
+            level=level,
+            rng=rng,
+        )[(x, y)]
+        out["comparisons"][p] = {"monitor": mon, "val_loss_gap": gap}
+    return out
