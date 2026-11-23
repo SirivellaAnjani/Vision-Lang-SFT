@@ -1,0 +1,94 @@
+{
+ "_about": "Copied from RadEval tests/test_basics.py at the pinned commit (M5 spec §6 T-RE-1: aggregates at the file's own tolerances).",
+ "source": "https://github.com/jbdel/RadEval/blob/d412dc2da7df92f72d0b7128aee57b0237ec1b9a/tests/test_basics.py",
+ "radeval_commit": "d412dc2da7df92f72d0b7128aee57b0237ec1b9a",
+ "source_sha256": "60324cff00e4f12591ae5b5f6f2f4edc0c5e76a609a459e5059971969cd44805",
+ "metrics": [
+  "radgraph",
+  "bleu",
+  "rouge",
+  "bertscore",
+  "f1chexbert",
+  "ratescore",
+  "radcliq",
+  "temporal"
+ ],
+ "refs": [
+  "No acute cardiopulmonary process.",
+  "No radiographic findings to suggest pneumonia.",
+  "1.Status post median sternotomy for CABG with stable cardiac enlargement and calcification of the aorta consistent with atherosclerosis.Relatively lower lung volumes with no focal airspace consolidation appreciated.Crowding of the pulmonary vasculature with possible minimal perihilar edema, but no overt pulmonary edema.No pleural effusions or pneumothoraces.",
+  "1. Left PICC tip appears to terminate in the distal left brachiocephalic vein.2. Mild pulmonary vascular congestion.3. Interval improvement in aeration of the lung bases with residual streaky opacity likely reflective of atelectasis.Interval resolution of the left pleural effusion.",
+  "No definite acute cardiopulmonary process.Enlarged cardiac silhouette could be accentuated by patient's positioning.",
+  "Increased mild pulmonary edema and left basal atelectasis."
+ ],
+ "hyps": [
+  "No acute cardiopulmonary process.",
+  "No radiographic findings to suggest pneumonia.",
+  "Status post median sternotomy for CABG with stable cardiac enlargement and calcification of the aorta consistent with atherosclerosis.",
+  "Relatively lower lung volumes with no focal airspace consolidation appreciated.",
+  "Crowding of the pulmonary vasculature with possible minimal perihilar edema, but no overt pulmonary edema.",
+  "No pleural effusions or pneumothoraces."
+ ],
+ "expected": {
+  "radgraph_simple": {
+   "value": 0.41111111111111115,
+   "rel": 0.01
+  },
+  "radgraph_partial": {
+   "value": 0.41111111111111115,
+   "rel": 0.01
+  },
+  "radgraph_complete": {
+   "value": 0.41111111111111115,
+   "rel": 0.01
+  },
+  "bleu": {
+   "value": 0.16681006823938177,
+   "rel": 0.01
+  },
+  "bertscore": {
+   "value": 0.6327474117279053,
+   "rel": 0.01
+  },
+  "rouge1": {
+   "value": 0.44681719607092746,
+   "rel": 0.01
+  },
+  "rouge2": {
+   "value": 0.4205128205128205,
+   "rel": 0.01
+  },
+  "rougeL": {
+   "value": 0.44681719607092746,
+   "rel": 0.01
+  },
+  "f1chexbert_5_micro_f1": {
+   "value": 0.2857142857142857,
+   "rel": 0.01
+  },
+  "f1chexbert_all_micro_f1": {
+   "value": 0.3333333333333333,
+   "rel": 0.01
+  },
+  "f1chexbert_5_macro_f1": {
+   "value": 0.13333333333333333,
+   "rel": 0.01
+  },
+  "f1chexbert_all_macro_f1": {
+   "value": 0.08333333333333333,
+   "rel": 0.01
+  },
+  "ratescore": {
+   "value": 0.5877872073859466,
+   "rel": 0.01
+  },
+  "radcliq_v1": {
+   "value": 1.4997,
+   "rel": 0.05
+  },
+  "temporal_f1": {
+   "value": 0.500000000075,
+   "rel": 0.01
+  }
+ }
+}

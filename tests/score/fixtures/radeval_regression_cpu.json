@@ -1,0 +1,74 @@
+{
+ "_about": "Copied from RadEval tests/fixtures/{regression_samples.py,expected_scores_cpu.json} at the pinned commit (M5 spec §6 T-RE-1; rel_tol 1e-4 as in tests/test_regression.py).",
+ "source": [
+  "https://github.com/jbdel/RadEval/blob/d412dc2da7df92f72d0b7128aee57b0237ec1b9a/tests/fixtures/regression_samples.py",
+  "https://github.com/jbdel/RadEval/blob/d412dc2da7df92f72d0b7128aee57b0237ec1b9a/tests/fixtures/expected_scores_cpu.json"
+ ],
+ "radeval_commit": "d412dc2da7df92f72d0b7128aee57b0237ec1b9a",
+ "source_sha256": [
+  "7745d1590ab509a7b168eec0c24f27f9c8e6fd5f39499ed194b1a6e19b7ea6cd",
+  "0ffa2b33d89299e1654229cabcdd513287c6e8ccb46e9d97a49416280bc4888c"
+ ],
+ "refs": [
+  "No acute cardiopulmonary process.",
+  "Mild cardiomegaly with small bilateral pleural effusions and basilar atelectasis.",
+  "1. Left PICC tip appears to terminate in the distal left brachiocephalic vein.2. Mild pulmonary vascular congestion.",
+  "No definite acute cardiopulmonary process. Enlarged cardiac silhouette could be accentuated by patient's positioning.",
+  "Increased mild pulmonary edema and left basal atelectasis."
+ ],
+ "hyps": [
+  "No acute cardiopulmonary process.",
+  "Mildly enlarged cardiac silhouette with small pleural effusions and dependent bibasilar atelectasis.",
+  "Relatively lower lung volumes with no focal airspace consolidation appreciated.",
+  "Crowding of the pulmonary vasculature with possible minimal perihilar edema, but no overt pulmonary edema.",
+  "No pleural effusions or pneumothoraces."
+ ],
+ "expected": {
+  "default": {
+   "bleu": 0.0826,
+   "rouge1": 0.3224,
+   "rouge2": 0.26,
+   "rougeL": 0.3224
+  },
+  "per_sample": {
+   "bleu": [
+    0.9999999992291674,
+    3.50843969530069e-05,
+    5.893675610160288e-17,
+    7.432998183959223e-17,
+    1.6581659742139797e-16
+   ],
+   "rouge1": [
+    1.0,
+    0.5454545454545454,
+    0.0,
+    0.06666666666666667,
+    0.0
+   ],
+   "rouge2": [
+    1.0,
+    0.3,
+    0.0,
+    0.0,
+    0.0
+   ],
+   "rougeL": [
+    1.0,
+    0.5454545454545454,
+    0.0,
+    0.06666666666666667,
+    0.0
+   ]
+  },
+  "detailed": {
+   "bleu": 0.0826,
+   "bleu_1": 0.1867,
+   "bleu_2": 0.1532,
+   "bleu_3": 0.1189,
+   "rouge1": 0.3224,
+   "rouge2": 0.26,
+   "rougeL": 0.3224
+  }
+ },
+ "rel_tol": 0.0001
+}
