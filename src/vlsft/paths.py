@@ -4,6 +4,10 @@
 (a CI test checks it). Paths are relative to the root key ``paths.server_root``; never ``~``.
 
 Run ``python -m vlsft.paths --make-skeleton <root>`` to create the skeleton's folders (CI uses it).
+
+D-173 adds a second root on the container's local disk, ``/opt/dlproject``. ``LOCAL_TREE`` must
+equal the block between ``LOCAL-TREE-START`` and ``LOCAL-TREE-END``; ``--make-local <root>``
+creates its folders.
 """
 
 from __future__ import annotations
@@ -16,6 +20,7 @@ from pathlib import Path, PurePosixPath
 SERVER_TREE: tuple[str, ...] = (
     "README.md",
     "env.sh",
+    "env.local.sh",
     "secrets/",
     "code/",
     "results/",
@@ -26,6 +31,7 @@ SERVER_TREE: tuple[str, ...] = (
     "models/",
     "models/Qwen2.5-VL-3B-Instruct/",
     "models/Qwen2.5-VL-3B-Instruct.sha256",
+    "models/scorers-v1/",
     "models/<name>-<rev8>/",
     "envs/train/",
     "envs/score/",
@@ -49,16 +55,26 @@ SKELETON_DIRS: tuple[str, ...] = (
     "scratch/",
     "data/processed/",
     "models/",
-    "envs/",
+)
+
+LOCAL_ROOT = "/opt/dlproject"  # D-173: the container-local root for everything that locks
+LOCAL_TREE: tuple[str, ...] = (
+    "envs/train/",
+    "envs/score/",
     "tools/",
-    "cache/hf/",
+    "tools/python/",
     "cache/uv/",
+    "cache/hf/",
     "cache/xdg/",
+    "cache/nv/",
     "cache/torch/",
     "cache/pip/",
     "cache/triton/",
     "cache/wandb/",
+    "wandb/",
+    "test-assets/",
 )
+LOCAL_DIRS: tuple[str, ...] = tuple(p for p in LOCAL_TREE if p != "tools/")
 
 _ENTRY_RE = re.compile(r"^(?P<indent>(?:│   |    )*)(?:├── |└── )(?P<name>\S+)")
 _BRACES_RE = re.compile(r"\{([^{}]+)\}")
@@ -76,12 +92,15 @@ def _expand_braces(name: str) -> list[str]:
     ]
 
 
-def parse_tree_block(text: str) -> tuple[str, ...]:
-    """Parse the tree between TREE-START and TREE-END into relative paths."""
+def parse_tree_block(text: str, marker: str = "TREE") -> tuple[str, ...]:
+    """Parse the tree between ``<marker>-START`` and ``<marker>-END`` into relative paths."""
+    # The marker must not be the tail of a longer one (TREE inside LOCAL-TREE).
+    start = re.compile(rf"(?<![A-Za-z-]){re.escape(marker)}-START")
+    end = re.compile(rf"(?<![A-Za-z-]){re.escape(marker)}-END")
     try:
-        block = text.split("TREE-START", 1)[1].split("TREE-END", 1)[0]
+        block = end.split(start.split(text, maxsplit=1)[1], maxsplit=1)[0]
     except IndexError as exc:
-        raise ValueError("no TREE-START ... TREE-END block") from exc
+        raise ValueError(f"no {marker}-START ... {marker}-END block") from exc
     stack: list[str | None] = []
     out: list[str] = []
     for line in block.splitlines():
@@ -116,11 +135,26 @@ def make_skeleton(root: Path) -> list[Path]:
     return made
 
 
+def make_local(root: Path) -> list[Path]:
+    """Create the local-disk folders under ``root`` (D-173; existing ones are left alone)."""
+    if str(root).startswith("~"):
+        raise ValueError("never use ~ for the local root")
+    made = []
+    for rel in LOCAL_DIRS:
+        path = root / PurePosixPath(rel)
+        path.mkdir(parents=True, exist_ok=True)
+        made.append(path)
+    return made
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--make-skeleton", metavar="ROOT", type=Path, required=True)
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--make-skeleton", metavar="ROOT", type=Path)
+    group.add_argument("--make-local", metavar="LOCAL_ROOT", type=Path)
     args = parser.parse_args()
-    for path in make_skeleton(args.make_skeleton):
+    made = make_skeleton(args.make_skeleton) if args.make_skeleton else make_local(args.make_local)
+    for path in made:
         print(path)
 
 

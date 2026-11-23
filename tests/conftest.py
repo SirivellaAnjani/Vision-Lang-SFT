@@ -46,6 +46,7 @@ def minimal_base() -> dict[str, Any]:
             "positive_control": leaf(7005),
             "power_grid": leaf(7006),
             "n5_control": leaf(7007),
+            "batchcheck": leaf(7008),
         },
         "thresholds": {"p4_max": leaf(0.5, "candidate")},
         "plain": 3,
@@ -67,3 +68,33 @@ def write_cfg(tmp_path: Path):
         return b, a
 
     return _write
+
+
+# ----- U4a test assets (track small-downloads P3; M1 spec §2.13 T3) -----
+ASSETS_ENV = "VLSFT_TEST_ASSETS"
+REQUIRE_ENV = "VLSFT_REQUIRE_TEST_ASSETS"
+QWEN_3B = "Qwen2.5-VL-3B-Instruct-66285546"
+TINY = "tiny-Qwen2_5_VLForConditionalGeneration-a2ae4f40"
+
+
+@pytest.fixture
+def hf_assets():
+    """Return a function folder -> Path under $VLSFT_TEST_ASSETS.
+
+    Skips when the variable is unset or the folder is missing; fails instead when
+    VLSFT_REQUIRE_TEST_ASSETS=1 (CI), so a broken cache can't become a silent skip.
+    """
+    import os
+
+    def _get(folder: str) -> Path:
+        root = os.environ.get(ASSETS_ENV)
+        required = os.environ.get(REQUIRE_ENV) == "1"
+        path = Path(root) / folder if root else None
+        if path is None or not path.is_dir():
+            msg = f"test assets {folder!r} not found (set {ASSETS_ENV})"
+            if required:
+                pytest.fail(msg)
+            pytest.skip(msg)
+        return path
+
+    return _get

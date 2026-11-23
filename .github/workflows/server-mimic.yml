@@ -34,10 +34,12 @@ jobs:
       run:
         shell: bash
     env:
-      # The same places as on the server (plan §5.1; the server tree in CLAUDE.md).
-      UV_PROJECT_ENVIRONMENT: /data/DLproject/envs/train
-      UV_CACHE_DIR: /data/DLproject/cache/uv
-      UV_PYTHON_INSTALL_DIR: /data/DLproject/tools/python
+      # The same places as on the server: environments and caches on the local disk (D-173).
+      UV_PROJECT_ENVIRONMENT: /opt/dlproject/envs/train
+      UV_CACHE_DIR: /opt/dlproject/cache/uv
+      UV_PYTHON_INSTALL_DIR: /opt/dlproject/tools/python
+      # Test assets where the server keeps them (local disk, D-173; M1 spec §2.13 T4).
+      VLSFT_TEST_ASSETS: /opt/dlproject/test-assets
     steps:
       - name: Disk space at start
         run: df -h
@@ -45,8 +47,8 @@ jobs:
       - name: glibc (the server reports 2.31)
         run: ldd --version | sed -n 1p  # sed reads all input: no SIGPIPE under pipefail
 
-      - name: Server root
-        run: mkdir -p /data/DLproject
+      - name: Server root and local root (D-173)
+        run: mkdir -p /data/DLproject /opt/dlproject
 
       # The server container has git 2.25 (runbook); the plain image has none. The
       # manifest needs it for the commit hash, and push_results.sh for the results repo.
@@ -68,7 +70,9 @@ jobs:
         run: uv sync --locked
 
       - name: Server folders from the folder constant (M0 spec §2.7)
-        run: uv run --locked python -m vlsft.paths --make-skeleton /data/DLproject
+        run: |
+          uv run --locked python -m vlsft.paths --make-skeleton /data/DLproject
+          uv run --locked python -m vlsft.paths --make-local /opt/dlproject
 
       - name: Import check
         run: >-
@@ -78,7 +82,18 @@ jobs:
           assert not torch.cuda.is_available();
           print('transformers', transformers.__version__, 'trl', trl.__version__, 'peft', peft.__version__, 'PIL', PIL.__version__)"
 
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /opt/dlproject/test-assets
+          key: hf-test-assets-mimic-${{ hashFiles('tests/assets/hf_test_assets.json') }}
+
+      - name: Test assets (pinned, hash-checked; plan U4a)
+        run: uv run --locked python scripts/fetch_test_assets.py tests/assets/hf_test_assets.json "$VLSFT_TEST_ASSETS"
+
       - name: Tests (CPU, in the server-like container)
+        env:
+          VLSFT_REQUIRE_TEST_ASSETS: "1"
+          HF_HUB_OFFLINE: "1"
         run: uv run --locked pytest -m "not gpu and not slow and not radeval"
 
       - name: Disk space at end

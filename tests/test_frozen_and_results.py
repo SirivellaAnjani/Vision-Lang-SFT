@@ -178,3 +178,20 @@ def test_failed_commit_leaves_no_half_made_folder(tmp_path: Path) -> None:
     assert not (root / "results" / "runs" / RUN_ID).exists()
     hook.unlink()
     assert _push(root).returncode == 0
+
+
+def test_freeze_command_line(tmp_path, capsys) -> None:
+    """M1 spec §1.2: ``python -m vlsft.frozen freeze …`` prints the folder and its pin."""
+    from vlsft import frozen as F
+
+    run = tmp_path / "runs" / "pilot-prep-A1-s42-p0b-20261123-000000-abcdef"
+    run.mkdir(parents=True)
+    (run / "split.csv").write_text("uid\n1\n", encoding="utf-8")
+    (run / "STATUS").write_text("done\n", encoding="utf-8")
+    processed = tmp_path / "processed"
+    processed.mkdir()
+    args = ["freeze", "--run", str(run), "--name", "split", "--version", "1"]
+    assert F.main([*args, "--processed", str(processed), "split.csv"]) == 0
+    pin = capsys.readouterr().out.strip().splitlines()[-1].split()[-1]
+    chk = ["check", "--processed", str(processed), "--name", "split", "--version", "1"]
+    assert F.main([*chk, "--sha256", pin]) == 0

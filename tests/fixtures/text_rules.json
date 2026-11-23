@@ -1,0 +1,23 @@
+{
+  "_about": "Shared input -> output pairs for the text rules (M1 spec §2.4 N1, N3, N6; D-091, D-104, D-174). M5's scorer suite asserts the same strip_xxxx pairs, so the two copies can't drift.",
+  "model_input_text": [
+    ["  Heart size normal.\n\nLungs   clear. ", "Heart size normal. Lungs clear."],
+    ["No XXXX of effusion.", "No XXXX of effusion."],
+    ["\tA B ", "A B"],
+    ["", ""]
+  ],
+  "group_key_text": [
+    ["Heart size normal. Lungs clear.", "heart size normal lungs clear"],
+    ["bilaterally.There is", "bilaterally there is"],
+    ["T12-L1 x-XXXX", "t12 l1 x xxxx"],
+    ["No acute disease!!", "no acute disease"]
+  ],
+  "strip_xxxx": [
+    ["No XXXX of a pleural effusion.", "No of a pleural effusion."],
+    ["Normal chest x-XXXX.", "Normal chest x-."],
+    ["Midline sternotomy XXXX .", "Midline sternotomy."],
+    ["No acute disease .", "No acute disease ."],
+    ["XXXX XXXX opacities", "opacities"],
+    ["XX and XXXXX", "XX and X"]
+  ]
+}

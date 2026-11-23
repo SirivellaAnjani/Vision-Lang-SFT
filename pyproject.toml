@@ -29,6 +29,14 @@ dependencies = [
     "numpy",
     # M2 stats (track code-lane-2, P1): 1.17.x is the last SciPy for Python 3.11; `rng=` needs >= 1.15.
     "scipy==1.17.1",
+    # M1 data (D-174, spec planning/specs/M1.md §4.4): the split (D-089/D-099), copy measures
+    # (D-040), the report-only pHash (D-105), and parquet reading (D-143 P-4: by local path).
+    "scikit-learn==1.9.1",
+    "spacy==3.8.18",
+    "en-core-web-sm",
+    "nltk==3.10.4",
+    "imagehash==4.3.2",
+    "pyarrow",
 ]
 
 [dependency-groups]
@@ -57,6 +65,9 @@ explicit = true
 [tool.uv.sources]
 torch = [{ index = "pytorch-cu126" }]
 torchvision = [{ index = "pytorch-cu126" }]
+# spaCy's English model 3.8.0 as a URL wheel, installed with the environment; nothing downloads
+# at run time (D-174; considerations B3). MIT licence.
+en-core-web-sm = { url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl" }
 
 [tool.pytest.ini_options]
 minversion = "8.0"
@@ -68,12 +79,15 @@ markers = [
     "slow: takes more than about a minute",
     "radeval: needs the RadEval scoring environment",
     "train_env: needs the full training environment (torch, transformers); deselected on the laptop",
+    "hf_light: needs transformers + tokenizers + jinja2 and the test assets, not torch (laptop-safe)",
 ]
 
 [tool.ruff]
 line-length = 100
 target-version = "py311"
 src = ["src", "tests"]
+# Vendored verbatim (licence header inside); keep its original layout.
+extend-exclude = ["src/vlsft/vendor/summeval_fragments.py"]
 
 [tool.ruff.lint]
 # Plan §9 item 1.

@@ -122,3 +122,71 @@ def verify_model(model_dir: Path, sha_file: Path) -> None:
     if recorded != got:
         bad = sorted(n for n in set(recorded) | set(got) if recorded.get(n) != got.get(n))
         raise HashMismatchError(f"{model_dir}: differs from {sha_file.name} in {bad}")
+
+
+# File lists per frozen input (M1 spec S11; S4 review m-3), so nothing is typed by hand.
+PRESETS = {
+    "split": (
+        "split.csv",
+        "references.jsonl",
+        "near_dup_pairs.csv",
+        "near_dup_summary.json",
+        "thumbs64.npy",
+        "thumbs64_uids.txt",
+        "split_attempts.jsonl",
+        "split_tolerances.json",
+        "placement_log.csv",
+        "slice_table.csv",
+        "funnel.json",
+        "stop_check.json",
+    ),
+    "monitor_ids": ("monitor_ids.csv",),
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """``python -m vlsft.frozen freeze --run R --name N --version V --processed P FILE...``.
+
+    Prints the new folder and its pin (the hash to put in ``configs/base.yaml``). M1 spec §1.2.
+    """
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="python -m vlsft.frozen", description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    f = sub.add_parser("freeze", help="copy a run's files into a new frozen version folder")
+    f.add_argument("--run", type=Path, required=True, help="the run folder to copy from")
+    f.add_argument("--name", required=True)
+    f.add_argument("--version", type=int, required=True)
+    f.add_argument("--processed", type=Path, required=True, help="data/processed root")
+    f.add_argument("files", nargs="*", help="paths relative to the run folder")
+    f.add_argument("--preset", choices=sorted(PRESETS), help="the file list for a known input")
+    c = sub.add_parser("check", help="re-hash a frozen folder against a pin")
+    c.add_argument("--processed", type=Path, required=True)
+    c.add_argument("--name", required=True)
+    c.add_argument("--version", type=int, required=True)
+    c.add_argument("--sha256", required=True)
+    args = parser.parse_args(argv)
+    if args.cmd == "freeze":
+        status = (args.run / "STATUS").read_text(encoding="utf-8").strip()
+        if status != "done":
+            parser.error(f"run {args.run.name} has STATUS {status!r}; only a done run is frozen")
+        files = list(args.files) + list(PRESETS.get(args.preset, ()))
+        if not files:
+            parser.error("give --preset or the files to freeze")
+        folder, pin = freeze(
+            run_folder=args.run,
+            files=files,
+            processed_root=args.processed,
+            name=args.name,
+            version=args.version,
+        )
+        print(f"frozen {folder}")
+        print(f"sha256 {pin}")
+    else:
+        load_frozen(args.processed, args.name, args.version, args.sha256)
+        print("ok")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

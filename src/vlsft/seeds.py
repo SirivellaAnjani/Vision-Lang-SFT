@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 # Auxiliary purposes (D-158) and their named uses. Append-only.
 USE_INDEX: Mapping[str, Mapping[str, int]] = {
-    "donor_map": {"opposite_label": 0, "same_label": 1},  # D-039
+    "donor_map": {"opposite_label": 0, "same_label": 1, "p2_plumbing": 2},  # D-039; 2: D-174
     "monitor_subset": {"draw": 0},  # D-113
     "bootstrap": {
         "ceiling_hit_e5_vs_e4": 0,
@@ -32,6 +32,7 @@ USE_INDEX: Mapping[str, Mapping[str, int]] = {
     "positive_control": {"injection": 0},  # D-147
     "power_grid": {"simulation": 0},  # D-153
     "n5_control": {"draw": 0},  # plan v5 N5 note
+    "batchcheck": {"shuffle": 0},  # M5's batch check (D-174 §4.3 (b); M5 spec §3.9)
 }
 AUX_PURPOSES = tuple(USE_INDEX)
 SPLIT_REDRAW_ATTEMPTS = 10  # D-089 item 4: re-draws with split+1, split+2, ... up to 10 attempts
