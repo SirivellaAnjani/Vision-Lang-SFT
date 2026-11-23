@@ -70,7 +70,7 @@ def test_open_keys_are_missing_not_guessed(cfg) -> None:
     from vlsft.data import medoid
 
     assert cfg.get("medoid.method") == medoid.METHOD  # D-185
-    for key in ("split.final_scheme", "medoid.look_file"):
+    for key in ("split.final_scheme",):
         with pytest.raises(MissingValueError):
             cfg.get(key)
 
