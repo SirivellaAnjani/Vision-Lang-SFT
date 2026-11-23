@@ -170,7 +170,7 @@ def test_a_failure_marks_the_train_folder_failed(tmp_path: Path, hf_assets) -> N
     model_dir = hf_assets(conftest.TINY)
     root, cfg = make_server(tmp_path, "Bt")
     cases = SM.load_cases(root / "data/open-i-test", cfg.get("data.source.shard_sha256"), 2)
-    with pytest.raises(OSError):  # transformers: no model files in a missing folder
+    with pytest.raises((OSError, ValueError)):  # a missing model folder (HFValidationError)
         SM.run_arm(
             cfg,
             root,
