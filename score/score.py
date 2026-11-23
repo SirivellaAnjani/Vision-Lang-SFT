@@ -1,0 +1,475 @@
+"""M5 scoring entry point (DLProject planning/specs/M5.md v1.0 §3.7; D-172).
+
+Run in ``envs/score`` on the server, from the repo checkout:
+``UV_PROJECT_ENVIRONMENT=/opt/dlproject/envs/score uv run --project score python score/score.py
+--stage pilot --pilot gen --runs <generation run IDs> [--cache-from <score run IDs>]``.
+
+Modes:
+- ``gen``: score generation runs' ``generations.jsonl`` against the frozen reference table;
+- ``pairs``: score a hand-made pairs file (spec §3.10);
+- ``refcheck``: reference-only checks (spec §3.8);
+- ``batchcheck``: one judge pass of C1's measurement (spec §3.9), never touching the pair cache;
+- ``batchcheck-report``: compare earlier ``batchcheck`` passes.
+
+Our code is not installed in ``envs/score``: this script puts ``<repo>/src`` and ``<repo>/score``
+on ``sys.path`` (spec §2.2), then pins the card before anything imports torch.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+REPO = Path(__file__).resolve().parent.parent
+for _p in (REPO / "score", REPO / "src"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+from vlsft_score import cache as cache_mod  # noqa: E402
+from vlsft_score import job, load, models, modes, pipeline, table  # noqa: E402
+from vlsft_score.green_parse import PARSE_RULE  # noqa: E402
+from vlsft_score.text import (  # noqa: E402
+    TEXT_RULES_VERSION,
+    normalize_ws,
+    scored_text,
+    too_short_threshold,
+)
+
+from vlsft import frozen, seeds  # noqa: E402
+from vlsft.config import Config, load_config  # noqa: E402
+from vlsft.manifest import finalize_manifest  # noqa: E402
+
+GEN_FILE = "generations.jsonl"
+JUDGE_FILE = "judge_texts.jsonl"
+PASSES = {"B1a": 1, "B1b": 1, "B1c": 1, "B8-in": 8, "B8-sh": 8}
+
+
+def parse_args(argv: list[str] | None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(prog="score.py", description=__doc__.split("\n\n")[0])
+    p.add_argument("--base", type=Path, default=REPO / "configs" / "base.yaml")
+    p.add_argument(
+        "--arm",
+        type=Path,
+        default=REPO / "configs" / "arms" / "Bt.yaml",
+        help="any arm file: scoring keys are shared, the file only satisfies load_config",
+    )
+    p.add_argument("--stage", required=True)
+    p.add_argument("--pilot", action="store_true")
+    p.add_argument("--phase", help="run-ID phase (default: the stage)")
+    p.add_argument("--root", type=Path, help="server root (default: paths.server_root)")
+    p.add_argument("--device", help="override scoring.device, e.g. cuda:1 for pass B1c")
+    sub = p.add_subparsers(dest="mode", required=True)
+    g = sub.add_parser("gen")
+    g.add_argument("--runs", nargs="+", required=True, help="generation run IDs")
+    g.add_argument("--cache-from", nargs="*", default=[], help="earlier score run IDs")
+    q = sub.add_parser("pairs")
+    q.add_argument("--pairs", type=Path, required=True)
+    q.add_argument("--what", required=True, help="variant suffix, e.g. swap, c1probe, d147")
+    q.add_argument("--cache-from", nargs="*", default=[])
+    sub.add_parser("refcheck")
+    b = sub.add_parser("batchcheck")
+    b.add_argument("--runs", nargs="+", required=True)
+    b.add_argument("--pass", dest="pass_name", choices=sorted(PASSES), required=True)
+    r = sub.add_parser("batchcheck-report")
+    r.add_argument("--passes", nargs="+", required=True, help="batchcheck score run IDs")
+    return p.parse_args(argv)
+
+
+def _sha_file(folder: Path) -> Path:
+    return folder.parent / f"{folder.name}.sha256"
+
+
+def _references(cfg: Config, root: Path) -> tuple[dict[str, dict[str, Any]], Path]:
+    folder = frozen.load_frozen(
+        root / "data" / "processed",
+        cfg.get("scoring.references.name"),
+        int(cfg.get("scoring.references.version")),
+        cfg.get("scoring.references.sha256"),
+    )
+    return load.read_references(folder), folder / load.REFERENCES_FILE
+
+
+def _settings(cfg: Config, threshold: float) -> pipeline.Settings:
+    forms = cfg.get("scoring.forms")
+    return pipeline.Settings(
+        forms=tuple(forms["forms"]),
+        key_rule=cfg.get("scoring.cache.key"),
+        none_patterns=cfg.get("scoring.green.none_pattern"),
+        batch_size=int(cfg.get("scoring.green.batch_size")),
+        near_cap_margin=int(cfg.get("scoring.green.near_cap_margin")),
+        too_short_threshold=threshold,
+        optional_metrics=tuple(cfg.get("scoring.metrics.nice_to_have")),
+    )
+
+
+def _fingerprint(cfg: Config, model_hashes: dict[str, str]) -> str:
+    return cache_mod.fingerprint(
+        {
+            "radeval_commit": cfg.get("scoring.radeval.commit"),
+            "green_revision": cfg.get("scoring.green.revision"),
+            "model_sha256_files": model_hashes,
+            "pins": cfg.get("scoring.models.pins"),
+            "green_batch_size": cfg.get("scoring.green.batch_size"),
+            "judge": {"do_sample": False, "dtype": "float16", "max_length": 2048, "words": 300},
+            "text_rules": TEXT_RULES_VERSION,
+        }
+    )
+
+
+def _check_scheme(cfg: Config) -> str | None:
+    return load.final_scheme(cfg)
+
+
+def _write_results(folder: Path, res: pipeline.ScoreResult, header: dict[str, Any]) -> None:
+    table.write_scores(folder / "scores.jsonl", res.rows)
+    table.write_json(folder / "corpus.json", res.corpus)
+    table.write_json(
+        folder / "guards.json",
+        {
+            "groups": res.guards,
+            "job": res.job_guards,
+            "removed_metrics": res.removed_metrics,
+            "optional_errors": res.optional_errors,
+            "cache_stats": res.cache_stats,
+        },
+    )
+    table.write_jsonl(folder / "radgraph_annotations.jsonl", res.annotations)
+    table.write_json(folder / "results_header.json", header)
+
+
+def _score(
+    args: argparse.Namespace,
+    cfg: Config,
+    root: Path,
+    items: list[pipeline.Item],
+    *,
+    arms: list[str],
+    seed: int | None,
+    variant: str,
+    inputs: dict[str, Path],
+    parent_runs: list[str],
+    threshold: float,
+    extra: dict[str, Any],
+) -> Path:
+    from vlsft_score.radeval_run import radeval_version
+    from vlsft_score.scorers import RadEvalScorers
+
+    green_dir = root / cfg.get("scoring.green.model_dir")
+    scorers_dir = root / cfg.get("scoring.models.scorers_dir")
+    model_pairs = [(green_dir, _sha_file(green_dir)), (scorers_dir, _sha_file(scorers_dir))]
+    model_hashes = models.verify_before(model_pairs)
+    os.environ.update(models.offline_env(scorers_dir))
+    cache = cache_mod.PairCache(_fingerprint(cfg, model_hashes), cfg.get("scoring.cache.key"))
+    cache_paths = [root / "runs" / rid / "pair_cache.jsonl" for rid in args.cache_from]
+    caches_read = cache.read_from(cache_paths)
+    settings = _settings(cfg, threshold)
+    run_id = job.score_run_id(
+        phase=args.phase or args.stage, arms=arms, seed=seed, variant=variant, cfg6=cfg.cfg6()
+    )
+    with job.run_job(root / "runs", run_id) as folder:
+        inputs = {**inputs, **{p.name: p for _, p in model_pairs}}
+        job.write_score_manifest(
+            folder,
+            cfg,
+            run_id=run_id,
+            repo=REPO,
+            inputs=inputs,
+            parent_runs=parent_runs,
+            caches_read=caches_read,
+            extra=extra,
+        )
+        before = {d: models.snapshot(d) for d, _ in model_pairs}
+        scorers = RadEvalScorers(
+            green_dir=green_dir,
+            output_dir=folder,
+            batch_size=settings.batch_size,
+            scorers_dir=scorers_dir,
+        )
+        try:
+            res = pipeline.score_items(items, scorers=scorers, cache=cache, settings=settings)
+            cache.write_new(folder / "pair_cache.jsonl")
+            cache.check_ic2(cache_paths)
+            for d, snap in before.items():
+                models.check_unchanged(d, snap)
+            header = {
+                "radeval": radeval_version(),
+                "green": {
+                    "revision": cfg.get("scoring.green.revision"),
+                    "batch_size": settings.batch_size,
+                    "num_gpus": 1,
+                    "do_sample": False,
+                    "dtype": "float16",
+                    "max_length": 2048,
+                    "make_prompt_max_words": 300,
+                },
+                "model_sha256_files": model_hashes,
+                "parse_rule": PARSE_RULE,
+                "none_pattern": dict(settings.none_patterns),
+                "text_rules": TEXT_RULES_VERSION,
+                "cache_key": settings.key_rule,
+                "forms": list(settings.forms),
+                "too_short_threshold": threshold,
+                "timing": scorers.timing(),
+                "removed_metrics": res.removed_metrics,
+            }
+            _write_results(folder, res, header)
+        finally:
+            finalize_manifest(folder, cfg)
+    return folder
+
+
+def run_gen(args: argparse.Namespace, cfg: Config, root: Path) -> Path:
+    refs, ref_file = _references(cfg, root)
+    paths = [root / "runs" / rid / GEN_FILE for rid in args.runs]
+    rows, infos = load.load_generation_files(paths)
+    t_slices = load.check_references(rows, refs, _check_scheme(cfg))
+    threshold = too_short_threshold(
+        [normalize_ws(r["impression"]) for r in refs.values()],
+        float(cfg.get("scoring.too_short.quantile")),
+    )
+    items = [
+        pipeline.Item(
+            meta={
+                "run_id": r["run_id"],
+                "arm": r["arm"],
+                "seed": r["seed"],
+                "case_id": r["case_id"],
+                "split": r["split"],
+                "input_condition": r["input_condition"],
+                "donor_pass": r["donor_pass"],
+                "plumbing_only": load.is_plumbing_only(r),
+                "hit_cap": r["hit_cap"],
+                "starts_with_impression_prefix": r["starts_with_impression_prefix"],
+            },
+            reference=refs[r["case_id"]]["impression"],
+            output=r["output"],
+        )
+        for r in rows
+    ]
+    arms = sorted({r["arm"] for r in rows})
+    seeds_seen = {r["seed"] for r in rows}
+    inputs = {f"gen/{i.path.parent.name}/{GEN_FILE}": i.path for i in infos}
+    inputs["references.jsonl"] = ref_file
+    return _score(
+        args,
+        cfg,
+        root,
+        items,
+        arms=arms,
+        seed=next(iter(seeds_seen)) if len(seeds_seen) == 1 else None,
+        variant="all",
+        inputs=inputs,
+        parent_runs=list(args.runs),
+        threshold=threshold,
+        extra={
+            "mode": "gen",
+            "files": [{"path": str(i.path), "rows": i.rows, "sha256": i.sha256} for i in infos],
+            "t_slices": t_slices,
+        },
+    )
+
+
+def run_pairs(args: argparse.Namespace, cfg: Config, root: Path) -> Path:
+    pairs, info = load.load_pairs(args.pairs)
+    threshold = float(
+        too_short_threshold(
+            [normalize_ws(p["reference"]) for p in pairs],
+            float(cfg.get("scoring.too_short.quantile")),
+        )
+    )
+    items = [
+        pipeline.Item(
+            meta={k: p[k] for k in ("pair_id", "label", "case_id", "arm", "seed")},
+            reference=p["reference"],
+            output=p["output"],
+        )
+        for p in pairs
+    ]
+    return _score(
+        args,
+        cfg,
+        root,
+        items,
+        arms=[],
+        seed=None,
+        variant=f"pairs-{args.what}",
+        inputs={args.pairs.name: args.pairs},
+        parent_runs=[],
+        threshold=threshold,
+        extra={
+            "mode": "pairs",
+            "pairs_file": str(args.pairs),
+            "rows": info.rows,
+            "note": "too_short threshold from this file's references",
+        },
+    )
+
+
+def run_refcheck(args: argparse.Namespace, cfg: Config, root: Path) -> Path:
+    from vlsft_score import radeval_run, radgraph_run
+
+    refs, ref_file = _references(cfg, root)
+    texts = [r["impression"] for r in refs.values()]
+    scorers_dir = root / cfg.get("scoring.models.scorers_dir")
+    models.verify_before([(scorers_dir, _sha_file(scorers_dir))])
+    os.environ.update(models.offline_env(scorers_dir))
+    run_id = job.score_run_id(
+        phase=args.phase or args.stage,
+        arms=["refs"],
+        seed=None,
+        variant="refcheck",
+        cfg6=cfg.cfg6(),
+    )
+    with job.run_job(root / "runs", run_id) as folder:
+        job.write_score_manifest(
+            folder,
+            cfg,
+            run_id=run_id,
+            repo=REPO,
+            inputs={"references.jsonl": ref_file},
+            parent_runs=[],
+            caches_read=[],
+            extra={"mode": "refcheck"},
+        )
+        try:
+            scored = [scored_text(t, "stripped") for t in texts]  # the primary form
+            anns = radgraph_run.annotate(scored, scorer=radgraph_run.load(scorers_dir / "radgraph"))
+            rate = radeval_run.optional("ratescore", scored, scored)
+            report = modes.refcheck_report(texts, anns, [v == 0 for v in rate])
+            report["ratescore_note"] = (
+                "RaTEScore of each stripped reference against itself; 0 read as no entity "
+                "[inferred, check at the first refcheck]"
+            )
+            table.write_json(folder / "refcheck.json", report)
+        finally:
+            finalize_manifest(folder, cfg)
+    return folder
+
+
+def run_batchcheck(args: argparse.Namespace, cfg: Config, root: Path) -> Path:
+    from vlsft_score import green_run
+
+    refs, ref_file = _references(cfg, root)
+    rows, infos = load.load_generation_files([root / "runs" / r / GEN_FILE for r in args.runs])
+    load.check_references(rows, refs, _check_scheme(cfg))
+    rows = sorted(rows, key=lambda r: (r["case_id"], r["arm"]))
+    pairs = [  # stripped form (spec §3.9)
+        (
+            scored_text(refs[r["case_id"]]["impression"], "stripped"),
+            scored_text(r["output"], "stripped"),
+        )
+        for r in rows
+    ]
+    order = list(range(len(pairs)))
+    if args.pass_name == "B8-sh":
+        order = modes.batchcheck_order(len(pairs), seeds.stream(cfg, "batchcheck", "shuffle"))
+    green_dir = root / cfg.get("scoring.green.model_dir")
+    models.verify_before([(green_dir, _sha_file(green_dir))])
+    run_id = job.score_run_id(
+        phase=args.phase or args.stage,
+        arms=sorted({r["arm"] for r in rows}),
+        seed=None,
+        variant=f"batchcheck-{args.pass_name}",
+        cfg6=cfg.cfg6(),
+    )
+    with job.run_job(root / "runs", run_id) as folder:
+        job.write_score_manifest(
+            folder,
+            cfg,
+            run_id=run_id,
+            repo=REPO,
+            inputs={
+                **{f"gen/{i.path.parent.name}/{GEN_FILE}": i.path for i in infos},
+                "references.jsonl": ref_file,
+            },
+            parent_runs=list(args.runs),
+            caches_read=[],
+            extra={
+                "mode": "batchcheck",
+                "pass": args.pass_name,
+                "order": order,
+                "device": os.environ.get("CUDA_VISIBLE_DEVICES"),
+            },
+        )
+        try:
+            scorer = green_run.load_scorer(
+                green_dir, output_dir=folder, batch_size=PASSES[args.pass_name]
+            )
+            texts_in_order = green_run.judge_texts(
+                scorer,
+                [pairs[i][0] for i in order],
+                [pairs[i][1] for i in order],
+                batch_size=PASSES[args.pass_name],
+            )
+            texts = [""] * len(pairs)
+            for pos, i in enumerate(order):
+                texts[i] = texts_in_order[pos]
+            table.write_jsonl(
+                folder / JUDGE_FILE,
+                (
+                    {"case_id": r["case_id"], "arm": r["arm"], "text": t}
+                    for r, t in zip(rows, texts, strict=True)
+                ),
+            )
+        finally:
+            finalize_manifest(folder, cfg)
+    return folder
+
+
+def run_batchcheck_report(args: argparse.Namespace, cfg: Config, root: Path) -> Path:
+    passes: dict[str, list[str]] = {}
+    arms: list[str] | None = None
+    for rid in args.passes:
+        meta = json.loads((root / "runs" / rid / "score_inputs.json").read_text(encoding="utf-8"))
+        rows = table.read_scores(root / "runs" / rid / JUDGE_FILE, numeric=())
+        passes[meta["pass"]] = [r["text"] for r in rows]
+        arms = arms or [r["arm"] for r in rows]
+    report = modes.batchcheck_report(passes, arms or [], cfg.get("scoring.green.none_pattern"))
+    run_id = job.score_run_id(
+        phase=args.phase or args.stage,
+        arms=["report"],
+        seed=None,
+        variant="batchcheck-report",
+        cfg6=cfg.cfg6(),
+    )
+    with job.run_job(root / "runs", run_id) as folder:
+        job.write_score_manifest(
+            folder,
+            cfg,
+            run_id=run_id,
+            repo=REPO,
+            inputs={},
+            parent_runs=list(args.passes),
+            caches_read=[],
+            extra={"mode": "batchcheck-report"},
+        )
+        try:
+            table.write_json(folder / "batchcheck.json", report)
+        finally:
+            finalize_manifest(folder, cfg)
+    return folder
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    cfg = load_config(args.base, args.arm, stage=args.stage, pilot=args.pilot)
+    job.set_visible_devices(args.device or cfg.get("scoring.device"))  # before torch loads
+    root = args.root or Path(cfg.get("paths.server_root"))
+    run = {
+        "gen": run_gen,
+        "pairs": run_pairs,
+        "refcheck": run_refcheck,
+        "batchcheck": run_batchcheck,
+        "batchcheck-report": run_batchcheck_report,
+    }[args.mode]
+    folder = run(args, cfg, root)
+    print(f"done {folder}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
