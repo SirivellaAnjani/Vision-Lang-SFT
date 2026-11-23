@@ -5,7 +5,8 @@ are imported inside the tests, because CI imports this file while deselecting it
 Model locations come from the environment, set as in spec §2.4:
 - ``VLSFT_GREEN_DIR``: ``models/GREEN-RadLlama2-7b-832389d5``;
 - ``VLSFT_SCORERS_DIR``: ``models/scorers-v1`` (``hf/``, ``radgraph/``, ``nltk/``).
-Tests that need a model skip when its variable is unset, unless ``VLSFT_REQUIRE_SCORERS=1``.
+Tests that need a model skip when its variable is unset, unless ``VLSFT_REQUIRE_SCORERS=1``;
+the server command sets it, so the R1 gate (T-RE-1, T-RE-3, T-RE-4) can't pass by skipping.
 T-RE-5 (offline, dead-port proxy) and T-RE-6 (P2's real judge texts) are server procedures in
 ``planning/m5_server_commands.md``; T-RE-6 is a report, not an assertion.
 """
@@ -107,9 +108,11 @@ def test_re4_direct_calls_equal_radeval_and_sklearn() -> None:
     ev = RadEval(metrics=["radgraph", "f1chexbert"], per_sample=True, show_progress=False)
     via = ev(refs=refs, hyps=hyps)
     direct = radgraph_run.score(refs, hyps, model_cache_dir=scorers / "radgraph")
-    _close([d["radgraph_partial"] for d in direct], via["radgraph_partial"], 1e-9)
-    ref_l = chexbert_run.labels(refs)
-    hyp_l = chexbert_run.labels(hyps)
+    for level in ("radgraph_simple", "radgraph_partial", "radgraph_complete"):
+        _close([d[level] for d in direct], via[level], 1e-9, level)
+    cxb = chexbert_run.load(hf_cache=scorers / "hf")
+    ref_l = chexbert_run.labels(refs, scorer=cxb)
+    hyp_l = chexbert_run.labels(hyps, scorer=cxb)
     ours = chexbert_f1.classification_report(ref_l, hyp_l, chexbert_f1.TARGET_NAMES)
     theirs = classification_report(
         ref_l, hyp_l, target_names=chexbert_f1.TARGET_NAMES, output_dict=True, zero_division=0
