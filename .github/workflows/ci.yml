@@ -19,6 +19,8 @@ jobs:
   fast:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      VLSFT_TEST_ASSETS: /home/runner/hf-test-assets  # one literal path (u4a P2)
     steps:
       - name: Disk space at start
         run: df -h
@@ -37,7 +39,19 @@ jobs:
           uv run --locked ruff check .
           uv run --locked ruff format --check .
 
+      # U4a test assets (track small-downloads P2; M1 spec §2.13 T2): pinned, hash-checked.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.VLSFT_TEST_ASSETS }}
+          key: hf-test-assets-${{ hashFiles('tests/assets/hf_test_assets.json') }}
+
+      - name: Test assets (pinned, hash-checked; plan U4a)
+        run: uv run --locked python scripts/fetch_test_assets.py tests/assets/hf_test_assets.json "$VLSFT_TEST_ASSETS"
+
       - name: Tests (CPU)
+        env:
+          VLSFT_REQUIRE_TEST_ASSETS: "1"
+          HF_HUB_OFFLINE: "1"
         run: uv run --locked pytest -m "not gpu and not slow and not radeval"
 
       - name: Disk space at end

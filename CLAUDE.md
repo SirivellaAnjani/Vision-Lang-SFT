@@ -130,12 +130,14 @@ Claude never runs server commands. Claude writes one-line commands and the user 
 
 ## Commands
 - **Never `uv sync` or `uv run` this project on the laptop.** It would install torch (DLProject rule 3). The lock covers Linux x86_64 only, so a laptop sync stops with "not compatible with the lockfile's supported environments".
-- **Laptop tests (light; no training stack):**
-  `uv run --isolated --no-project --python 3.11 --with pytest==9.2.0 --with hypothesis==6.170.17 --with pyyaml==6.0.4 --with numpy==2.4.6 --with scipy==1.17.1 -- pytest -m "not gpu and not slow and not radeval and not train_env"`
+- **Laptop tests (light; no training stack; M1 adds the data wheels, D-174 §4.7):**
+  `uv run --isolated --no-project --python 3.11 --with pytest==9.2.0 --with hypothesis==6.170.17 --with pyyaml==6.0.4 --with numpy==2.4.6 --with scipy==1.17.1 --with pillow==13.0.0 --with pyarrow==26.0.1 --with scikit-learn==1.9.1 --with imagehash==4.3.2 --with pywavelets==1.9.0 -- pytest -m "not gpu and not slow and not radeval and not train_env and not hf_light"`
+- **Laptop `hf_light` tests** (transformers without torch; the U4a assets fetched once with `python scripts/fetch_test_assets.py tests/assets/hf_test_assets.json <assets folder>`): the same command plus `--with transformers==4.57.6 --with tokenizers==0.22.2 --with jinja2==3.1.6 --with huggingface-hub==0.36.2 --with safetensors==0.8.0`, the environment variable `VLSFT_TEST_ASSETS=<assets folder>`, and `-m hf_light`.
 - **Laptop lint:** `uvx ruff@0.17.6 check .` and `uvx ruff@0.17.6 format --check .`
 - **Laptop lock checks:** `uv lock --check`, then `uv sync --locked --dry-run --python-platform x86_64-manylinux_2_31` (installs nothing).
 - **Pre-commit (once per clone):** `uvx pre-commit install`. It runs Ruff and the file checks, including `detect-private-key`, on every commit.
 - **CI and server tests:** `uv run --locked pytest -m "not gpu and not slow and not radeval"` (CI `fast` and `server-mimic`); GPU tests: `uv run --locked pytest -m gpu` (server only).
-- **pytest markers:** `gpu`, `slow`, `radeval`, `train_env` (needs torch/transformers). `--strict-markers` is on; a skipped test is reported as skipped.
+- **Test assets** (CI and server): `VLSFT_TEST_ASSETS` points at the fetched U4a files; with `VLSFT_REQUIRE_TEST_ASSETS=1` (CI) a missing asset fails instead of skipping. On the server they live on the local disk, `/opt/dlproject/test-assets` (D-173).
+- **pytest markers:** `gpu`, `slow`, `radeval`, `train_env` (needs torch/transformers), `hf_light` (transformers + tokenizers + jinja2 and the test assets, no torch). `--strict-markers` is on; a skipped test is reported as skipped.
 - The folder constant (`src/vlsft/paths.py`) and this tree are checked against each other by `tests/test_paths.py` (CI `fast`). Change both together.
 - **Placeholder list:** after any config change, regenerate `PLACEHOLDERS.md` (a test fails if it is stale): `PYTHONPATH=src` + the laptop command with `-- python -m vlsft.placeholders --write PLACEHOLDERS.md`.

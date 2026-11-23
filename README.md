@@ -72,7 +72,21 @@ The full tree, with what goes where and how files are named, is in `CLAUDE.md`.
 | `configs/base.yaml`, `configs/arms/{Bt,A1}.yaml` | shared keys, and the arm-specific keys per arm (D-070) | M0 |
 | `scripts/push_results.sh` | server: push one finished job's allow-listed files to the results repo | M0 |
 | `PLACEHOLDERS.md` | generated list of every non-final config value, per arm | M0 |
-| `tests/` | pytest tests, with markers `gpu`, `slow`, `radeval`, `train_env` | S0, M0 |
+| `src/vlsft/data/source.py` | P0's shard hashes and 3,851-row check; loads parquet by local path (D-143) | M1 |
+| `src/vlsft/data/cohort.py` | the cohort rule, one decode per frontal, byte and pixel hashes (D-101) | M1 |
+| `src/vlsft/data/labels.py` | the normal label (narrow regex, ≤ 12 words) and D-102's MeSH stratum (D-174 §4.1) | M1 |
+| `src/vlsft/data/text.py` | the named normalisers: model input, group key, distinct-output key, `XXXX` strip (D-104, D-174) | M1 |
+| `src/vlsft/data/groups.py` | duplicate groups (D-037), the D-118 stop check, `split.csv` group columns | M1 |
+| `src/vlsft/data/near_dup.py` | D-105's 64×64 NCC audit, pHash counts, the hand-look sheet, verdicts | M1 |
+| `src/vlsft/data/split.py` | the SGKF split with a seeded fold→slice map, D-099 checks, re-draws, `split.csv`, `references.jsonl` | M1 |
+| `src/vlsft/data/monitor.py` | the 64 monitor IDs from V (D-113) | M1 |
+| `src/vlsft/prompts.py` | F2: Van Veen prompt constants and the TRL prompt–completion row builder (D-116, D-162) | M1 |
+| `src/vlsft/donors.py` | F10: the opposite-label (dealt) and same-label donor maps (D-039) | M1 |
+| `src/vlsft/copy_measures.py` | F9: Trienes novel n-grams and Grusky coverage/density (D-040) | M1 |
+| `src/vlsft/vendor/` | vendored code with licence headers: Trienes `clean`/`novelty` (MIT), SummEval/newsroom `Fragments` (MIT / Apache-2.0) | M1 |
+| `src/vlsft/prepare_data.py` | P0's entry point: `--stage p0a` (cohort, groups, near-duplicate sheet) and `--stage p0b` (split, monitor IDs) | M1 |
+| `scripts/fetch_test_assets.py`, `tests/assets/hf_test_assets.json` | pinned, hash-checked test assets (U4a) and NLTK `punkt_tab` | M1 |
+| `tests/` | pytest tests, with markers `gpu`, `slow`, `radeval`, `train_env`, `hf_light` | S0, M0, M1 |
 
 _Each milestone adds its modules here._
 

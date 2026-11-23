@@ -25,6 +25,12 @@ lora:
 prompt:
   include_indication: {value: false, status: decided, decision: D-041, source: "D-041", proposed_by: ours, decides: user, needed_by: P1}
   system_override: {value: null, status: decided, decision: D-120, source: "plan §5 v5 box (D-120)", proposed_by: ours, decides: user, needed_by: N7 pass}
+  # M1 F2 (spec §2.9; D-116, D-162, D-081, D-104)
+  system_text: {value: "you are a knowledgeable medical professional. summarize the radiology report findings into an impression with minimal text", status: decided, decision: D-116, source: "D-116 (Van Veen et al. 2024, clin-summ @16648c7)", proposed_by: ours, decides: user, needed_by: P1}
+  user_template: {value: "finding: {findings}\nimpression:", status: decided, decision: D-116, source: "D-116", proposed_by: ours, decides: user, needed_by: P1}
+  image_only_user_text: {value: "impression:", status: candidate, source: "D-081 as amended by D-116; P2 plumbing only (D-168); TA Q2", proposed_by: ours, decides: user, needed_by: P2}
+  target_rendered: {value: "<impression><|im_end|>\n", status: decided, decision: D-162, source: "D-162 (checked, not built)", proposed_by: ours, decides: user, needed_by: P3}
+  input_normaliser: {value: whitespace_only, status: decided, decision: D-104, source: "D-104 item 1", proposed_by: ours, decides: user, needed_by: P1}
 
 data:
   source:
@@ -46,6 +52,28 @@ data:
         data/train-00003-of-00005-1d66a487a8489b7f.parquet: 8e85861666ce434ae2f874e2d193aae671746d5f5e69363c487ec087408e9380
         data/train-00004-of-00005-208b7d689f1c7b70.parquet: 86ffa191e612e3c7b250f9ce2e15e5f0d0d32d34dbef85822ad549c1606ebf7b
 
+  # M1 (spec planning/specs/M1.md v1.0 §3; D-174)
+  cohort:
+    require: {value: [findings, impression, img_frontal], status: candidate, source: "register #5 (single candidate, pinned D-094); research/01_dataset.md §3", proposed_by: ours, decides: user, needed_by: P0}
+    views: {value: frontal_only, status: candidate, source: "register #6 (pinned D-094); TA Q10", proposed_by: ours, decides: user, needed_by: P0}
+    expected_pairs: 3331
+    expected_frontal: 3193
+  xxxx:
+    policy: {value: keep, status: decided, decision: D-090, source: "D-090", proposed_by: ours, decides: user, needed_by: P0}
+  decode:
+    exclude_on: {value: [UnidentifiedImageError, OSError, FileNotFoundError], status: decided, decision: D-101, source: "D-101 item 1", proposed_by: ours, decides: user, needed_by: P0}
+  label:
+    normal_regex: {value: '\b(no acute|normal chest|no active|negative for acute|no evidence of active)\b', status: decided, decision: D-174, source: "D-039, D-102; D-174 §4.1", proposed_by: ours, decides: user, needed_by: P0}
+    case_insensitive: {value: true, status: decided, decision: D-174, source: "D-174 §4.1", proposed_by: ours, decides: user, needed_by: P0}
+    max_words: {value: 12, status: decided, decision: D-174, source: "D-174 §4.1", proposed_by: ours, decides: user, needed_by: P0}
+    secondary: {value: mesh_3_level_plus_unknown, status: decided, decision: D-102, source: "D-102", proposed_by: ours, decides: user, needed_by: final analysis}
+  dedup:
+    group_by: {value: findings_key_or_any_image_hash, status: decided, decision: D-037, source: "D-037", proposed_by: ours, decides: user, needed_by: P0}
+    text_key: {value: non_word_to_space_lower_collapse, status: decided, decision: D-174, source: "D-174 §4.8", proposed_by: ours, decides: user, needed_by: P0}
+    stop_component_share: {value: 0.05, status: decided, decision: D-118, source: "D-118 item 5", proposed_by: ours, decides: user, needed_by: P0}
+    big_group_share: {value: 0.01, status: decided, decision: D-118, source: "D-118", proposed_by: ours, decides: user, needed_by: P0}
+    placement_log_min_size: {value: 10, status: decided, decision: D-118, source: "D-118 item 1", proposed_by: ours, decides: user, needed_by: P0}
+
 runtime:
   hf_hub_offline: {value: true, status: decided, decision: D-143, source: "D-143 P-4; considerations B3", proposed_by: ours, decides: user, needed_by: every run}
 
@@ -64,6 +92,7 @@ seeds:
   positive_control: {value: 7005, status: decided, decision: D-158, source: "D-158; D-147", proposed_by: Claude, decides: user, needed_by: before P2's swap check}
   power_grid: {value: 7006, status: decided, decision: D-158, source: "D-158; D-153", proposed_by: Claude, decides: user, needed_by: P8}
   n5_control: {value: 7007, status: decided, decision: D-158, source: "D-158; plan v5 N5 note", proposed_by: Claude, decides: user, needed_by: N5 analysis}
+  batchcheck: {value: 7008, status: decided, decision: D-174, source: "D-174 §4.3 (b); M5 spec §3.9 (P-M5-1)", proposed_by: Claude, decides: user, needed_by: P2 (M5 batchcheck)}
 
 monitor:
   n_cases: {value: 64, status: decided, decision: D-113, source: "D-113: stratified normal/abnormal, proportional (about 42/22)", proposed_by: ours, decides: user, needed_by: P3}
@@ -152,3 +181,44 @@ tracking:
   wandb_dir_is_job_folder: {value: true, status: decided, decision: D-144, source: "plan v6.4 box: wandb.init(dir=<run folder>)", proposed_by: Claude, decides: user, needed_by: P3}
   naming: {value: {run_name: run_id, group: phase, job_type: stage}, status: decided, decision: D-144, source: "plan §5 W&B row; plan v6.4 box", proposed_by: Claude, decides: user, needed_by: P3}
   wandb_project: vision-lang-sft
+
+# ---- M1 data (spec planning/specs/M1.md v1.0 §3; approved D-174, 2026-11-23) ----
+near_dup:
+  size: {value: 64, status: decided, decision: D-105, source: "D-105", proposed_by: ours, decides: user, needed_by: P0}
+  resize: {value: convert_L_then_box_squash, status: decided, decision: D-174, source: "D-174 §4.9", proposed_by: ours, decides: user, needed_by: P0}
+  ncc_threshold: {value: 0.98, status: decided, decision: D-105, source: "D-105", proposed_by: ours, decides: user, needed_by: P0}
+  phash_max_hamming: {value: 4, status: decided, decision: D-105, source: "D-105 (report only)", proposed_by: ours, decides: user, needed_by: P0}
+  handlook_extra_top: {value: 20, status: decided, decision: D-105, source: "D-105 item 5", proposed_by: ours, decides: user, needed_by: P0}
+  alarm_share: {value: 0.05, status: decided, decision: D-105, source: "D-105 (a judgement value, not researched)", proposed_by: ours, decides: user, needed_by: P0}
+  donor_rule_reads: {value: candidate_list_whatever_verdict, status: decided, decision: D-174, source: "D-174 §4.10", proposed_by: ours, decides: user, needed_by: main test donor maps}
+  verdicts_file: configs/near_duplicate_verdicts-v1.csv
+split:
+  slices: {value: {T20: 0.20, T10: 0.10, V: 0.10, R: 0.60}, status: decided, decision: D-089, source: "D-024 procedure; research/11_validation_pilot_spread.md §5.2; D-089", proposed_by: ours, decides: user, needed_by: P0}
+  fold_map: {value: {T20: [0, 1], T10: [2], V: [3], R: [4, 5, 6, 7, 8, 9]}, status: candidate, source: "register #8 (candidate [Claude]); 10 folds, then the seeded permutation", proposed_by: Claude, decides: user, needed_by: P0}
+  size_tolerance_rel: {value: 0.02, status: decided, decision: D-099, source: "D-099", proposed_by: ours, decides: user, needed_by: P0}
+  normal_share_tolerance_points: {value: 1.0, status: decided, decision: D-099, source: "D-099", proposed_by: ours, decides: user, needed_by: P0}
+  max_redraws: {value: 10, status: decided, decision: D-174, source: "D-099 wording; D-174 §4.2 (seeds 43-52)", proposed_by: ours, decides: user, needed_by: P0}
+  fallback: {value: least_max_normalised_deviation, status: decided, decision: D-089, source: "D-089 item 4", proposed_by: ours, decides: user, needed_by: P0}
+  recipe: {value: uid_order_int8_y_int64_groups_sgkf_shuffle_rs_s_default_rng_s_permutation, status: decided, decision: D-174, source: "D-174 §4.12", proposed_by: ours, decides: user, needed_by: P0}
+  sklearn_min_version: {value: "1.8.0", status: decided, decision: D-099, source: "D-099 (parsed version)", proposed_by: ours, decides: user, needed_by: P0}
+  final_scheme: {value: "???", status: pending, source: "D-114: P8 chooses 70_10_20 or 60_10_30; nothing reads it before", proposed_by: ours, decides: user, needed_by: P8 freeze}
+processor:
+  max_pixels: {value: 401408, status: decided, decision: D-083, source: "D-083 (512*28*28)", proposed_by: ours, decides: user, needed_by: P1}
+  min_pixels: {value: 3136, status: decided, decision: D-083, source: "D-083", proposed_by: ours, decides: user, needed_by: P1}
+  image_processor_class: {value: Qwen2VLImageProcessor, status: decided, decision: D-084, source: "D-084 (slow)", proposed_by: ours, decides: user, needed_by: P1}
+  tokenizer_class: {value: Qwen2TokenizerFast, status: decided, decision: D-084, source: "D-084", proposed_by: ours, decides: user, needed_by: P1}
+donors:
+  passes: {value: [opposite_label, same_label], status: decided, decision: D-039, source: "D-039 (dealt; derangement)", proposed_by: ours, decides: user, needed_by: main test donor maps}
+  pool: {value: frozen_test_set, status: decided, decision: D-039, source: "D-039; test set per split.final_scheme", proposed_by: ours, decides: user, needed_by: main test donor maps}
+  soft_rules: {value: [same_dup_group, near_dup_candidate], status: decided, decision: D-039, source: "D-039, D-105", proposed_by: ours, decides: user, needed_by: main test donor maps}
+  max_tries: 1000
+copy:
+  ngram_n: {value: [1, 2], status: decided, decision: D-040, source: "D-040", proposed_by: ours, decides: user, needed_by: P6}
+  headline: {value: types, status: decided, decision: D-040, source: "D-040", proposed_by: ours, decides: user, needed_by: P6}
+  xxxx: {value: removed_by_d091_strip_before_tokenising, status: decided, decision: D-174, source: "D-040; D-174 §4.6", proposed_by: ours, decides: user, needed_by: P6}
+  short_output: {value: nan, status: decided, decision: D-040, source: "D-040", proposed_by: ours, decides: user, needed_by: P6}
+  calibration_targets: {value: {novel_1: 59.8, novel_2: 86.8}, status: decided, decision: D-040, source: "D-040 (Trienes et al.)", proposed_by: ours, decides: user, needed_by: P0}
+  calibration_cohort: {value: trienes_filter, status: decided, decision: D-174, source: "D-174 §4.11 (report only)", proposed_by: ours, decides: user, needed_by: P0}
+  punkt_dir: models/nltk-punkt_tab-4f15a3d8
+medoid:
+  method: {value: "???", status: open, source: "M1 spec §4.5: medoid research v3 owed (D-149's selection step)", proposed_by: ours, decides: user, needed_by: P8 (pilot medoid pass)}
