@@ -227,7 +227,8 @@ def test_realistic_cohort_passes_d099() -> None:
     assert r.passed
 
 
-GOLDEN_SPLIT_SHA256 = None  # pinned from the first Linux CI run (S4 review test gap 2)
+# Pinned from CI run 45123229588 (ubuntu-latest) and 45123229685 (ubuntu:20.04): same hash on both.
+GOLDEN_SPLIT_SHA256 = "59d0e2bb099a56d38a60cb382e704c13105a3840ae1168577c6946063bc741c7"
 
 
 def test_split_csv_golden_hash_linux_only() -> None:
