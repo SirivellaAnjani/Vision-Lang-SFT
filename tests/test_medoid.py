@@ -188,3 +188,46 @@ def test_medoid_outputs_are_in_one_push_list() -> None:
     assert _would_push("medoid_rank_summary.txt") and _would_push("medoid_pick_summary.txt")
     for name in ("medoid_ranking.csv", "medoid_look_sheet.html", "medoid.json"):
         assert not _would_push(name)
+
+
+def test_main_rank_then_pick_end_to_end(tmp_path: Path) -> None:
+    """``main()``: run IDs, manifests, STATUS, the look-file key, the summaries (both stages)."""
+    import shutil
+
+    import yaml
+
+    from vlsft import select_medoid as S
+
+    root = tmp_path / "server"
+    root.mkdir()
+    cfg, _ = _frozen_split(root)
+    configs = tmp_path / "repo" / "configs"
+    shutil.copytree(Path(__file__).resolve().parents[1] / "configs", configs)
+    base = yaml.safe_load((configs / "base.yaml").read_text(encoding="utf-8"))
+    base["frozen"]["split"]["value"] = cfg.get("frozen.split")
+    base["data"]["source"]["local_dir"]["value"] = cfg.get("data.source.local_dir")
+    base["data"]["source"]["shard_sha256"]["value"] = cfg.get("data.source.shard_sha256")
+    (configs / "base.yaml").write_text(yaml.safe_dump(base, sort_keys=False), encoding="utf-8")
+    with pytest.raises(SystemExit):  # pick without --parent
+        S.main(["--stage", "pick", "--server-root", str(root), "--configs", str(configs)])
+    assert S.main(["--stage", "rank", "--server-root", str(root), "--configs", str(configs)]) == 0
+    (rank_dir,) = [p for p in (root / "runs").iterdir() if "medoid-rank" in p.name]
+    assert runs.read_status(rank_dir) == runs.DONE
+    assert (rank_dir / "medoid_rank_summary.txt").is_file()
+    assert (rank_dir / "config.resolved.yaml").is_file()
+    summary = json.loads((rank_dir / "medoid_rank_summary.json").read_text(encoding="utf-8"))
+    top = summary["top_eligible"]
+    look = configs / "medoid_look-v1.csv"
+    look.write_text(
+        f"{S.LOOK_HEADER}{summary['ranking_sha256']}\nuid,is_frontal\n{top[0]['uid']},true\n",
+        encoding="utf-8",
+    )
+    base["medoid"]["look_file"]["value"] = "configs/medoid_look-v1.csv"
+    base["medoid"]["look_file"]["status"] = "decided"
+    base["medoid"]["look_file"]["decision"] = "D-185"
+    (configs / "base.yaml").write_text(yaml.safe_dump(base, sort_keys=False), encoding="utf-8")
+    argv = ["--stage", "pick", "--parent", rank_dir.name]
+    assert S.main([*argv, "--server-root", str(root), "--configs", str(configs)]) == 0
+    (pick_dir,) = [p for p in (root / "runs").iterdir() if "medoid-pick" in p.name]
+    out = json.loads((pick_dir / "medoid.json").read_text(encoding="utf-8"))
+    assert out["medoid_uid"] == top[0]["uid"] and runs.read_status(pick_dir) == runs.DONE

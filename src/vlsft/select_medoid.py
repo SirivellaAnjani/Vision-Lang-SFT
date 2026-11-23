@@ -312,7 +312,11 @@ def main(argv: list[str] | None = None) -> int:
         run_id=run_id,
         repo=REPO,
         run_seed=None,
-        inputs_sha256=cfg.get("frozen.split")["sha256"],
+        inputs_sha256={
+            "split-v{}/SHA256SUMS".format(cfg.get("frozen.split")["version"]): (
+                cfg.get("frozen.split")["sha256"]
+            )
+        },
         determinism="cpu; no seed (D-185)",
         parent_run=args.parent,
     )
