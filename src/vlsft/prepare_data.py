@@ -36,7 +36,7 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
-from vlsft import copy_measures, frozen, manifest, runs, seeds
+from vlsft import copy_measures, frozen, manifest, prompts, runs, seeds
 from vlsft.config import Config, load_config, pilot_banner
 from vlsft.data import cohort, groups, monitor, near_dup, source, split
 from vlsft.data.text import is_empty_text, model_input_text
@@ -176,6 +176,7 @@ def run_p0a(
             json.dumps(sanity["mesh_values_normal_or_indexing"]),
         )
     )
+    results.append(_row_check(cases, arm))
     group_of = groups.build_groups(cases)
     try:
         stop = groups.stop_check(cases, group_of, cfg.get("data.dedup.stop_component_share"))
@@ -236,6 +237,36 @@ def run_p0a(
     header = near_dup.VERDICT_HEADER + _sha256(folder / "near_dup_pairs.csv")
     results.append(CheckResult("P0a-verdict-file (report)", arm, PASS, f"its first line: {header}"))
     return results
+
+
+def _row_check(cases: Sequence[cohort.Case], arm: str) -> CheckResult:
+    """Build a dry ``no_image`` row per case: an ``Indication:`` line or another prompt-rule
+    break fails P0 (A19), and B16's two flags are counted, not raised."""
+    flags = prompts.Flags()
+    bad: list[int] = []
+    rows = []
+    for c in cases:
+        try:
+            rows.append(
+                prompts.build_row(
+                    case_id=c.uid,
+                    findings=c.findings,
+                    impression=c.impression,
+                    condition="no_image",
+                    arm_has_image=False,
+                    flags=flags,
+                )
+            )
+        except prompts.PromptError:
+            bad.append(c.uid)
+    if rows:
+        prompts.check_rows(rows)
+    detail = (
+        f"{len(rows)} rows built; prompt-rule breaks {len(bad)} {bad[:5]}; impression inside "
+        f"its findings {flags.impression_in_prompt}; impression header in findings "
+        f"{flags.impression_header_in_findings}"
+    )
+    return CheckResult("P0a-rows", arm, PASS if not bad else FAIL, detail)
 
 
 def _calibration(

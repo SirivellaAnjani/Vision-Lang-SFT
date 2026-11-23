@@ -225,3 +225,26 @@ def test_realistic_cohort_passes_d099() -> None:
     cases, g = cohort(n=3000, big=45)
     r = S.make_split(cases, g)
     assert r.passed
+
+
+GOLDEN_SPLIT_SHA256 = None  # pinned from the first Linux CI run (S4 review test gap 2)
+
+
+def test_split_csv_golden_hash_linux_only() -> None:
+    """A fixed cohort's ``split.csv`` hash (D-089 item 5). Linux only: SGKF tie-breaks may
+    differ across platforms (spec §5). Until pinned, it skips and prints the hash."""
+    import hashlib
+    import sys
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("split golden is Linux-only")
+    cases, g = cohort(n=1200, big=30, seed=11)
+    r = S.make_split(cases, g)
+    rows = [
+        row(u, slice=s, fold=f, split_seed=r.seed, group_id=g[u])
+        for u, s, f in zip(r.uids, r.slices, r.folds, strict=True)
+    ]
+    digest = hashlib.sha256(S.split_csv_text(rows).encode()).hexdigest()
+    if GOLDEN_SPLIT_SHA256 is None:
+        pytest.skip(f"golden split sha256 not pinned yet: {digest}")
+    assert digest == GOLDEN_SPLIT_SHA256

@@ -84,6 +84,7 @@ The full tree, with what goes where and how files are named, is in `CLAUDE.md`.
 | `src/vlsft/donors.py` | F10: the opposite-label (dealt) and same-label donor maps (D-039) | M1 |
 | `src/vlsft/copy_measures.py` | F9: Trienes novel n-grams and Grusky coverage/density (D-040) | M1 |
 | `src/vlsft/vendor/` | vendored code with licence headers: Trienes `clean`/`novelty` (MIT), SummEval/newsroom `Fragments` (MIT / Apache-2.0) | M1 |
+| `src/vlsft/m1_config.py` | reads every M1 config key at P0 start and checks it equals the code's rule (D-094 re-run tracking) | M1 |
 | `src/vlsft/prepare_data.py` | P0's entry point: `--stage p0a` (cohort, groups, near-duplicate sheet) and `--stage p0b` (split, monitor IDs) | M1 |
 | `scripts/fetch_test_assets.py`, `tests/assets/hf_test_assets.json` | pinned, hash-checked test assets (U4a) and NLTK `punkt_tab` | M1 |
 | `tests/` | pytest tests, with markers `gpu`, `slow`, `radeval`, `train_env`, `hf_light` | S0, M0, M1 |

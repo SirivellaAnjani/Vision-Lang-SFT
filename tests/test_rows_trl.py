@@ -103,3 +103,12 @@ def test_processor_and_tokenizer_render_the_same_prompt(processor) -> None:
     b = processor.tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
     assert a == b
     assert "<|vision_end|>finding: Heart size normal. Lungs clear.\nimpression:" in a
+
+
+def test_pixel_limits_take_effect_on_a_full_size_frontal(processor) -> None:
+    """Plan §7.3 P1 (D-083): a 2496 x 2048 frontal gives image_grid_thw [[1, 40, 48]]."""
+    from PIL import Image
+
+    img = Image.new("L", (2496, 2048), 128)
+    out = processor.image_processor(images=[img], return_tensors="pt")
+    assert out["image_grid_thw"].tolist() == [[1, 40, 48]]

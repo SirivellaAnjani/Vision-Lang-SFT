@@ -238,3 +238,13 @@ def test_main_end_to_end_writes_the_manifest_and_status(tmp_path: Path) -> None:
     keys = json.loads((folder / "keys_read.json").read_text(encoding="utf-8"))
     assert "split.fold_map" in keys and "data.cohort.require" in keys  # S4 MJ-1
     assert (folder / "p0_summary.txt").is_file() and (folder / "config.resolved.yaml").is_file()
+
+
+def test_row_check_fails_on_an_indication_line_and_counts_flags() -> None:
+    """A19: an ``Indication:`` line in findings fails P0; B16's flags are counted."""
+    from vlsft.data import cohort
+
+    cases = cohort.build_cohort(synth.edge_rows()).cases  # uid 12 has an Indication line
+    r = PD._row_check(cases, "all")
+    assert r.verdict == "FAIL" and "[12]" in r.detail
+    assert "impression header in findings 1" in r.detail  # uid 11
