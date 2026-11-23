@@ -5,12 +5,15 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 
 ## Arm A1
 
-30 value(s) not final.
+38 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
 | `data.cohort.require` | ['findings', 'impression', 'img_frontal'] | candidate | P0 | user | register #5 (single candidate, pinned D-094); research/01_dataset.md §3 |
 | `data.views` | 'frontal_only' | candidate | P0 | user | register #6 (pinned D-094); TA Q10 |
+| `generation.autocast_bf16` | False | open | P6 | user | build note §3 step 8; fact check rows 31-32; research/generation_autocast_choice.md (track m3m4, pending) |
+| `generation.max_new_tokens` | 128 | candidate | P1 | user | guide §3 row 18 (>99% of impressions); D-093 cap-hit rule |
+| `lora.bias` | 'none' | candidate | P3 | user | guide §3 row 19 (framework default, stated); plan l.913-935 asserts it |
 | `lrcheck.edge_value_loses` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G3 |
 | `lrcheck.seed_gap_definition` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G5 |
 | `lrcheck.single_survivor` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G2 |
@@ -18,6 +21,9 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `lrcheck.step_down_no_unflagged_lower` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G4a |
 | `lrcheck.vetoed_default` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G1 (second ask before P7) |
 | `medoid.method` | '???' | **missing** | P8 (pilot medoid pass) | user | M1 spec §4.5: medoid research v3 owed (D-149's selection step) |
+| `optim.lr` | 0.0001 | candidate | P3 | P7 | D-057 default; P7 (the LR check) chooses it per arm; --lr overrides it per run |
+| `optim.max_grad_norm` | 1.0 | candidate | P3 | user | guide §3 row 12 (framework default, stated); one global norm over LoRA + merger |
+| `optim.name` | 'adamw_torch_fused' | candidate | P3 | user | D-074 says set optim explicitly; this is transformers 4.57.6's default at torch >= 2.8 (D-074 consequences) |
 | `prompt.image_only_user_text` | 'impression:' | candidate | P2 | user | D-081 as amended by D-116; P2 plumbing only (D-168); TA Q2 |
 | `scoring.green.fallback_trigger_hours` | 48 | candidate | after P2 timing | user | M5 spec §5 C1: projected main-run GREEN wall-clock on one card; our judgement; a fallback to batch 8 needs the user's OK (D-072 style) |
 | `scoring.green.near_cap_margin` | 8 | candidate | P2 | Claude (rule 19) | M5 spec §3.3 (descriptive guard only; [inferred]) |
@@ -39,15 +45,20 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `split_rule.power_grid.resid_share` | '???' | **missing** | P8 (before V is scored) | user | same as sd_case |
 | `split_rule.power_grid.sd_case` | '???' | **missing** | P8 (before V is scored) | user | D-153 item 5 freezes the grid; no file recommends values (research/s1_flags_choice.md l.199). Research before P8 |
 | `stats.identical_delta_verdict` | '???' | **missing** | final analysis | user | M2 spec I-I5; research/m2_lrcheck_gaps_choice.md G6 |
+| `train.grad_accum` | 1 | candidate | P6 | user | guide §3 row 7; at 1 the Trainer's GA loss scaling is moot (build note TL;DR 10) |
+| `train.per_device_batch` | 16 | candidate | P6 | user | guide §3 row 7 (effective 16, same split every arm); S-run S4: A1 batch 16 fits one A100 (28.15 GiB); D-092: #38 set from the image arm's P6 memory |
 
 ## Arm Bt
 
-30 value(s) not final.
+38 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
 | `data.cohort.require` | ['findings', 'impression', 'img_frontal'] | candidate | P0 | user | register #5 (single candidate, pinned D-094); research/01_dataset.md §3 |
 | `data.views` | 'frontal_only' | candidate | P0 | user | register #6 (pinned D-094); TA Q10 |
+| `generation.autocast_bf16` | False | open | P6 | user | build note §3 step 8; fact check rows 31-32; research/generation_autocast_choice.md (track m3m4, pending) |
+| `generation.max_new_tokens` | 128 | candidate | P1 | user | guide §3 row 18 (>99% of impressions); D-093 cap-hit rule |
+| `lora.bias` | 'none' | candidate | P3 | user | guide §3 row 19 (framework default, stated); plan l.913-935 asserts it |
 | `lrcheck.edge_value_loses` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G3 |
 | `lrcheck.seed_gap_definition` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G5 |
 | `lrcheck.single_survivor` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G2 |
@@ -55,6 +66,9 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `lrcheck.step_down_no_unflagged_lower` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G4a |
 | `lrcheck.vetoed_default` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G1 (second ask before P7) |
 | `medoid.method` | '???' | **missing** | P8 (pilot medoid pass) | user | M1 spec §4.5: medoid research v3 owed (D-149's selection step) |
+| `optim.lr` | 0.0001 | candidate | P3 | P7 | D-057 default; P7 (the LR check) chooses it per arm; --lr overrides it per run |
+| `optim.max_grad_norm` | 1.0 | candidate | P3 | user | guide §3 row 12 (framework default, stated); one global norm over LoRA + merger |
+| `optim.name` | 'adamw_torch_fused' | candidate | P3 | user | D-074 says set optim explicitly; this is transformers 4.57.6's default at torch >= 2.8 (D-074 consequences) |
 | `prompt.image_only_user_text` | 'impression:' | candidate | P2 | user | D-081 as amended by D-116; P2 plumbing only (D-168); TA Q2 |
 | `scoring.green.fallback_trigger_hours` | 48 | candidate | after P2 timing | user | M5 spec §5 C1: projected main-run GREEN wall-clock on one card; our judgement; a fallback to batch 8 needs the user's OK (D-072 style) |
 | `scoring.green.near_cap_margin` | 8 | candidate | P2 | Claude (rule 19) | M5 spec §3.3 (descriptive guard only; [inferred]) |
@@ -76,3 +90,5 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `split_rule.power_grid.resid_share` | '???' | **missing** | P8 (before V is scored) | user | same as sd_case |
 | `split_rule.power_grid.sd_case` | '???' | **missing** | P8 (before V is scored) | user | D-153 item 5 freezes the grid; no file recommends values (research/s1_flags_choice.md l.199). Research before P8 |
 | `stats.identical_delta_verdict` | '???' | **missing** | final analysis | user | M2 spec I-I5; research/m2_lrcheck_gaps_choice.md G6 |
+| `train.grad_accum` | 1 | candidate | P6 | user | guide §3 row 7; at 1 the Trainer's GA loss scaling is moot (build note TL;DR 10) |
+| `train.per_device_batch` | 16 | candidate | P6 | user | guide §3 row 7 (effective 16, same split every arm); S-run S4: A1 batch 16 fits one A100 (28.15 GiB); D-092: #38 set from the image arm's P6 memory |

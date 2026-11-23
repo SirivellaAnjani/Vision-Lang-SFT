@@ -1,0 +1,294 @@
+"""M3/M4 (track m3m4): the four "could corrupt numbers" tests (work_by_phase 1.7) and the helpers.
+
+1. the loss covers only ``<impression><|im_end|>\\n`` (through the M3 trainer's own collator), and
+   the logged D-044 target-token counts equal the supervised tokens;
+2. no image reaches Bt (the trainer guard raises; no batch carries pixels; no merger wrapper);
+3. the trainable count per arm: the formula on the tiny model, and the exact 3B numbers
+   (Bt 29,933,568; A1 66,642,176) from the pinned 3B ``config.json`` on the meta device;
+4. A1 save -> reload **in bf16**: the merger copy comes back fp32 and bitwise equal to
+   ``adapter_model.safetensors``, greedy tokens are identical, and a naive reload fails the same
+   check (so the test can see the bug: ``research/merger_fp32_risk_status.md``).
+
+The ``train_env`` tests train the tiny Qwen2.5-VL on the CPU (CI and server only).
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pytest.importorskip("PIL")
+pytest.importorskip("pyarrow")
+
+import conftest
+from fixtures import synth
+from vlsft import model as M
+from vlsft import nll, pchecks, prompts, schema
+from vlsft.config import override
+from vlsft.data import cohort, source
+from vlsft.train import load_cfg, lr_tag, steps_plan
+
+# ----- light tests (laptop) -----
+
+
+def test_lr_tags_fit_the_run_id_rule() -> None:
+    assert [lr_tag(x) for x in (1e-4, 5e-5, 2e-4, 4e-4, 2.5e-5, 1e-5)] == [
+        "lr1e-4",
+        "lr5e-5",
+        "lr2e-4",
+        "lr4e-4",
+        "lr2p5e-5",
+        "lr1e-5",
+    ]
+
+
+def test_half_epoch_plan_on_the_frozen_r_slice() -> None:
+    cfg = load_cfg("Bt")
+    assert steps_plan(1911, cfg) == {"steps_per_epoch": 120, "save_steps": 60, "max_steps": 600}
+    with pytest.raises(SystemExit, match="odd"):
+        steps_plan(1911 - 16, cfg)  # 119 steps per epoch
+
+
+def test_arm_files_set_the_merger_rules() -> None:
+    a1, bt = load_cfg("A1"), load_cfg("Bt")
+    assert (a1.get("merger.train"), a1.get("merger.lr")) == (True, 1e-5)  # D-055
+    assert (bt.get("merger.train"), bt.get("merger.lr")) == (False, None)  # D-054
+    assert a1.get("lora.target_regex") == bt.get("lora.target_regex")
+
+
+def test_override_records_the_old_value_and_changes_the_hash() -> None:
+    cfg = load_cfg("Bt")
+    before = cfg.cfg6()
+    override(cfg, "optim.lr", 2e-4, "--lr")
+    assert cfg.get("optim.lr") == 2e-4
+    assert "was 0.0001" in cfg.leaf("optim.lr").note
+    assert cfg.cfg6() != before
+
+
+def test_val_loss_forms() -> None:
+    pairs = [(2.0, 2), (9.0, 3), (1.0, 1)]
+    assert nll.token_loss(pairs) == pytest.approx(12 / 6)  # guide §4 item 1
+    assert nll.batch_mean_loss(pairs, 2) == pytest.approx(((11 / 5) + 1.0) / 2)  # the Trainer's
+
+
+def test_p5_cases_are_8_normal_8_abnormal_distinct() -> None:
+    class C:
+        def __init__(self, uid: int, normal: bool, f: str, i: str) -> None:
+            self.uid, self.label_normal, self.findings, self.impression = uid, normal, f, i
+
+    cases = [C(u, u % 2 == 0, f"f{u // 3}", f"i{u}") for u in range(1, 80)]
+    got = pchecks.pick_p5_cases(cases)
+    assert len(got) == 16 and sum(c.label_normal for c in got) == 8
+    assert len({c.findings for c in got}) == 16 and len({c.impression for c in got}) == 16
+
+
+def test_english_proxy() -> None:
+    assert pchecks.is_english("No acute cardiopulmonary disease.")
+    assert not pchecks.is_english("   ") and not pchecks.is_english("。。。。")
+
+
+# ----- train_env: the four tests on the tiny model -----
+
+
+@pytest.fixture
+def cases(tmp_path: Path) -> list[cohort.Case]:
+    rows = [
+        synth.row(uid, f"Finding {uid}: heart size normal, lungs clear.", f"Impression {uid}.")
+        for uid in range(1, 13)
+    ]
+    sums = synth.write_shards(rows, tmp_path / "shards")
+    got = cohort.build_cohort(source.load_rows(tmp_path / "shards", sums)).cases
+    assert len(got) >= 10
+    return got
+
+
+def tiny_cfg(arm: str) -> Any:
+    cfg = load_cfg(arm)
+    for key, value in (
+        ("train.per_device_batch", 2),
+        ("train.num_workers", 0),
+        ("optim.name", "adamw_torch"),
+    ):
+        override(cfg, key, value, "tiny CPU test")
+    return cfg
+
+
+def train_tiny(
+    tmp_path: Path, hf_assets: Any, arm: str, cases: list, *, dtype: Any = None, keep: bool = False
+) -> tuple[Path, dict, Any, Any]:
+    torch = pytest.importorskip("torch")
+    from vlsft.train import train_job
+
+    (tmp_path / "runs").mkdir(exist_ok=True)
+    cfg = tiny_cfg(arm)
+    folder, summary, trainer = train_job(
+        cfg,
+        tmp_path,
+        arm,
+        8000,
+        phase="pilot",
+        stage="train",
+        variant="tiny",
+        model_dir=hf_assets(conftest.TINY),
+        train_cases=cases[:8],
+        eval_cases=cases[8:10],
+        inputs={"synthetic": "0" * 64},
+        plan={"steps_per_epoch": 4, "save_steps": 2, "max_steps": 4},
+        report_to=[],
+        device="cpu",
+        dtype=dtype or torch.float32,
+        keep_trainer=keep,
+    )
+    return folder, summary, trainer, cfg
+
+
+@pytest.mark.train_env
+@pytest.mark.parametrize("arm", ["Bt", "A1"])
+def test_1_loss_covers_only_the_impression_and_counts_match(tmp_path, hf_assets, cases, arm):
+    folder, summary, trainer, _cfg = train_tiny(tmp_path, hf_assets, arm, cases, keep=True)
+    tok = trainer.processing_class.tokenizer
+    want = {c.impression + prompts.TARGET_SUFFIX for c in cases[:8]}
+    batch = next(iter(trainer.get_train_dataloader()))
+    for ids, labels in zip(batch["input_ids"], batch["labels"], strict=True):
+        assert tok.decode(ids[labels != -100].tolist()) in want  # D-162, through M3's collator
+    coll = M.collator(trainer.processing_class)
+    expected = sum(
+        int((coll([M.RowDataset([r])[0]])["labels"] != -100).sum())
+        for r in M.make_rows(cases[:8], arm)
+    )
+    logs = [json.loads(x) for x in (folder / "metrics.jsonl").read_text("utf-8").splitlines()]
+    epoch1 = [x["target_tokens"] for x in logs if "loss" in x and x["step"] <= 4]
+    assert len(epoch1) == 4 and sum(epoch1) == expected  # D-044 counts = supervised tokens
+    assert summary["first_epoch_target_tokens"] == expected
+    assert [x["step"] for x in logs if "eval_loss" in x] == [0, 2, 4]  # eval_on_start + half-epochs
+    assert summary["checkpoints"] == ["checkpoint-2", "checkpoint-4"]  # every one kept
+
+
+@pytest.mark.train_env
+def test_2_no_image_reaches_bt(tmp_path, hf_assets, cases):
+    torch = pytest.importorskip("torch")
+    _folder, summary, trainer, _cfg = train_tiny(tmp_path, hf_assets, "Bt", cases, keep=True)
+    for batch in trainer.get_train_dataloader():
+        assert batch.get("pixel_values") is None and batch.get("image_grid_thw") is None
+        assert not bool((batch["input_ids"] == trainer.image_pad_id).any())
+    assert M.merger_wrappers(trainer.model) == []
+    assert summary["first_step_grads"]["merger_total"] == 0
+    assert summary["first_step_grads"]["vision_with_grad"] == 0
+    a1_batch = M.collator(trainer.processing_class)([M.RowDataset(M.make_rows(cases[:1], "A1"))[0]])
+    with pytest.raises(M.ModelCheckError, match="image"):
+        trainer.compute_loss(trainer.model, a1_batch)
+    assert torch.is_tensor(a1_batch["pixel_values"])
+    with pytest.raises(prompts.PromptError):
+        M.make_rows(cases[:1], "Bt", "real")
+
+
+@pytest.mark.train_env
+@pytest.mark.parametrize("arm", ["Bt", "A1"])
+def test_3_trainable_count_per_arm(tmp_path, hf_assets, cases, arm):
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    _, summary, _, _cfg = train_tiny(tmp_path, hf_assets, arm, cases)
+    assert summary["trainable"] == summary["expected_trainable"] > 0
+    tiny = transformers.AutoConfig.from_pretrained(hf_assets(conftest.TINY))
+    with torch.device("meta"):
+        base = transformers.Qwen2_5_VLForConditionalGeneration(tiny)
+    merger = sum(p.numel() for p in M.base_merger(base).parameters())
+    lora_only = M.expected_trainable(base, load_cfg("Bt"))
+    assert summary["trainable"] == lora_only + (merger if arm == "A1" else 0)
+    big = transformers.AutoConfig.from_pretrained(hf_assets(conftest.QWEN_3B))
+    with torch.device("meta"):
+        model_3b = transformers.Qwen2_5_VLForConditionalGeneration(big)
+    assert M.expected_trainable(model_3b, load_cfg(arm)) == M.EXPECTED_3B[arm]  # guide P4
+
+
+@pytest.mark.train_env
+def test_4_a1_save_reload_in_bf16_keeps_the_fp32_merger(tmp_path, hf_assets, cases):
+    torch = pytest.importorskip("torch")
+    from peft import PeftModel
+
+    from vlsft import generate as G
+
+    bf16 = torch.bfloat16
+    folder, summary, trainer, cfg = train_tiny(
+        tmp_path, hf_assets, "A1", cases, dtype=bf16, keep=True
+    )
+    assert summary["merger_dtype"] == "float32" and summary["merger_max_change"] > 0
+    model_dir = hf_assets(conftest.TINY)
+    ckpt = folder / "checkpoints" / "checkpoint-4"
+    saved = M.saved_merger_tensors(ckpt)
+    assert saved and all(t.dtype == torch.float32 for t in saved.values())
+    live = {
+        k: v.detach().cpu().clone() for k, v in M.merger_copy(trainer.model).state_dict().items()
+    }
+    assert all(torch.equal(live[k], saved[k]) for k in saved)
+
+    proc = trainer.processing_class
+    rows = M.make_rows(cases[8:10], "A1")
+    dec = {**G.decoding(cfg), "max_new_tokens": 8}
+    before = G.generate(trainer.model.eval(), proc, rows, "cpu", dec)
+
+    naive = PeftModel.from_pretrained(M.load_model(model_dir, bf16, "cpu"), ckpt).eval()
+    assert M.merger_matches_saved(naive, saved)  # the bug: rounded to bf16 on reload
+
+    model, info = M.load_trained(model_dir, ckpt, cfg, bf16, "cpu")
+    assert info["merger_fix"] in ("fix1", "fix2")
+    assert M.merger_matches_saved(model, saved) == []  # fp32 and bitwise equal
+    assert any(p.dtype == bf16 for p in model.parameters())  # the bug's setting: a bf16 base
+    after = G.generate(model, proc, rows, "cpu", dec)
+    assert [a["ids"] for a in after] == [b["ids"] for b in before]
+    assert (
+        pchecks.states_equal(pchecks.adapter_state(trainer.model), pchecks.adapter_state(model))
+        == []
+    )
+
+    gen_folder, _out = G.gen_job(
+        cfg,
+        tmp_path,
+        arm="A1",
+        seed=8000,
+        phase="pilot",
+        model=model,
+        proc=proc,
+        cases=cases[8:10],
+        slice_="V",
+        condition="real",
+        variant="img-c4",
+        inputs={"synthetic": "0" * 64},
+        parent_run=folder.name,
+        checkpoint="checkpoint-4",
+        device="cpu",
+        extra=info,
+    )
+    got = list(schema.read_generations(gen_folder / "generations.jsonl"))
+    assert [g["case_id"] for g in got] == [str(c.uid) for c in cases[8:10]]
+    assert all(g["parent_run"] == folder.name and g["split"] == "V" for g in got)
+
+
+@pytest.mark.train_env
+def test_bt_reload_has_no_merger_and_same_tokens(tmp_path, hf_assets, cases):
+    torch = pytest.importorskip("torch")
+    from vlsft import generate as G
+
+    folder, _, trainer, cfg = train_tiny(tmp_path, hf_assets, "Bt", cases, keep=True)
+    ckpt = folder / "checkpoints" / "checkpoint-4"
+    assert M.saved_merger_tensors(ckpt) == {}
+    rows = M.make_rows(cases[8:10], "Bt")
+    dec = {**G.decoding(cfg), "max_new_tokens": 8}
+    before = G.generate(trainer.model.eval(), trainer.processing_class, rows, "cpu", dec)
+    model, info = M.load_trained(hf_assets(conftest.TINY), ckpt, cfg, torch.float32, "cpu")
+    assert info["merger_fix"] is None
+    after = G.generate(model, trainer.processing_class, rows, "cpu", dec)
+    assert [a["ids"] for a in after] == [b["ids"] for b in before]
+
+
+@pytest.mark.train_env
+def test_per_case_nll_matches_the_trainer_eval_loss_form(tmp_path, hf_assets, cases):
+    _, _, trainer, cfg = train_tiny(tmp_path, hf_assets, "Bt", cases, keep=True)
+    rows = M.make_rows(cases[8:10], "Bt")
+    pairs = nll.per_case_nll(trainer.model, trainer.processing_class, rows, "cpu", amp=False)
+    assert all(t > 0 and x > 0 for x, t in pairs)
+    ev = trainer.evaluate()["eval_loss"]
+    assert nll.batch_mean_loss(pairs, cfg.get("train.eval_batch")) == pytest.approx(ev, abs=1e-4)

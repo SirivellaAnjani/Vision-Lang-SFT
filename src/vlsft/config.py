@@ -342,6 +342,24 @@ def _refuse_placeholders(cfg: Config) -> None:
         raise NotFinalError(f"a non-pilot run needs every key spec/decided; not final: {names}")
 
 
+def override(cfg: Config, key: str, value: Any, why: str) -> None:
+    """Set one key's value for this run (e.g. ``--lr``, P5's settings), before the run ID is built.
+
+    The old value and the reason go into the leaf's ``note``, so ``config.resolved.yaml`` and the
+    config hash (cfg6) show what the run really used (track m3m4; D-029).
+    """
+    entry = cfg.entries.get(key)
+    if entry is None:
+        raise ConfigError(f"override of unknown key {key!r}")
+    if isinstance(entry, Leaf):
+        note = f"override ({why}); was {entry.value!r}"
+        if entry.note:
+            note = f"{entry.note}; {note}"
+        cfg.entries[key] = Leaf(**{**entry.as_dict(), "value": value, "note": note, "key": key})
+    else:
+        cfg.entries[key] = value
+
+
 def requires_decided(cfg: Config, step: str, keys: Iterable[str]) -> None:
     """Refuse a decision-producing step while a listed key is non-final, even in the pilot (C6)."""
     bad = []

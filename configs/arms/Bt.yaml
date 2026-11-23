@@ -2,3 +2,6 @@
 arm:
   label: {value: Bt, status: decided, decision: D-151, source: "D-151 (arm design A1+Bt)", proposed_by: ours, decides: user, needed_by: every run}
   input_conditions: {value: [no_image], status: decided, decision: D-151, source: "D-151; Bt never sees an image (D-054)", proposed_by: ours, decides: user, needed_by: every run}
+merger:
+  train: {value: false, status: decided, decision: D-054, source: "D-054 option b1: no merger in modules_to_save", proposed_by: ours, decides: user, needed_by: P3}
+  lr: {value: null, status: decided, decision: D-054, source: "D-054: no merger group in Bt", proposed_by: ours, decides: user, needed_by: P3}

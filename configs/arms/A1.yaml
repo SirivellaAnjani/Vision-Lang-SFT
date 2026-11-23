@@ -4,3 +4,6 @@ arm:
   input_conditions: {value: [real], status: decided, decision: D-151, source: "D-151; trained with its image; evaluated also without it (type i, D-145)", proposed_by: ours, decides: user, needed_by: every run}
 passes:
   medoid: {value: true, status: decided, decision: D-149, source: "plan v6.7 box (D-149: defaults on for the image arm)", proposed_by: ours, decides: user, needed_by: P8}
+merger:
+  train: {value: true, status: decided, decision: D-055, source: "D-045, D-055: merger trained in fp32, own optimizer group", proposed_by: ours, decides: user, needed_by: P3}
+  lr: {value: 1.0e-5, status: decided, decision: D-055, source: "D-055 (1e-4 is the one pre-registered sensitivity run)", proposed_by: ours, decides: user, needed_by: P3}

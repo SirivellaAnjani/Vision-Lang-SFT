@@ -21,6 +21,42 @@ adapter:
 
 lora:
   use_dora: {value: false, status: decided, decision: D-051, source: "D-035, D-051", proposed_by: ours, decides: user, needed_by: P3}
+  # M3 recipe keys (track m3m4, 2026-11-23; guide §3 rows 2-4, 19; D-063, D-033)
+  target_regex: {value: '^model\.language_model\.layers\.\d+\.(self_attn\.[qkvo]_proj|mlp\.(gate|up|down)_proj)$', status: decided, decision: D-063, source: "D-063: the 7 LM linears, LM-only pattern (S-run regex; 29,933,568 trainable)", proposed_by: ours, decides: user, needed_by: P3}
+  r: {value: 16, status: decided, decision: D-063, source: "D-063", proposed_by: ours, decides: user, needed_by: P3}
+  alpha: {value: 32, status: decided, decision: D-063, source: "D-063", proposed_by: ours, decides: user, needed_by: P3}
+  dropout: {value: 0.05, status: decided, decision: D-033, source: "D-033 (0.1 is ablation A1)", proposed_by: ours, decides: user, needed_by: P3}
+  bias: {value: none, status: candidate, source: "guide §3 row 19 (framework default, stated); plan l.913-935 asserts it", proposed_by: ours, decides: user, needed_by: P3}
+
+optim:
+  name: {value: adamw_torch_fused, status: candidate, source: "D-074 says set optim explicitly; this is transformers 4.57.6's default at torch >= 2.8 (D-074 consequences)", proposed_by: Claude, decides: user, needed_by: P3}
+  lr: {value: 1.0e-4, status: candidate, source: "D-057 default; P7 (the LR check) chooses it per arm; --lr overrides it per run", proposed_by: ours, decides: P7, needed_by: P3}
+  weight_decay: {value: 0.0, status: decided, decision: D-042, source: "D-042 D2; set in every optimizer group (AdamW group default 1e-2)", proposed_by: ours, decides: user, needed_by: P3}
+  max_grad_norm: {value: 1.0, status: candidate, source: "guide §3 row 12 (framework default, stated); one global norm over LoRA + merger", proposed_by: ours, decides: user, needed_by: P3}
+
+sched:
+  type: {value: cosine, status: decided, decision: D-032, source: "D-032: cosine primary; constant_with_warmup in the pre-registered schedule test", proposed_by: ours, decides: user, needed_by: P3}
+  warmup_steps: {value: 25, status: decided, decision: D-064, source: "D-064: 25 absolute updates, every run and both groups", proposed_by: ours, decides: user, needed_by: P3}
+
+merger:
+  train: {value: "???", status: open, source: "set by the arm file (A1 true D-055; Bt false D-054)", proposed_by: spec, decides: arm file, needed_by: P3}
+  lr: {value: "???", status: open, source: "set by the arm file (A1 1e-5 D-055; Bt n/a D-054)", proposed_by: spec, decides: arm file, needed_by: P3}
+
+train:
+  epochs: {value: 5, status: decided, decision: D-033, source: "D-033 epoch ceiling 5 (10 is ablation A1)", proposed_by: ours, decides: user, needed_by: P3}
+  per_device_batch: {value: 16, status: candidate, source: "guide §3 row 7 (effective 16, same split every arm); S-run S4: A1 batch 16 fits one A100 (28.15 GiB); D-092: #38 set from the image arm's P6 memory", proposed_by: ours, decides: user, needed_by: P6}
+  grad_accum: {value: 1, status: candidate, source: "guide §3 row 7; at 1 the Trainer's GA loss scaling is moot (build note TL;DR 10)", proposed_by: ours, decides: user, needed_by: P6}
+  # Coding keys (rule 19; plan §9.1 m3m4 rows)
+  eval_batch: 16  # the Trainer's eval_loss is a mean of per-batch means: same value in every arm; V = 320 = 20 x 16
+  num_workers: 4  # data loading is 15-18% of A1 wall time (S-run)
+  gradient_checkpointing: true  # guide §3 row 16: same in every arm
+  save_only_model: false  # keep optimizer/scheduler/RNG so a run can resume; ~0.7 GB per A1 checkpoint
+
+generation:
+  batch_size: {value: 1, status: decided, decision: D-072, source: "D-072", proposed_by: ours, decides: user, needed_by: P1}
+  max_new_tokens: {value: 128, status: candidate, source: "guide §3 row 18 (>99% of impressions); D-093 cap-hit rule", proposed_by: ours, decides: user, needed_by: P1}
+  repetition_penalty: {value: 1.0, status: decided, decision: D-086, source: "D-086: passed as a keyword", proposed_by: ours, decides: user, needed_by: P1}
+  autocast_bf16: {value: false, status: open, source: "build note §3 step 8; fact check rows 31-32; research/generation_autocast_choice.md (track m3m4, pending)", proposed_by: Claude, decides: user, needed_by: P6}
 
 prompt:
   include_indication: {value: false, status: decided, decision: D-041, source: "D-041", proposed_by: ours, decides: user, needed_by: P1}

@@ -1,0 +1,556 @@
+"""M3: the training job (F3 LoRA + merger, F4 SFTTrainer config, F12 JSONL callback).
+
+Track m3m4, 2026-11-23 (rule 26: minimal; rule 27: this job writes adapters and logs only; the
+only evaluation inside it is the Trainer's validation loss).
+Build note: ``research/m3_m4_build_note.md``.
+
+What it guarantees (each could change a reported number):
+- seeded LoRA init: ``set_seed(seed)`` right before ``SFTTrainer`` (D-087; TRL wraps PEFT first);
+- impression-only loss via TRL's prompt-completion rows, ``max_length=None`` (D-042, D-162);
+- A1: the merger trains in fp32 (base merger cast *before* PEFT copies it) in its own optimizer
+  group at ``merger.lr``; Bt: no merger wrapper and no image in any batch (D-054, D-055);
+- explicit weight decay per group (D-042), integer half-epoch ``save_steps`` with every checkpoint
+  kept and ``max_steps % save_steps == 0`` (D-031), cosine + 25 warm-up updates (D-032, D-064);
+- per-step target-token counts in train mode (D-044), our own ``metrics.jsonl`` and W&B (D-060).
+
+Server: ``python -m vlsft.train --arm Bt --seed 9000 --lr 1e-4`` (one visible GPU).
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import logging
+import math
+import os
+import statistics
+import sys
+import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from vlsft import manifest, runs
+from vlsft import model as M
+from vlsft.config import Config, load_config, override, pilot_banner
+
+REPO = Path(__file__).resolve().parents[2]
+CONFIGS = REPO / "configs"
+# Keys that decide how a checkpoint is rebuilt; a later job refuses if the repo config moved.
+LOADING_KEYS = (
+    "merger.train",
+    "lora.target_regex",
+    "lora.r",
+    "lora.alpha",
+    "lora.bias",
+    "processor.min_pixels",
+    "processor.max_pixels",
+)
+SCHEDULES = {"cosine": "cosine", "constant": "constant_with_warmup"}
+log = logging.getLogger("train")
+
+
+def say(msg: str) -> None:
+    print(msg, flush=True)
+    log.info(msg)
+
+
+def require_one_gpu() -> None:
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
+        raise SystemExit("needs exactly one visible GPU: set CUDA_VISIBLE_DEVICES=0 (or 1)")
+
+
+def load_cfg(arm: str, stage: str = "pilot", pilot: bool = True) -> Config:
+    return load_config(
+        CONFIGS / "base.yaml", CONFIGS / "arms" / f"{arm}.yaml", stage=stage, pilot=pilot
+    )
+
+
+def lr_tag(lr: float) -> str:
+    """1e-4 -> 'lr1e-4'; 2.5e-5 -> 'lr2p5e-5' (run-ID variants allow [A-Za-z0-9-] only)."""
+    mant, exp = f"{lr:.1e}".split("e")
+    mant = mant.rstrip("0").rstrip(".").replace(".", "p")
+    return f"lr{mant}e{int(exp)}"
+
+
+def _value(entry: Any) -> Any:
+    return entry["value"] if isinstance(entry, Mapping) and "value" in entry else entry
+
+
+def job_config(train_folder: Path) -> tuple[Config, Path, str, int, dict[str, Any]]:
+    """Config for a job that reads a training run (M4, F5): the repo config for that arm, refused
+    if a key that rebuilds the model differs from what the run trained with."""
+    meta = json.loads((train_folder / "train_meta.json").read_text(encoding="utf-8"))
+    cfg = load_cfg(meta["arm"], meta["stage"], meta["pilot"])
+    resolved = manifest.load_resolved(train_folder)
+    for key in LOADING_KEYS:
+        if _value(resolved[key]) != cfg.peek(key):
+            raise SystemExit(f"{key} differs between the repo config and {train_folder.name}")
+    return cfg, train_folder.parent.parent, meta["arm"], int(meta["seed"]), meta
+
+
+def steps_plan(n_train: int, cfg: Any) -> dict[str, int]:
+    """Integer half-epoch checkpoints over the whole schedule (guide §5.4; build note §2.3)."""
+    batch = cfg.get("train.per_device_batch") * cfg.get("train.grad_accum")
+    per_epoch = math.ceil(n_train / batch)
+    if per_epoch % 2:
+        raise SystemExit(
+            f"{per_epoch} steps per epoch is odd: a half epoch is not a whole step; "
+            "no rule is decided for this (build plan, 'Choices')"
+        )
+    save = per_epoch // 2
+    max_steps = per_epoch * cfg.get("train.epochs")
+    if max_steps % save:
+        raise SystemExit(f"max_steps {max_steps} is not a multiple of save_steps {save}")
+    return {"steps_per_epoch": per_epoch, "save_steps": save, "max_steps": max_steps}
+
+
+def trainer_class() -> Any:
+    import torch
+    from transformers import TrainerCallback
+    from trl import SFTTrainer
+
+    class VLSFTTrainer(SFTTrainer):
+        """Two optimizer groups [LoRA, merger], both LRs logged, target tokens counted, Bt guard."""
+
+        def __init__(
+            self, *args: Any, merger_lr: float | None, has_image: bool, image_pad_id: int, **kw: Any
+        ) -> None:
+            self.merger_lr = merger_lr
+            self.has_image = has_image
+            self.image_pad_id = image_pad_id
+            self._last_lrs: list[float] | None = None
+            self._target_tokens = 0
+            super().__init__(*args, **kw)
+
+        def create_optimizer(self) -> Any:
+            if self.optimizer is not None:
+                return self.optimizer
+            lora, merger = [], []
+            for n, p in self.model.named_parameters():
+                if not p.requires_grad:
+                    continue
+                if ".merger.modules_to_save." in n:
+                    merger.append(p)
+                elif "lora_A" in n or "lora_B" in n:
+                    lora.append(p)
+                else:
+                    raise M.ModelCheckError(f"trainable parameter in no optimizer group: {n}")
+            if not lora or bool(merger) != (self.merger_lr is not None):
+                raise M.ModelCheckError(
+                    f"groups: {len(lora)} LoRA, {len(merger)} merger; merger.lr {self.merger_lr}"
+                )
+            dtypes = {p.dtype for p in lora + merger}
+            if dtypes != {torch.float32}:
+                raise M.ModelCheckError(f"every trained parameter must be fp32, got {dtypes}")
+            opt_cls, opt_kw = self.get_optimizer_cls_and_kwargs(self.args, self.model)
+            opt_kw = {k: v for k, v in opt_kw.items() if k != "lr"}
+            wd = self.args.weight_decay
+            groups = [{"params": lora, "lr": self.args.learning_rate, "weight_decay": wd}]
+            if merger:
+                groups.append({"params": merger, "lr": self.merger_lr, "weight_decay": wd})
+            self.optimizer = opt_cls(groups, **opt_kw)
+            for g, want in zip(self.optimizer.param_groups, groups, strict=True):
+                if g["weight_decay"] != wd or g["lr"] != want["lr"]:
+                    raise M.ModelCheckError(
+                        f"optimizer group drifted: {g['lr']}, {g['weight_decay']}"
+                    )
+            return self.optimizer
+
+        def _get_learning_rate(self) -> float:
+            self._last_lrs = [float(x) for x in self.lr_scheduler.get_last_lr()]
+            return self._last_lrs[0]
+
+        def compute_loss(
+            self,
+            model: Any,
+            inputs: Any,
+            return_outputs: bool = False,
+            num_items_in_batch: Any = None,
+        ) -> Any:
+            if not self.has_image:  # D-054: no image reaches Bt
+                if (
+                    inputs.get("pixel_values") is not None
+                    or inputs.get("image_grid_thw") is not None
+                ):
+                    raise M.ModelCheckError("an image reached the text-only arm (pixel_values)")
+                if bool((inputs["input_ids"] == self.image_pad_id).any()):
+                    raise M.ModelCheckError("an image pad token reached the text-only arm")
+            if model.training:  # D-044; TRL gates its own counts the same way
+                self._target_tokens += int((inputs["labels"] != -100).sum())
+            return super().compute_loss(
+                model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
+            )
+
+        def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
+            if "learning_rate" in logs and self._last_lrs and len(self._last_lrs) > 1:
+                logs["learning_rate_merger"] = self._last_lrs[1]
+            if "loss" in logs:
+                logs["target_tokens"] = self._target_tokens
+                self._target_tokens = 0
+            super().log(logs, start_time)
+
+    class JsonlCallback(TrainerCallback):
+        """Our own record behind every number (D-060): one JSON line per log event."""
+
+        def __init__(self, path: Path) -> None:
+            self.path = path
+
+        def on_log(
+            self, _args: Any, state: Any, _control: Any, logs: Any = None, **_kw: Any
+        ) -> None:
+            rec = {"step": state.global_step, "epoch": state.epoch, **(logs or {})}
+            with self.path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec) + "\n")
+
+    class StepCallback(TrainerCallback):
+        """Seconds per step, and the first step's gradient check (guide P6)."""
+
+        def __init__(self, cuda: bool) -> None:
+            self.cuda = cuda
+            self.times: list[float] = []
+            self.grads: dict[str, Any] = {}
+
+        def on_step_begin(self, *_a: Any, **_kw: Any) -> None:
+            if self.cuda:
+                torch.cuda.synchronize()
+            self.t0 = time.perf_counter()
+
+        def on_step_end(self, *_a: Any, **_kw: Any) -> None:
+            if self.cuda:
+                torch.cuda.synchronize()
+            self.times.append(time.perf_counter() - self.t0)
+
+        def on_pre_optimizer_step(self, _args: Any, _state: Any, _control: Any, **kw: Any) -> None:
+            if self.grads:
+                return
+            model = kw["model"]
+            lora = [p for n, p in model.named_parameters() if "lora_" in n and p.requires_grad]
+            merger = [p for n, p in model.named_parameters() if ".merger.modules_to_save." in n]
+            vision = [
+                p
+                for n, p in model.named_parameters()
+                if ".visual." in n and ".merger.modules_to_save." not in n
+            ]
+            # At step 1 lora_A's gradient is exactly 0 (B starts at 0), so count "has a grad"
+            # and, separately, "non-zero" (lora_B).
+            self.grads = {
+                "lora_grad_not_none": sum(p.grad is not None for p in lora),
+                "lora_grad_nonzero": sum(
+                    p.grad is not None and bool(p.grad.abs().sum() > 0) for p in lora
+                ),
+                "lora_total": len(lora),
+                "merger_with_grad": sum(p.grad is not None for p in merger),
+                "merger_total": len(merger),
+                "vision_with_grad": sum(p.grad is not None for p in vision),
+            }
+
+    return VLSFTTrainer, JsonlCallback, StepCallback
+
+
+def sft_args(
+    cfg: Any,
+    folder: Path,
+    *,
+    run_id: str,
+    seed: int,
+    plan: Mapping[str, int],
+    has_eval: bool,
+    report_to: Sequence[str],
+    cuda: bool,
+) -> Any:
+    from trl import SFTConfig
+
+    warmup = int(cfg.get("sched.warmup_steps"))
+    sched = SCHEDULES[cfg.get("sched.type")]
+    if sched == "constant_with_warmup" and warmup == 0:
+        sched = "constant"
+    return SFTConfig(
+        output_dir=str(folder / "checkpoints"),
+        max_steps=plan["max_steps"],
+        per_device_train_batch_size=cfg.get("train.per_device_batch"),
+        gradient_accumulation_steps=cfg.get("train.grad_accum"),
+        per_device_eval_batch_size=cfg.get("train.eval_batch"),
+        learning_rate=cfg.get("optim.lr"),
+        optim=cfg.get("optim.name"),
+        weight_decay=cfg.get("optim.weight_decay"),
+        max_grad_norm=cfg.get("optim.max_grad_norm"),
+        lr_scheduler_type=sched,
+        warmup_steps=warmup,
+        warmup_ratio=0.0,
+        max_length=None,
+        completion_only_loss=True,
+        neftune_noise_alpha=None,  # D-042 D4
+        label_smoothing_factor=0.0,  # D-042 D4
+        bf16=cuda,
+        gradient_checkpointing=cfg.get("train.gradient_checkpointing"),
+        gradient_checkpointing_kwargs={"use_reentrant": False},
+        logging_steps=1,
+        logging_first_step=True,
+        save_strategy="steps",
+        save_steps=plan["save_steps"],
+        save_total_limit=None,  # D-031: keep every checkpoint
+        save_only_model=cfg.get("train.save_only_model"),
+        eval_strategy="steps" if has_eval else "no",
+        eval_steps=plan["save_steps"] if has_eval else None,
+        eval_on_start=has_eval,
+        prediction_loss_only=True,
+        load_best_model_at_end=False,
+        report_to=list(report_to) or "none",
+        run_name=run_id,
+        seed=seed,
+        data_seed=seed,
+        dataloader_num_workers=cfg.get("train.num_workers"),
+        disable_tqdm=True,
+    )
+
+
+def train_job(
+    cfg: Any,
+    server_root: Path,
+    arm: str,
+    seed: int,
+    *,
+    phase: str,
+    stage: str,
+    variant: str,
+    model_dir: Path,
+    train_cases: Sequence[Any],
+    eval_cases: Sequence[Any] | None,
+    inputs: Mapping[str, str],
+    plan: Mapping[str, int] | None = None,
+    report_to: Sequence[str] = ("wandb",),
+    device: str = "cuda",
+    dtype: Any = None,
+    determinism: str = "set_seed only (D-071)",
+    keep_trainer: bool = False,
+) -> tuple[Path, dict[str, Any], Any]:
+    """One training job in its own run folder. Returns (folder, summary, trainer or None)."""
+    import torch
+    import transformers
+
+    cuda = device == "cuda"
+    dtype = dtype or torch.bfloat16
+    runs.check_phase_matches_stage(phase, cfg.get("run.stage"))
+    run_id = runs.build_run_id(
+        phase=phase, stage=stage, arm=arm, seed=seed, variant=variant, cfg6=cfg.cfg6()
+    )
+    folder = runs.create_job_folder(server_root / "runs", run_id)
+    handler = manifest.setup_job_logging(folder)
+    manifest.write_manifest(
+        folder,
+        cfg,
+        run_id=run_id,
+        repo=REPO,
+        run_seed=seed,
+        inputs_sha256=inputs,
+        determinism=determinism,
+    )
+    plan = dict(plan or steps_plan(len(train_cases), cfg))
+    meta = {
+        "run_id": run_id,
+        "arm": arm,
+        "seed": seed,
+        "phase": phase,
+        "stage": cfg.get("run.stage"),
+        "pilot": cfg.pilot,
+        "lr": cfg.get("optim.lr"),
+        "merger_lr": cfg.get("merger.lr"),
+        "sched": cfg.get("sched.type"),
+        "n_train": len(train_cases),
+        "n_eval": len(eval_cases or []),
+        "train_case_ids": [c.uid for c in train_cases],
+        **plan,
+    }
+    (folder / "train_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+    summary: dict[str, Any] = {"run_id": run_id, "arm": arm, **plan}
+    trainer = None
+    wandb_run = None
+    try:
+        print(pilot_banner(cfg), flush=True)
+        has_image = M.arm_has_image(arm)
+        rows = M.make_rows(train_cases, arm)
+        eval_rows = M.make_rows(eval_cases, arm) if eval_cases else None
+        proc = M.load_processor(model_dir, cfg)
+        model = M.load_model(model_dir, dtype, device)
+        if cfg.get("merger.train"):
+            M.cast_merger_fp32(model)  # Fix 1: PEFT's copy is then fp32 (D-055)
+        expected = M.expected_trainable(model, cfg)
+        report_to = list(report_to)
+        if "wandb" in report_to:
+            import wandb
+
+            os.environ["WANDB_LOG_MODEL"] = str(cfg.get("tracking.wandb_log_model"))
+            names = cfg.get("tracking.naming")
+            wandb_run = wandb.init(
+                project=cfg.get("tracking.wandb_project"),
+                dir=str(folder),
+                name=run_id if names["run_name"] == "run_id" else None,
+                group=phase,
+                job_type=stage,
+                tags=[arm],
+                config={"run_id": run_id, "cfg_sha256": cfg.cfg_hash(), **meta},
+            )
+        args = sft_args(
+            cfg,
+            folder,
+            run_id=run_id,
+            seed=seed,
+            plan=plan,
+            has_eval=eval_rows is not None,
+            report_to=report_to,
+            cuda=cuda,
+        )
+        Trainer, Jsonl, Steps = trainer_class()
+        steps_cb = Steps(cuda)
+        transformers.set_seed(seed)  # D-087: seeds the LoRA init, which TRL runs before Trainer
+        trainer = Trainer(
+            model=model,
+            args=args,
+            train_dataset=M.RowDataset(rows),
+            eval_dataset=M.RowDataset(eval_rows) if eval_rows else None,
+            processing_class=proc,
+            peft_config=M.lora_config(cfg),
+            callbacks=[Jsonl(folder / "metrics.jsonl"), steps_cb],
+            merger_lr=cfg.get("merger.lr") if cfg.get("merger.train") else None,
+            has_image=has_image,
+            image_pad_id=proc.tokenizer.convert_tokens_to_ids(M.IMAGE_PAD),
+        )
+        rep = M.startup_asserts(trainer.model, cfg, expected)
+        summary |= {
+            "trainable": rep.trainable_count,
+            "expected_trainable": rep.expected_count,
+            "n_merger_wrappers": rep.n_wrappers,
+            "merger_dtype": rep.merger_dtype,
+        }
+        if model_dir.name == M.MODEL_NAME and rep.trainable_count != M.EXPECTED_3B[arm]:
+            raise M.ModelCheckError(
+                f"3B trainable {rep.trainable_count:,} != {M.EXPECTED_3B[arm]:,}"
+            )
+        say(f"[{arm}] trainable {rep.trainable_count:,} (formula {expected:,}); {plan}")
+        if cuda:
+            torch.cuda.reset_peak_memory_stats()
+        t0 = time.perf_counter()
+        trainer.train()
+        wall = time.perf_counter() - t0
+        hist = trainer.state.log_history
+        train_logs = [h for h in hist if "loss" in h]
+        losses = [h["loss"] for h in train_logs]
+        grad_norms = sorted(h["grad_norm"] for h in train_logs if "grad_norm" in h)
+        per_epoch = plan["steps_per_epoch"]
+        first_epoch = [h for h in train_logs if h["step"] <= per_epoch]
+        after = steps_cb.times[3:] or steps_cb.times
+        summary |= {
+            "loss_first": losses[0],
+            "loss_last": losses[-1],
+            "loss_finite": all(math.isfinite(x) for x in losses),
+            "eval_loss": {h["step"]: h["eval_loss"] for h in hist if "eval_loss" in h},
+            "grad_norm_p90": grad_norms[int(0.9 * (len(grad_norms) - 1))] if grad_norms else None,
+            "clipped_share": (
+                sum(g > cfg.get("optim.max_grad_norm") for g in grad_norms) / len(grad_norms)
+                if grad_norms
+                else None
+            ),
+            # D-044 (b): summed first-epoch training loss = sum(step loss x target tokens), nats
+            "first_epoch_loss_sum_nats": sum(h["loss"] * h["target_tokens"] for h in first_epoch),
+            "first_epoch_target_tokens": sum(h["target_tokens"] for h in first_epoch),
+            "sec_per_step_median_after_3": round(statistics.median(after), 3) if after else None,
+            "sec_per_step_wall": round(wall / max(1, len(steps_cb.times)), 3),
+            "first_step_grads": steps_cb.grads,
+            "checkpoints": sorted(p.name for p in (folder / "checkpoints").glob("checkpoint-*")),
+        }
+        if cfg.get("merger.train"):
+            copy_ = M.merger_copy(trainer.model)
+            wrapper = next(m for _, m in M.merger_wrappers(trainer.model))
+            moved = [
+                (a.detach().float() - b.detach().float())
+                for a, b in zip(
+                    copy_.parameters(), wrapper.original_module.parameters(), strict=True
+                )
+            ]
+            summary["merger_max_change"] = max(float(d.abs().max()) for d in moved)
+            summary["merger_frac_changed"] = sum(int((d != 0).sum()) for d in moved) / sum(
+                d.numel() for d in moved
+            )
+        if cuda:
+            summary["peak_allocated_gib"] = round(torch.cuda.max_memory_allocated() / 2**30, 2)
+            summary["peak_reserved_gib"] = round(torch.cuda.max_memory_reserved() / 2**30, 2)
+        runs.set_status(folder, runs.DONE)
+    except BaseException as e:
+        runs.set_status(folder, f"failed: {type(e).__name__}: {e}".splitlines()[0][:300])
+        raise
+    finally:
+        (folder / "train_summary.json").write_text(
+            json.dumps(summary, indent=2, default=str) + "\n", encoding="utf-8"
+        )
+        if wandb_run is not None:
+            wandb_run.finish()
+        manifest.finalize_manifest(folder, cfg)
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+        if trainer is not None and not keep_trainer:
+            del trainer
+            trainer = None
+            gc.collect()
+            if cuda:
+                torch.cuda.empty_cache()
+    say(json.dumps(summary, indent=2, default=str))
+    return folder, summary, trainer
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="python -m vlsft.train", description=__doc__.splitlines()[0])
+    p.add_argument("--arm", choices=("Bt", "A1"), required=True)
+    p.add_argument("--seed", type=int, required=True)
+    p.add_argument("--lr", type=float, default=None, help="LoRA LR (default: optim.lr)")
+    p.add_argument("--sched", choices=sorted(SCHEDULES), default=None)
+    p.add_argument("--merger-lr", type=float, default=None, help="A1 only: D-055's 1e-4 run")
+    p.add_argument("--phase", default="pilot")
+    p.add_argument("--variant", default=None, help="run-ID variant (default: the LR tag)")
+    p.add_argument("--server-root", type=Path, default=None)
+    p.add_argument("--no-wandb", action="store_true")
+    a = p.parse_args(argv)
+    require_one_gpu()
+    cfg = load_cfg(a.arm)
+    if a.lr is not None:
+        override(cfg, "optim.lr", a.lr, "--lr")
+    if a.sched is not None:
+        override(cfg, "sched.type", a.sched, "--sched")
+    if a.merger_lr is not None:
+        if a.arm != "A1":
+            raise SystemExit("--merger-lr is for A1 only")
+        override(cfg, "merger.lr", a.merger_lr, "--merger-lr (D-055 sensitivity run)")
+    if cfg.get("seeds.pilot").count(a.seed) == 0 and a.phase == "pilot":
+        raise SystemExit(f"pilot runs use seeds.pilot {cfg.get('seeds.pilot')} (D-087)")
+    variant = a.variant or lr_tag(cfg.get("optim.lr")) + (
+        "-const" if cfg.get("sched.type") == "constant" else ""
+    )
+    root = a.server_root or Path(cfg.get("paths.server_root"))
+    model_dir = root / "models" / M.MODEL_NAME
+    from vlsft import frozen
+
+    frozen.verify_model(model_dir, M.sha_file_of(model_dir))
+    cases, inputs = M.load_cases(cfg, root, ["R", "V"])
+    inputs = {**inputs, M.sha_file_of(model_dir).name: frozen.sha256_file(M.sha_file_of(model_dir))}
+    train_job(
+        cfg,
+        root,
+        a.arm,
+        a.seed,
+        phase=a.phase,
+        stage="train",
+        variant=variant,
+        model_dir=model_dir,
+        train_cases=cases["R"],
+        eval_cases=cases["V"],
+        inputs=inputs,
+        report_to=[] if a.no_wandb else list(cfg.get("tracking.report_to")),
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
