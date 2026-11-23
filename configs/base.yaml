@@ -72,6 +72,21 @@ lrcheck:
   ceiling_hit_deadline: {value: "2026-12-18", status: decided, decision: D-115, source: "D-115", proposed_by: ours, decides: user, needed_by: P7}
   deadline_instant: {value: "2026-12-18T23:59:59-05:00", status: decided, decision: D-158, source: "D-158 (amends D-115's clock note)", proposed_by: Claude, decides: user, needed_by: P7}
   non_gpu_allowance_days: {value: 3, status: decided, decision: D-115, source: "D-115", proposed_by: ours, decides: user, needed_by: P7}
+  grid: {value: [5.0e-5, 1.0e-4, 2.0e-4], status: decided, decision: D-057, source: "D-057; guide §4 (M2 spec §3)", proposed_by: ours, decides: user, needed_by: P7}
+  default_lr: {value: 1.0e-4, status: decided, decision: D-057, source: "D-057", proposed_by: ours, decides: user, needed_by: P7}
+  edge_values: {value: {above: 4.0e-4, below: 2.5e-5}, status: decided, decision: D-057, source: "guide §4 item 7, by reference (D-057; D-163 item 1)", proposed_by: ours, decides: user, needed_by: P7}
+  compare_resamples: {value: 2000, status: decided, decision: D-057, source: "guide §4 item 5, by reference (D-057; D-163 item 1)", proposed_by: ours, decides: user, needed_by: P7}
+  compare_ci_level: {value: 0.95, status: decided, decision: D-057, source: "guide §4 item 5, by reference (D-057; D-163 item 1)", proposed_by: ours, decides: user, needed_by: P7}
+  resample_unit: {value: duplicate_group, status: decided, decision: D-163, source: "D-163 item 3 (amends guide §4 item 5); case interval report-only", proposed_by: ours, decides: user, needed_by: P7}
+  no_learning_epoch: {value: 1, status: decided, decision: D-067, source: "D-067", proposed_by: ours, decides: user, needed_by: P7}
+  step_down_flag: {value: rising_ma, status: decided, decision: D-098, source: "D-098 (as written only moves a flagged default 1e-4: M2 spec §4.3)", proposed_by: ours, decides: user, needed_by: P7}
+  step_down_max: {value: 2, status: decided, decision: D-098, source: "D-098", proposed_by: ours, decides: user, needed_by: P7}
+  vetoed_default: {value: "???", status: open, source: "research/m2_lrcheck_gaps_choice.md G1 (second ask before P7)", proposed_by: ours, decides: user, needed_by: P7}
+  single_survivor: {value: "???", status: open, source: "research/m2_lrcheck_gaps_choice.md G2", proposed_by: ours, decides: user, needed_by: P7}
+  edge_value_loses: {value: "???", status: open, source: "research/m2_lrcheck_gaps_choice.md G3", proposed_by: ours, decides: user, needed_by: P7}
+  step_down_no_unflagged_lower: {value: "???", status: open, source: "research/m2_lrcheck_gaps_choice.md G4a", proposed_by: ours, decides: user, needed_by: P7}
+  step_down_extended_grid: {value: "???", status: open, source: "research/m2_lrcheck_gaps_choice.md G4b", proposed_by: ours, decides: user, needed_by: P7}
+  seed_gap_definition: {value: "???", status: open, source: "research/m2_lrcheck_gaps_choice.md G5", proposed_by: ours, decides: user, needed_by: P7}
 
 split_rule:
   multiplier: {value: 3.41, status: decided, decision: D-114, source: "D-114 item 6; reported only after D-153 item 4", proposed_by: ours, decides: user, needed_by: P8}
@@ -104,6 +119,32 @@ analysis:
     grid: {value: {rougeL_f1: [0.0025, 0.005, 0.01, 0.02], radgraph_partial: [0.0025, 0.005, 0.01, 0.02], green_sig_count: [0.02, 0.05, 0.10]}, status: decided, decision: D-146, source: "D-146; research/p8_contrast_and_margins_choice.md YAML", proposed_by: ours, decides: user, needed_by: final analysis}
     secondary_reference: {value: {green_score: 0.02, green_total_count: 0.05, radgraph_simple: 0.01, radgraph_complete: 0.01, radgraph_entity_f1: 0.01, radgraph_relation_f1: 0.01}, status: decided, decision: D-146, source: "D-146; research/p8_contrast_and_margins_choice.md YAML", proposed_by: ours, decides: user, needed_by: final analysis}
   positive_control: {value: {rate: 0.10, mix: [laterality_swap, false_positive, false_negative], fill_order: [false_positive, false_negative, laterality_swap], rule: lower_bound_of_holm_step_interval_ge_delta}, status: decided, decision: D-147, source: "D-147 (rate = 2 x delta_count)", proposed_by: ours, decides: user, needed_by: before P2's swap check}
+
+# M2 stats core (track code-lane-2 proposal P3; M2 spec v1.2 §3, approved as D-163).
+stats:
+  ci_method: {value: percentile, status: decided, decision: D-038, source: "D-038", proposed_by: ours, decides: user, needed_by: P7}
+  ci_level: {value: 0.95, status: decided, decision: D-038, source: "D-038", proposed_by: ours, decides: user, needed_by: P7}
+  bootstrap_resamples: {value: 10000, status: decided, decision: D-038, source: "D-038", proposed_by: ours, decides: user, needed_by: final analysis}
+  tost_methods: {value: [studentized, percentile], status: decided, decision: D-038, source: "D-038 (studentized primary)", proposed_by: ours, decides: user, needed_by: final analysis}
+  zero_se_resamples: {value: drop_and_count, status: decided, decision: D-038, source: "D-038", proposed_by: ours, decides: user, needed_by: final analysis}
+  resample_unit: {value: duplicate_group, status: decided, decision: D-100, source: "D-100", proposed_by: ours, decides: user, needed_by: final analysis}
+  permutation_resamples: {value: 100000, status: decided, decision: D-163, source: "D-163 item 2", proposed_by: ours, decides: user, needed_by: final analysis}
+  identical_delta_verdict: {value: "???", status: open, source: "M2 spec I-I5; research/m2_lrcheck_gaps_choice.md G6", proposed_by: ours, decides: user, needed_by: final analysis}
+
+ceiling_hit:
+  resamples: {value: 2000, status: decided, decision: D-111, source: "D-111", proposed_by: ours, decides: user, needed_by: P7}
+  ci_level: {value: 0.95, status: decided, decision: D-111, source: "D-111", proposed_by: ours, decides: user, needed_by: P7}
+  comparator_epoch: {value: final_minus_1, status: decided, decision: D-111, source: "D-111", proposed_by: ours, decides: user, needed_by: P7}
+  resample_unit: {value: case, status: decided, decision: D-111, source: "D-111 item 3b; D-163 item 4 (group interval report-only)", proposed_by: ours, decides: user, needed_by: P7}
+
+shadow:
+  patience: {value: [1, 2, 4], status: decided, decision: D-031, source: "D-031", proposed_by: ours, decides: user, needed_by: P7}
+  threshold: {value: 0.0, status: decided, decision: D-031, source: "D-031", proposed_by: ours, decides: user, needed_by: P7}
+  monitor_metrics: {value: "???", status: open, source: "G7; research/early_stopping_text_arm.md §6.4 names ROUGE-L, copy and template rates", proposed_by: ours, decides: user, needed_by: P7}
+  monitor_resamples: {value: "???", status: open, source: "G7", proposed_by: ours, decides: user, needed_by: P7}
+  loss_gap_resamples: {value: "???", status: open, source: "G7", proposed_by: ours, decides: user, needed_by: P7}
+  ci_level: {value: "???", status: open, source: "G7", proposed_by: ours, decides: user, needed_by: P7}
+  monitor_resample_unit: {value: "???", status: open, source: "G7", proposed_by: ours, decides: user, needed_by: P7}
 
 tracking:
   report_to: {value: [wandb], status: decided, decision: D-060, source: "D-060; considerations B1 (set explicitly)", proposed_by: ours, decides: user, needed_by: P3}
