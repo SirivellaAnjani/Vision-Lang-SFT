@@ -17,7 +17,7 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `lrcheck.step_down_extended_grid` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G4b |
 | `lrcheck.step_down_no_unflagged_lower` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G4a |
 | `lrcheck.vetoed_default` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G1 (second ask before P7) |
-| `medoid.method` | '???' | **missing** | P8 (pilot medoid pass) | user | M1 spec §4.5: medoid research v3 owed (D-149's selection step) |
+| `medoid.look_file` | '???' | **missing** | medoid pick (before P8) | user | D-185 item 5: the team's look at the rank job's sheet, configs/medoid_look-v<N>.csv |
 | `prompt.image_only_user_text` | 'impression:' | candidate | P2 | user | D-081 as amended by D-116; P2 plumbing only (D-168); TA Q2 |
 | `scoring.green.fallback_trigger_hours` | 48 | candidate | after P2 timing | user | M5 spec §5 C1: projected main-run GREEN wall-clock on one card; our judgement; a fallback to batch 8 needs the user's OK (D-072 style) |
 | `scoring.green.near_cap_margin` | 8 | candidate | P2 | Claude (rule 19) | M5 spec §3.3 (descriptive guard only; [inferred]) |
@@ -54,7 +54,7 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `lrcheck.step_down_extended_grid` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G4b |
 | `lrcheck.step_down_no_unflagged_lower` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G4a |
 | `lrcheck.vetoed_default` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G1 (second ask before P7) |
-| `medoid.method` | '???' | **missing** | P8 (pilot medoid pass) | user | M1 spec §4.5: medoid research v3 owed (D-149's selection step) |
+| `medoid.look_file` | '???' | **missing** | medoid pick (before P8) | user | D-185 item 5: the team's look at the rank job's sheet, configs/medoid_look-v<N>.csv |
 | `prompt.image_only_user_text` | 'impression:' | candidate | P2 | user | D-081 as amended by D-116; P2 plumbing only (D-168); TA Q2 |
 | `scoring.green.fallback_trigger_hours` | 48 | candidate | after P2 timing | user | M5 spec §5 C1: projected main-run GREEN wall-clock on one card; our judgement; a fallback to batch 8 needs the user's OK (D-072 style) |
 | `scoring.green.near_cap_margin` | 8 | candidate | P2 | Claude (rule 19) | M5 spec §3.3 (descriptive guard only; [inferred]) |

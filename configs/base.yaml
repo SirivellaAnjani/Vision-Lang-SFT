@@ -224,7 +224,8 @@ copy:
   calibration_cohort: {value: trienes_filter, status: decided, decision: D-174, source: "D-174 §4.11 (report only)", proposed_by: ours, decides: user, needed_by: P0}
   punkt_dir: models/nltk-punkt_tab-4f15a3d8
 medoid:
-  method: {value: "???", status: open, source: "M1 spec §4.5: medoid research v3 owed (D-149's selection step)", proposed_by: ours, decides: user, needed_by: P8 (pilot medoid pass)}
+  method: {value: hybrid_ncc_v1, status: decided, decision: D-185, source: "D-185; research/m1_medoid_selection_choice.md §v3.1.5 (centre R, candidates V)", proposed_by: ours, decides: user, needed_by: P8 (pilot medoid pass)}
+  look_file: {value: "???", status: open, source: "D-185 item 5: the team's look at the rank job's sheet, configs/medoid_look-v<N>.csv", proposed_by: ours, decides: user, needed_by: medoid pick (before P8)}
 
 # ---- M5 scoring (code-lane-2 P-M5-1; M5 spec v0.3 §6, approved D-172; pasted 2026-11-23 from planning/specs/M5_config_block.yaml) ----
 scoring:

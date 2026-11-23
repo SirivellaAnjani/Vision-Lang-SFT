@@ -33,6 +33,8 @@ ALLOW_EXACT=(
   funnel.json stop_check.json groups.csv near_dup_summary.json near_dup_pairs.csv ncc_max.csv
   calibration.json P0A_SHA256SUMS
   split_tolerances.json split_attempts.jsonl placement_log.csv slice_table.csv
+  # Medoid stage (D-185): counts and the top uids with scores only.
+  medoid_rank_summary.json
 )
 ALLOW_GLOBS=('scores*.jsonl' '*_summary.txt')
 # Never pushed, whatever the lists above say: report text, images or per-case dataset tables
@@ -40,6 +42,7 @@ ALLOW_GLOBS=('scores*.jsonl' '*_summary.txt')
 NEVER_PUSH=(
   references.jsonl near_dup_sheet.html thumbs64.npy thumbs64_uids.txt cohort.csv split.csv
   monitor_ids.csv spacy_tokenizer_check.json stop_check_samples.json
+  medoid_ranking.csv medoid_look_sheet.html medoid.json
 )
 REQUIRED_IGNORES=(checkpoints/ secrets/ 'id_ecdsa*' '*_deploy' .netrc data/)
 
