@@ -142,6 +142,22 @@ def test_push_copies_only_the_allow_list(tmp_path: Path) -> None:
 
 
 @needs_linux
+def test_push_takes_p0_files_but_never_text_or_images(tmp_path: Path) -> None:
+    """P0's counts and pair list travel; references, sheet and thumbnails never do (D-143 P-5)."""
+    root = _server(tmp_path)
+    run = root / "runs" / RUN_ID
+    travel = ("near_dup_pairs.csv", "funnel.json", "stop_check.json", "P0A_SHA256SUMS")
+    stay = ("references.jsonl", "near_dup_sheet.html", "thumbs64.npy", "split.csv")
+    for name in (*travel, *stay):
+        (run / name).write_text(name + "\n", encoding="utf-8")
+    out = _push(root)
+    assert out.returncode == 0, out.stderr
+    names = {p.name for p in (root / "results" / "runs" / RUN_ID).iterdir()}
+    assert set(travel) <= names
+    assert names.isdisjoint(stay)
+
+
+@needs_linux
 def test_push_refuses_big_files_and_missing_ignores(tmp_path: Path) -> None:
     root = _server(tmp_path, ignores="checkpoints/\nsecrets/\n")
     out = _push(root)

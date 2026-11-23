@@ -25,12 +25,22 @@ ROOT="${DLPROJECT_ROOT:-/data/DLproject}"
 RESULTS="$ROOT/results"
 MAX_BYTES=52428800  # 50 MiB
 
-# Allow-list (extend per milestone; a coding choice, spec §2.8).
+# Allow-list (extend per milestone; a coding choice, spec §2.8). Exact names, default deny.
 ALLOW_EXACT=(
   config.resolved.yaml placeholders.md code.txt env.txt seeds.json inputs.sha256 run_meta.json
   keys_read.json seed_uses.json STATUS SOURCES log.txt metrics.jsonl generations.jsonl
+  # P0 (M1 spec §1.2): counts, uid pairs and our own measures only; no report text, no images.
+  funnel.json stop_check.json groups.csv near_dup_summary.json near_dup_pairs.csv ncc_max.csv
+  calibration.json P0A_SHA256SUMS
+  split_tolerances.json split_attempts.jsonl placement_log.csv slice_table.csv
 )
 ALLOW_GLOBS=('scores*.jsonl' '*_summary.txt')
+# Never pushed, whatever the lists above say: report text, images or per-case dataset tables
+# (D-143 P-5). tests/test_prepare_data.py checks that every P0 output is in one list or the other.
+NEVER_PUSH=(
+  references.jsonl near_dup_sheet.html thumbs64.npy thumbs64_uids.txt cohort.csv split.csv
+  monitor_ids.csv spacy_tokenizer_check.json stop_check_samples.json
+)
 REQUIRED_IGNORES=(checkpoints/ secrets/ 'id_ecdsa*' '*_deploy' .netrc data/)
 
 if [[ -d "$ROOT/runs/$ID" ]]; then KIND=runs
@@ -66,6 +76,7 @@ fi
 
 allowed() {
   local name="$1" item
+  for item in "${NEVER_PUSH[@]}"; do [[ "$name" == "$item" ]] && return 1; done
   for item in "${ALLOW_EXACT[@]}"; do [[ "$name" == "$item" ]] && return 0; done
   for item in "${ALLOW_GLOBS[@]}"; do
     # shellcheck disable=SC2053  # glob match on purpose
