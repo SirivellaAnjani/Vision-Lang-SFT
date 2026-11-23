@@ -44,7 +44,13 @@ def test_relation_f1_one_side_without_relations_is_zero() -> None:
 def test_relation_f1_target_label_must_match() -> None:
     """R4b keeps the target label (RadGraph paper §5.2); ``complete``'s tuple drops it."""
     assert rg.relation_f1(EFF_LEFT_TGT_OBS, EFF_LEFT) == 0.0
-    assert rg.complete_tuples(EFF_LEFT_TGT_OBS) == rg.complete_tuples(EFF_LEFT)
+
+    def rel4(a: dict) -> set:
+        return {t for t in rg.complete_tuples(a) if len(t) == 4}
+
+    assert (
+        rel4(EFF_LEFT_TGT_OBS) == rel4(EFF_LEFT) == {("effusion", "OBS-DP", "located_at", "left")}
+    )
 
 
 def test_relation_f1_partial_overlap() -> None:
