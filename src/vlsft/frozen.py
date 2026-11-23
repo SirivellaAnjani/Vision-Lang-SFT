@@ -141,6 +141,7 @@ PRESETS = {
         "stop_check.json",
     ),
     "monitor_ids": ("monitor_ids.csv",),
+    "medoid": ("medoid.json",),  # D-185: its own freeze, from the pick run
 }
 
 

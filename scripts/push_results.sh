@@ -35,6 +35,8 @@ ALLOW_EXACT=(
   split_tolerances.json split_attempts.jsonl placement_log.csv slice_table.csv
   # M3/M4 + P-checks (track m3m4): numbers, uids and model outputs only; no report text.
   train_meta.json train_summary.json gen_summary.json nll.csv nll_summary.json
+  # Medoid stage (D-185): counts and the top uids with scores only.
+  medoid_rank_summary.json
 )
 ALLOW_GLOBS=('scores*.jsonl' '*_summary.txt' 'p*_result.json')
 # Never pushed, whatever the lists above say: report text, images or per-case dataset tables
@@ -43,6 +45,7 @@ NEVER_PUSH=(
   references.jsonl near_dup_sheet.html thumbs64.npy thumbs64_uids.txt cohort.csv split.csv
   monitor_ids.csv spacy_tokenizer_check.json stop_check_samples.json
   p1_rendered_prompt.txt
+  medoid_ranking.csv medoid_look_sheet.html medoid.json
 )
 REQUIRED_IGNORES=(checkpoints/ secrets/ 'id_ecdsa*' '*_deploy' .netrc data/)
 
