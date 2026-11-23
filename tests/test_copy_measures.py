@@ -35,6 +35,20 @@ def test_novel_types_vs_tokens_and_nan_for_short_outputs() -> None:
     assert short.n_tokens == 1
 
 
+def test_empty_output_is_nan_for_every_copy_measure() -> None:
+    """D-180: a 0-token output gives NaN for coverage, density and compression too (not 0)."""
+    for output in ("", "XXXX.", "  ,  "):
+        c = CM.case_measures("lungs are clear", output, simple_tokenize)
+        assert c.n_tokens == 0
+        for v in (c.novel_1, c.novel_2, c.coverage, c.density, c.compression):
+            assert math.isnan(v)
+    # the guard keys on the output only: empty findings with a real output stay defined
+    c = CM.case_measures("XXXX.", "lungs clear", simple_tokenize)
+    assert c.coverage == 0 and c.density == 0 and not math.isnan(c.compression)
+    mean, n_nan = CM.arm_means([0.5, CM.case_measures("a", "", simple_tokenize).coverage])
+    assert mean == 0.5 and n_nan == 1
+
+
 def test_types_and_tokens_differ_with_repetition() -> None:
     c = CM.case_measures("a b", "a a c", simple_tokenize)
     assert c.novel_1 == pytest.approx(50.0)  # types {a, c}: c novel

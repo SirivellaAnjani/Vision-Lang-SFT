@@ -120,15 +120,21 @@ def case_measures(findings: str, output: str, tokenize: Tokenize) -> CaseCopy:
     out, n_sents = tokens(output, tokenize)
     n1, n1t = _novel(src, out, 1)
     n2, n2t = _novel(src, out, 2)
-    frag = Fragments(out, src)
+    if out:
+        frag = Fragments(out, src)
+        coverage, density, compression = frag.coverage(), frag.density(), frag.compression()
+    else:
+        # D-180: Grusky's ratios divide by the output length, so an empty output is undefined
+        # (NaN, counted per arm like K3), not SummEval's 0, which would read as "copied nothing".
+        coverage = density = compression = math.nan
     return CaseCopy(
         novel_1=n1,
         novel_2=n2,
         novel_1_tokens=n1t,
         novel_2_tokens=n2t,
-        coverage=frag.coverage(),
-        density=frag.density(),
-        compression=frag.compression(),
+        coverage=coverage,
+        density=density,
+        compression=compression,
         n_tokens=len(out),
         n_sents=n_sents,
     )
