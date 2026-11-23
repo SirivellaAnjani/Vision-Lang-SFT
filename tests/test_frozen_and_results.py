@@ -158,6 +158,31 @@ def test_push_takes_p0_files_but_never_text_or_images(tmp_path: Path) -> None:
 
 
 @needs_linux
+def test_push_takes_m3m4_and_pcheck_files_but_not_the_rendered_prompt(tmp_path: Path) -> None:
+    """Track m3m4: summaries, per-case NLL and P-check results travel; prompt text never does."""
+    root = _server(tmp_path)
+    run = root / "runs" / RUN_ID
+    travel = (
+        "train_meta.json",
+        "train_summary.json",
+        "gen_summary.json",
+        "nll.csv",
+        "nll_summary.json",
+        "p4_result.json",
+        "p5judge_result.json",
+        "generations.jsonl",
+    )
+    stay = ("p1_rendered_prompt.txt", "train_cases.csv")
+    for name in (*travel, *stay):
+        (run / name).write_text(name + "\n", encoding="utf-8")
+    out = _push(root)
+    assert out.returncode == 0, out.stderr
+    names = {p.name for p in (root / "results" / "runs" / RUN_ID).iterdir()}
+    assert set(travel) <= names
+    assert names.isdisjoint(stay)
+
+
+@needs_linux
 def test_push_refuses_big_files_and_missing_ignores(tmp_path: Path) -> None:
     root = _server(tmp_path, ignores="checkpoints/\nsecrets/\n")
     out = _push(root)

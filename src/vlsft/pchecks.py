@@ -157,7 +157,7 @@ def p1_body(
     proc = M.load_processor(model_dir, cfg)
     rows = M.make_rows(cases, arm)
     text = G.render(proc, rows[0])
-    say(f"[p1] rendered prompt of case {cases[0].uid}:\n{text}")
+    print(f"[p1] rendered prompt of case {cases[0].uid}:\n{text}", flush=True)  # not logged
     (chk.folder / "p1_rendered_prompt.txt").write_text(text, encoding="utf-8")
     chk.crit("system message present", prompts.SYSTEM_TEXT in text, "SYSTEM_TEXT in the render")
     model = M.load_model(model_dir, dtype, device).eval()
@@ -199,7 +199,8 @@ def p3_body(chk: Check, *, model_dir: Path, slices: Mapping[str, Sequence[Any]],
             sup = proc.tokenizer.decode(ids[labels != -100].tolist())
             want = model_input_text(c.impression) + prompts.TARGET_SUFFIX
             if sup != want:
-                bad.append({"case": c.uid, "slice": name, "got": sup, "want": want})
+                bad.append({"case": c.uid, "slice": name})
+                print(f"[p3] case {c.uid}: got {sup!r}, want {want!r}", flush=True)
             n_pads = int((ids == pad_id).sum())
             if M.arm_has_image(arm):
                 if n_pads != int(batch["image_grid_thw"].prod(-1).sum()) // 4:
@@ -209,7 +210,7 @@ def p3_body(chk: Check, *, model_dir: Path, slices: Mapping[str, Sequence[Any]],
             if len(ids) > longest[0]:
                 longest = (len(ids), c.uid)
             if len(examples) < 3:
-                examples.append({"case": c.uid, "supervised": sup})
+                examples.append({"case": c.uid, "supervised": sup})  # printed, not saved
     n = sum(len(v) for v in slices.values())
     chk.crit(
         "supervised tokens == <impression><|im_end|>\\n in every row",
@@ -220,14 +221,9 @@ def p3_body(chk: Check, *, model_dir: Path, slices: Mapping[str, Sequence[Any]],
     chk.crit(
         "image tokens per arm (A1: pads = grid/4; Bt: none)", not image_bad, f"bad {image_bad[:10]}"
     )
-    chk.result["info"] |= {
-        "longest_tokens": longest[0],
-        "longest_case": longest[1],
-        "examples": examples,
-        "n_rows": n,
-    }
-    for e in examples:
-        say(f"[p3] case {e['case']}: {e['supervised']!r}")
+    chk.result["info"] |= {"longest_tokens": longest[0], "longest_case": longest[1], "n_rows": n}
+    for e in examples:  # report text: to the screen only, never log.txt or a pushed file
+        print(f"[p3] case {e['case']}: {e['supervised']!r}", flush=True)
 
 
 # ----- P4: step-0 checks -----
@@ -391,7 +387,7 @@ def p5_judge(chk: Check, cases: Sequence[Any], rows: Sequence[Mapping[str, Any]]
         f"{sum(exact)}/{len(cases)}",
     )
     chk.result["info"]["misses"] = [
-        {"case": c.uid, "want": c.impression, "got": r["output"]}
+        {"case": c.uid, "got": r["output"]}
         for c, r, ok in zip(cases, rows, exact, strict=True)
         if not ok
     ]

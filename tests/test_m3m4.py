@@ -234,7 +234,7 @@ def test_4_a1_save_reload_in_bf16_keeps_the_fp32_merger(tmp_path, hf_assets, cas
     assert M.merger_matches_saved(naive, saved)  # the bug: rounded to bf16 on reload
 
     model, info = M.load_trained(model_dir, ckpt, cfg, bf16, "cpu")
-    assert info["merger_fix"] in ("fix1", "fix2")
+    assert info["merger_fix"] == "fix1"  # Fix 1 alone holds (no fallback needed)
     assert M.merger_matches_saved(model, saved) == []  # fp32 and bitwise equal
     assert any(p.dtype == bf16 for p in model.parameters())  # the bug's setting: a bf16 base
     after = G.generate(model, proc, rows, "cpu", dec)

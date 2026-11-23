@@ -303,7 +303,7 @@ def _would_push(name: str) -> bool:
 
 def test_bash_array_parser_reads_the_script() -> None:
     text = PUSH_SCRIPT.read_text(encoding="utf-8")
-    assert _bash_array(text, "ALLOW_GLOBS") == ["scores*.jsonl", "*_summary.txt"]
+    assert _bash_array(text, "ALLOW_GLOBS") == ["scores*.jsonl", "*_summary.txt", "p*_result.json"]
     exact = _bash_array(text, "ALLOW_EXACT")
     assert "config.resolved.yaml" in exact and "near_dup_pairs.csv" in exact
     assert not any(x.startswith("#") or x in ("(", ")") for x in exact)
