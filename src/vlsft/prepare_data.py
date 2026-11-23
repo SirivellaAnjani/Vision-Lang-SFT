@@ -69,6 +69,7 @@ P0A_CARRIED = (
     THUMB_UIDS,
 )
 P0A_SUMS = "P0A_SHA256SUMS"
+STOP_SAMPLES = "stop_check_samples.json"  # report text: server only (scripts/push_results.sh)
 
 
 def _csv_text(fields: Sequence[str], rows: Sequence[Mapping[str, Any]]) -> str:
@@ -182,8 +183,20 @@ def run_p0a(
         stop = groups.stop_check(cases, group_of, cfg.get("data.dedup.stop_component_share"))
         results.append(CheckResult("P0a-stop-check", arm, PASS, "no component > 5% of N"))
     except groups.StopCheckError as e:
-        stop = {"passed": False, "report": e.report}
-        results.append(CheckResult("P0a-stop-check", arm, FAIL, "D-118: the user decides"))
+        # Report text stays on the server (D-143 P-5): stop_check.json may go to the results
+        # repo, the sample findings go to their own file, which push_results.sh never pushes.
+        stop = {
+            "passed": False,
+            "report": [{k: v for k, v in r.items() if k != "sample_findings"} for r in e.report],
+        }
+        samples = [
+            {"group_id": r["group_id"], "sample_findings": r["sample_findings"]} for r in e.report
+        ]
+        _write(folder, STOP_SAMPLES, json.dumps(samples, indent=2))
+        sizes_txt = "; ".join(f"group {r['group_id']} size {r['size']}" for r in e.report)
+        results.append(
+            CheckResult("P0a-stop-check", arm, FAIL, f"D-118: the user decides ({sizes_txt})")
+        )
     _write(folder, "stop_check.json", json.dumps(stop, indent=2))
     _write(folder, "cohort.csv", _csv_text(COHORT_FIELDS, _cohort_rows(cases, group_of)))
     sizes = groups.group_sizes(group_of)

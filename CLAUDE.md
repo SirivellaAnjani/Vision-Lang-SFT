@@ -18,6 +18,7 @@ Claude never runs server commands. Claude writes one-line commands and the user 
 - **Outputs never go inside `code/`.** `WANDB_DIR` and every cache point outside it (`env.sh`).
 - **File locks (D-173):** anything that takes a file lock runs on `/opt/dlproject`, never on `/data` or `/root` (NFS; locks never return).
   - Every server command and launch script sets `UV_PROJECT_ENVIRONMENT=/opt/dlproject/envs/train` (or `envs/score`), and never relies on plain `python` (the user's shell may have another venv active).
+  - **Never use, activate, change or install into an existing virtual environment** (e.g. `/data/venv-knob`, which belongs to another project). Always our own uv environments under `/opt/dlproject/envs/`; build a new one when needed. uv's warning that it ignores `VIRTUAL_ENV=/data/venv-knob` is expected. The user, 2026-11-23: "we don't touch the VNV, the virtual environments that already exist. We will always make new virtual environments because the other virtual environments that already exist are going to be used for a different project."
   - Never point `TMPDIR` at `/data` or `/root`; never `hf … local_dir=` onto `/data`; no `file://` rendezvous on `/data`.
   - Tests on the server run from `scratch/` with `uv run --project /data/DLproject/code`, `PYTHONDONTWRITEBYTECODE=1` and `-p no:cacheprovider`, so nothing is written under `code/`.
 - **Long work** runs as a script in this repo, started by one pasted line in tmux. Never use multi-line pastes.

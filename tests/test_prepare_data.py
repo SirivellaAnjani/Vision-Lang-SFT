@@ -240,6 +240,124 @@ def test_main_end_to_end_writes_the_manifest_and_status(tmp_path: Path) -> None:
     assert (folder / "p0_summary.txt").is_file() and (folder / "config.resolved.yaml").is_file()
 
 
+# --- What P0 sends to the results repo (scripts/push_results.sh; D-143 P-5) ---------------------
+
+PUSH_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "push_results.sh"
+# Each P0 output either travels to the laptop (and names its use there) or stays on the server.
+P0_TRAVELS = {
+    "funnel.json": "cohort funnel and counts for the P0 sign-off and the paper",
+    "stop_check.json": "D-118 group sizes and shares (no report text)",
+    "groups.csv": "duplicate-group sizes for the sign-off",
+    "near_dup_summary.json": "D-105 counts and the alarm",
+    "near_dup_pairs.csv": "the pair list the verdict file is built from (its hash heads that file)",
+    "ncc_max.csv": "each image's highest rho, to look at the distribution",
+    "calibration.json": "the K6 calibration row (D-040)",
+    "P0A_SHA256SUMS": "ties the verdict file to one P0a pair list",
+    "split_tolerances.json": "the sign-off (D-092 form)",
+    "split_attempts.jsonl": "the sign-off (D-092 form)",
+    "placement_log.csv": "the sign-off (D-092 form)",
+    "slice_table.csv": "the sign-off and the paper's data table",
+    "p0_summary.txt": "the P-check summary",
+    "log.txt": "the job log",
+    "STATUS": "done or failed",
+}
+P0_STAYS = {
+    "references.jsonl": "report text",
+    "near_dup_sheet.html": "image thumbnails",
+    "thumbs64.npy": "image thumbnails",
+    "thumbs64_uids.txt": "index of the thumbnails; no laptop use",
+    "cohort.csv": "a per-case dataset table; no laptop use",
+    "split.csv": "a per-case dataset table; frozen on the server",
+    "monitor_ids.csv": "case IDs; frozen on the server, no laptop use",
+    "spacy_tokenizer_check.json": "up to five report texts (its counts are in p0_summary.txt)",
+    PD.STOP_SAMPLES: "sample findings of a too-large group",
+}
+# Strings of the synthetic reports (make_rows, synth.row): none may appear in a travelling file.
+REPORT_TEXT = ("Heart size", "Lungs clear", "No acute disease", "Finding number", "opacity grade")
+
+
+def _bash_array(text: str, name: str) -> list[str]:
+    """The items of ``NAME=( ... )`` in the script (one line or several), comments dropped."""
+    lines = text.splitlines()
+    start = next(i for i, ln in enumerate(lines) if ln.startswith(f"{name}=("))
+    body = [lines[start][len(name) + 2 :]]
+    if body[0].rstrip().endswith(")"):
+        body[0] = body[0].rstrip()[:-1]
+    else:
+        end = next(i for i in range(start + 1, len(lines)) if lines[i].strip() == ")")
+        body = lines[start + 1 : end]
+    return [x.strip("'\"") for ln in body for x in ln.split("#", 1)[0].split()]
+
+
+def _would_push(name: str) -> bool:
+    """The script's ``allowed()`` rule: NEVER_PUSH first, then exact names, then globs."""
+    import fnmatch
+
+    text = PUSH_SCRIPT.read_text(encoding="utf-8")
+    if name in _bash_array(text, "NEVER_PUSH"):
+        return False
+    if name in _bash_array(text, "ALLOW_EXACT"):
+        return True
+    return any(fnmatch.fnmatchcase(name, g) for g in _bash_array(text, "ALLOW_GLOBS"))
+
+
+def test_bash_array_parser_reads_the_script() -> None:
+    text = PUSH_SCRIPT.read_text(encoding="utf-8")
+    assert _bash_array(text, "ALLOW_GLOBS") == ["scores*.jsonl", "*_summary.txt"]
+    exact = _bash_array(text, "ALLOW_EXACT")
+    assert "config.resolved.yaml" in exact and "near_dup_pairs.csv" in exact
+    assert not any(x.startswith("#") or x in ("(", ")") for x in exact)
+
+
+def test_every_p0_output_is_classified_for_the_push(server, tmp_path: Path, monkeypatch) -> None:
+    """A new P0 file fails here until it is put on the allow-list or the never-push list; a
+    travelling file never carries report text (D-143 P-5)."""
+    from vlsft import m1_config
+    from vlsft.manifest import FINAL_FILES, MANIFEST_FILES
+    from vlsft.summary import render_summary
+
+    root, cfg = server
+
+    def tokenize(t: str) -> list[list[str]]:
+        return [t.split()]
+
+    def spacy_check(texts):
+        return {"n_texts": len(texts), "n_different": 0, "examples": list(texts[:5]),
+                "spacy_version": "x", "model_version": "x"}  # fmt: skip
+
+    a = runs.create_job_folder(root / "runs", "pilot-p0a-all-s42-cohort-20261123-000000-a1a1a1")
+    res_a = PD.run_p0a(cfg, root, a, tokenize=tokenize, spacy_check=spacy_check)
+    runs.set_status(a, runs.DONE)
+    b = runs.create_job_folder(root / "runs", "pilot-p0b-all-s42-split-20261123-000100-b1b1b1")
+    res_b = PD.run_p0b(cfg, root, b, a, verdict_file(a, tmp_path / "v.csv"))
+    # A failed D-118 stop check writes the sample findings to their own file.
+    stop_cfg = Cfg(cfg._base, {**cfg._over, "data.dedup.stop_component_share": 0.01})
+    monkeypatch.setitem(m1_config.EXPECTED, "data.dedup.stop_component_share", 0.01)
+    c = runs.create_job_folder(root / "runs", "pilot-p0a-all-s42-cohort-20261123-000200-c1c1c1")
+    res_c = PD.run_p0a(stop_cfg, root, c, tokenize=tokenize, spacy_check=spacy_check)
+    assert {r.check: r.verdict for r in res_c}["P0a-stop-check"] == "FAIL"
+    assert (c / PD.STOP_SAMPLES).is_file()
+    # main() adds the manifest, log.txt, STATUS and p0_summary.txt.
+    for folder, res in ((a, res_a), (b, res_b), (c, res_c)):
+        (folder / "p0_summary.txt").write_text(render_summary(folder.name, res), encoding="utf-8")
+    made = {p.name for f in (a, b, c) for p in f.iterdir()}
+    made |= {*MANIFEST_FILES, *FINAL_FILES, "log.txt"}
+    travels = set(P0_TRAVELS) | set(MANIFEST_FILES) | set(FINAL_FILES)
+
+    assert made - travels - set(P0_STAYS) == set(), "classify these P0 files"
+    assert [n for n in sorted(travels) if not _would_push(n)] == []
+    assert [n for n in sorted(P0_STAYS) if _would_push(n)] == []
+    never = set(_bash_array(PUSH_SCRIPT.read_text(encoding="utf-8"), "NEVER_PUSH"))
+    assert set(P0_STAYS) <= never
+    for f in (a, b, c):
+        for p in f.iterdir():
+            if p.name in travels:
+                body = p.read_text(encoding="utf-8")
+                assert not [s for s in REPORT_TEXT if s in body], (f.name, p.name)
+    # The carriers do hold text, so the content check above can see it.
+    assert any(s in (c / PD.STOP_SAMPLES).read_text(encoding="utf-8") for s in REPORT_TEXT)
+
+
 def test_row_check_fails_on_an_indication_line_and_counts_flags() -> None:
     """A19: an ``Indication:`` line in findings fails P0; B16's flags are counted."""
     from vlsft.data import cohort
