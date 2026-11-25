@@ -48,7 +48,7 @@ train:
   grad_accum: {value: 1, status: candidate, source: "guide §3 row 7; at 1 the Trainer's GA loss scaling is moot (build note TL;DR 10)", proposed_by: ours, decides: user, needed_by: P6}
   # Coding keys (rule 19; plan §9.1 m3m4 rows)
   eval_batch: 16  # the Trainer's eval_loss is a mean of per-batch means: same value in every arm; V = 320 = 20 x 16
-  num_workers: 4  # data loading is 15-18% of A1 wall time (S-run)
+  num_workers: 0  # container /dev/shm is 256 MB: 4 workers x A1 image batches (~140 MB each) died with a bus error in A1 P4 (2026-11-25); main-process loading costs ~15-18% of A1 time (S-run), changes no result
   gradient_checkpointing: true  # guide §3 row 16: same in every arm
   save_only_model: false  # keep optimizer/scheduler/RNG so a run can resume; ~0.7 GB per A1 checkpoint
 
