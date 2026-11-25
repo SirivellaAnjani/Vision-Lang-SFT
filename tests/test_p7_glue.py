@@ -1,0 +1,564 @@
+"""P7 glue (track p7-glue): the LR-check analysis job, the D-113 monitor job and the D-071
+same-seed-twice check.
+
+Light tests build synthetic run folders (no torch). The ``train_env`` tests run the monitor and
+the same-seed check on the tiny Qwen2.5-VL on the CPU (CI and server only).
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import random
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import yaml
+
+from vlsft import p7, runs, ssd
+from vlsft.train import load_cfg, lr_tag
+
+GRID = (5.0e-5, 1.0e-4, 2.0e-4)
+SPE = 4  # steps per epoch
+CKPTS = (2, 4, 6, 8)  # half epochs: 0.5, 1, 1.5, 2
+UIDS = list(range(101, 113))  # 12 V cases
+GROUP = {u: (u - 101) // 2 for u in UIDS}  # 6 duplicate groups of 2
+
+
+def _write_json(path: Path, obj: Any) -> None:
+    path.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
+
+
+def make_split() -> dict[int, tuple[str, int]]:
+    out = {u: ("V", GROUP[u]) for u in UIDS}
+    out |= {u: ("R", 100 + u) for u in range(1, 9)}
+    return out
+
+
+def make_train(
+    root: Path,
+    lr: float,
+    *,
+    n: int,
+    losses: list[float] | None = None,
+    grad_norms: list[float] | None = None,
+    status: str = runs.DONE,
+    sched: str = "cosine",
+    seed: int = 9000,
+) -> Path:
+    run_id = f"pilot-train-Bt-s{seed}-{lr_tag(lr)}-20261125-00000{n}-abcdef"
+    folder = root / "runs" / run_id
+    folder.mkdir(parents=True)
+    _write_json(
+        folder / "train_meta.json",
+        {
+            "run_id": run_id,
+            "arm": "Bt",
+            "seed": seed,
+            "phase": "pilot",
+            "variant": lr_tag(lr),
+            "stage": "pilot",
+            "pilot": True,
+            "lr": lr,
+            "sched": sched,
+            "n_train": 8,
+            "steps_per_epoch": SPE,
+            "save_steps": 2,
+            "max_steps": 8,
+        },
+    )
+    _write_json(folder / "train_summary.json", {"checkpoints": [f"checkpoint-{s}" for s in CKPTS]})
+    losses = losses or [2.0 - 0.1 * i for i in range(8)]
+    grad_norms = grad_norms or [0.5] * len(losses)
+    with (folder / "metrics.jsonl").open("w", encoding="utf-8") as fh:
+        for i, (x, g) in enumerate(zip(losses, grad_norms, strict=True), start=1):
+            rec = {"step": i, "epoch": i / SPE, "loss": x, "grad_norm": g, "learning_rate": lr}
+            fh.write(json.dumps({**rec, "target_tokens": 40}) + "\n")
+        fh.write(json.dumps({"step": 8, "epoch": 2.0, "train_loss": 1.5}) + "\n")
+    resolved = {
+        "sched": {"warmup_steps": {"value": 0, "status": "decided"}},
+        "optim": {"max_grad_norm": {"value": 1.0, "status": "candidate"}},
+    }
+    (folder / "config.resolved.yaml").write_text(yaml.safe_dump(resolved), encoding="utf-8")
+    runs.set_status(folder, status)
+    return folder
+
+
+def make_nll(
+    root: Path,
+    train: Path,
+    curve: dict[int, float],
+    *,
+    rng: random.Random,
+    tok_bump: int = 0,
+    status: str = runs.DONE,
+    steps: tuple[int, ...] = (0, *CKPTS),
+) -> Path:
+    """Per-case NLL = tokens x (curve[step] + small case noise); rows shuffled."""
+    stamp = train.name.split("-")[-2]
+    folder = (
+        root
+        / "runs"
+        / f"pilot-nll-Bt-s9000-V-{train.name.split('-')[4]}-20261125-1{stamp[1:]}-abcdef"
+    )
+    folder.mkdir()
+    noise = {u: 0.02 * ((u * 7) % 5 - 2) for u in UIDS}
+    rows = []
+    for s in steps:
+        for u in UIDS:
+            tok = 5 + u % 4 + (tok_bump if u == UIDS[0] else 0)
+            rows.append([s, u, repr(tok * (curve[s] + noise[u])), tok])
+    rng.shuffle(rows)
+    with (folder / "nll.csv").open("w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh, lineterminator="\n")
+        w.writerow(["step", "case_id", "nll_sum", "n_tokens"])
+        w.writerows(rows)
+    _write_json(folder / "run_meta.json", {"run_id": folder.name, "parent_run": train.name})
+    _write_json(folder / "nll_summary.json", {"slice": "V"})
+    runs.set_status(folder, status)
+    return folder
+
+
+def curve(e05: float, e1: float, e15: float, e2: float, base: float = 2.0) -> dict[int, float]:
+    return {0: base, 2: e05, 4: e1, 6: e15, 8: e2}
+
+
+def setup_three(
+    root: Path, curves: dict[float, dict[int, float]], train_kw: dict | None = None
+) -> None:
+    train_kw = train_kw or {}
+    (root / "analysis").mkdir(parents=True, exist_ok=True)
+    rng = random.Random(0)
+    for i, lr in enumerate(GRID, start=1):
+        t = make_train(root, lr, n=i, **train_kw.get(lr, {}))
+        make_nll(root, t, curves[lr], rng=rng)
+
+
+def run_job(root: Path, **kw: Any) -> tuple[Path, dict[str, Any]]:
+    return p7.p7_job(
+        load_cfg("Bt"),
+        root,
+        arm="Bt",
+        sched="cosine",
+        seed=9000,
+        phase="pilot",
+        split=make_split(),
+        split_sha="0" * 64,
+        **kw,
+    )
+
+
+# ----- D-067 flags -----
+
+FLAG_KW = {
+    "ma_window": 20,
+    "rise_run": 20,
+    "strict": True,
+    "window_after_warmup": True,
+    "clip_share": 0.5,
+    "spike_sd": 3.2,
+    "spike_window": 20,
+}
+
+
+def _recs(losses: list[float], norms: list[float] | None = None) -> list[dict[str, Any]]:
+    norms = norms or [0.5] * len(losses)
+    return [
+        {"step": i, "loss": x, "grad_norm": g}
+        for i, (x, g) in enumerate(zip(losses, norms, strict=True), start=1)
+    ]
+
+
+def test_flags_quiet_on_a_falling_loss() -> None:
+    flags, d = p7.flags_from_log(
+        _recs([3.0 - 0.01 * i for i in range(200)]), warmup_steps=25, max_grad_norm=1.0, **FLAG_KW
+    )
+    assert flags == frozenset() and d["rising_ma_longest_run"] == 0 and d["clipped_share"] == 0
+
+
+def test_rising_ma_needs_twenty_rises_in_a_row_after_warmup() -> None:
+    down = [2.0] * 60  # flat: equal averages are not "rising" (strict)
+    up19 = [2.0 + 0.01 * i for i in range(1, 20)]  # 19 rising averages: no flag
+    flags, d = p7.flags_from_log(_recs(down + up19), warmup_steps=25, max_grad_norm=1.0, **FLAG_KW)
+    assert "rising_ma" not in flags and d["rising_ma_longest_run"] == 19
+    up20 = [*up19, up19[-1] + 0.01]
+    flags, d = p7.flags_from_log(_recs(down + up20), warmup_steps=25, max_grad_norm=1.0, **FLAG_KW)
+    assert "rising_ma" in flags and d["rising_ma_longest_run"] == 20
+    # the same rise inside warm-up is ignored
+    flags, _ = p7.flags_from_log(_recs(down + up20), warmup_steps=200, max_grad_norm=1.0, **FLAG_KW)
+    assert "rising_ma" not in flags
+
+
+def test_strict_rise_ignores_flat_logged_losses() -> None:
+    losses = [2.0] * 80
+    strict, _ = p7.flags_from_log(_recs(losses), warmup_steps=0, max_grad_norm=1.0, **FLAG_KW)
+    loose, _ = p7.flags_from_log(
+        _recs(losses), warmup_steps=0, max_grad_norm=1.0, **{**FLAG_KW, "strict": False}
+    )
+    assert "rising_ma" not in strict and "rising_ma" in loose
+
+
+def test_nan_clip_and_spike_flags() -> None:
+    losses = [2.0 + 0.01 * ((i * 7) % 3) for i in range(60)]
+    losses[50] = 9.0  # a spike
+    norms = [2.0] * 40 + [0.5] * 20  # 40/60 clipped
+    flags, d = p7.flags_from_log(_recs(losses, norms), warmup_steps=5, max_grad_norm=1.0, **FLAG_KW)
+    assert {"clip_gt_50", "spike"} <= flags and "nan_inf" not in flags
+    assert d["spike_steps"] == [51] and d["clipped_share"] == pytest.approx(40 / 60)
+    losses[10] = float("nan")
+    flags, d = p7.flags_from_log(_recs(losses), warmup_steps=5, max_grad_norm=1.0, **FLAG_KW)
+    assert "nan_inf" in flags and d["nan_inf_steps"] == [11]
+
+
+def test_flag_settings_come_from_the_config() -> None:
+    s = p7.flag_settings(load_cfg("Bt"))
+    assert s == FLAG_KW  # D-067 values; the three readings are candidate keys
+
+
+# ----- the analysis job -----
+
+
+def test_clear_winner_is_chosen_with_groups_and_sources(tmp_path: Path) -> None:
+    setup_three(
+        tmp_path,
+        {
+            5.0e-5: curve(1.9, 1.8, 1.75, 1.7),
+            1.0e-4: curve(1.7, 1.5, 1.45, 1.4),
+            2.0e-4: curve(1.3, 1.0, 0.9, 0.95),
+        },
+    )
+    folder, res = run_job(tmp_path)
+    assert res["outcome"] == "decided" and res["chosen_lr"] == 2.0e-4
+    assert res["reason"] == "rule6_winner" and res["extend_edge"] == 4.0e-4  # edge rule
+    assert res["resample_unit"] == "duplicate_group" and res["n_groups"] == 6
+    assert res["best"]["0.0002"]["epoch"] == 1.5
+    assert res["final"] is False and any("seed_gap_definition" in k for k in res["open_keys"])
+    sources = (folder / "SOURCES").read_text("utf-8").split()
+    assert len(sources) == 6 and all(s.startswith("pilot-") for s in sources)
+    assert runs.read_status(folder) == runs.DONE
+    on_disk = json.loads((folder / "p7_result.json").read_text("utf-8"))
+    assert on_disk["chosen_lr"] == 2.0e-4
+    rows = list(csv.DictReader((folder / "p7_curves.csv").open(encoding="utf-8")))
+    assert len(rows) == 3 * 5
+    assert folder.name.startswith("pilot-p7btcos-")
+    assert (folder / "config.resolved.yaml").is_file() and (folder / "keys_read.json").is_file()
+
+
+def test_all_tied_keeps_the_default(tmp_path: Path) -> None:
+    c = curve(1.5, 1.4, 1.35, 1.3)
+    setup_three(tmp_path, dict.fromkeys(GRID, c))
+    _, res = run_job(tmp_path)
+    assert (res["outcome"], res["chosen_lr"], res["reason"]) == ("decided", 1.0e-4, "default")
+    assert any("no seed gap" in n for n in res["notes"])
+
+
+def test_vetoed_default_surfaces_as_needs_decision(tmp_path: Path) -> None:
+    flat = curve(1.5, 1.4, 1.35, 1.3)
+    setup_three(tmp_path, {5.0e-5: flat, 1.0e-4: curve(2.1, 2.05, 2.0, 1.9), 2.0e-4: flat})
+    folder, res = run_job(tmp_path)
+    assert res["outcome"] == "needs_decision"
+    nd = res["needs_decision"]
+    assert nd["key"] == "lrcheck.vetoed_default" and nd["config_status"] == "open"
+    assert nd["config_value"] == "???"
+    assert runs.read_status(folder) == runs.DONE  # the job ran; the rule needs an answer
+    assert "chosen_lr" not in res
+    assert res["per_lr"][1]["best_loss"] == pytest.approx(1.9, abs=0.05)
+
+
+def test_every_lr_vetoed_is_a_bug(tmp_path: Path) -> None:
+    bad = curve(2.2, 2.1, 2.0, 1.9)
+    setup_three(tmp_path, dict.fromkeys(GRID, bad))
+    _, res = run_job(tmp_path)
+    assert res["outcome"] == "bug" and "every LR value was vetoed" in res["bug"]
+    assert p7.EXIT[res["outcome"]] == 3
+
+
+def test_nan_run_is_vetoed_from_its_training_log(tmp_path: Path) -> None:
+    losses = [2.0 - 0.1 * i for i in range(8)]
+    losses[3] = float("nan")
+    setup_three(
+        tmp_path,
+        {
+            5.0e-5: curve(1.9, 1.8, 1.75, 1.7),
+            1.0e-4: curve(1.7, 1.5, 1.45, 1.4),
+            2.0e-4: curve(1.3, 1.0, 0.9, 0.95),
+        },
+        train_kw={2.0e-4: {"losses": losses}},
+    )
+    _, res = run_job(tmp_path)
+    assert res["vetoed"] == {"0.0002": "nan_inf"} and res["chosen_lr"] == 1.0e-4
+    assert res["per_lr"][2]["flags"] == ["nan_inf"]
+
+
+def test_seed_gap_waits_for_g5(tmp_path: Path) -> None:
+    c = curve(1.5, 1.4, 1.35, 1.3)
+    setup_three(tmp_path, dict.fromkeys(GRID, c))
+    _, res = run_job(tmp_path, with_seed_gap=True)
+    assert res["outcome"] == "needs_decision"
+    assert res["needs_decision"]["key"] == "lrcheck.seed_gap_definition"
+
+
+def test_refuses_a_missing_grid_lr(tmp_path: Path) -> None:
+    (tmp_path / "analysis").mkdir()
+    rng = random.Random(0)
+    for i, lr in enumerate(GRID[:2], start=1):
+        make_nll(tmp_path, make_train(tmp_path, lr, n=i), curve(1.5, 1.4, 1.3, 1.2), rng=rng)
+    with pytest.raises(p7.P7Error, match="grid LR"):
+        run_job(tmp_path)
+    assert not list((tmp_path / "analysis").iterdir())  # refused before any folder
+
+
+def test_refuses_two_finished_runs_for_one_lr_but_skips_failed(tmp_path: Path) -> None:
+    c = curve(1.5, 1.4, 1.35, 1.3)
+    setup_three(tmp_path, dict.fromkeys(GRID, c))
+    make_train(tmp_path, 1.0e-4, n=7, status="failed: OOM")
+    pairs, skipped = p7.find_runs(
+        tmp_path / "runs", arm="Bt", sched="cosine", seed=9000, phase="pilot"
+    )
+    assert len(pairs) == 3 and any("failed: OOM" in s for s in skipped)
+    dup = make_train(tmp_path, 1.0e-4, n=8)
+    with pytest.raises(p7.P7Error, match="2 finished training runs"):
+        p7.find_runs(tmp_path / "runs", arm="Bt", sched="cosine", seed=9000, phase="pilot")
+    pairs, _ = p7.find_runs(
+        tmp_path / "runs", arm="Bt", sched="cosine", seed=9000, phase="pilot", exclude=[dup.name]
+    )
+    assert len(pairs) == 3
+
+
+def test_other_schedule_and_seed_are_not_mixed_in(tmp_path: Path) -> None:
+    c = curve(1.5, 1.4, 1.35, 1.3)
+    setup_three(tmp_path, dict.fromkeys(GRID, c))
+    make_train(tmp_path, 1.0e-4, n=7, sched="constant")
+    make_train(tmp_path, 1.0e-4, n=8, seed=8000)
+    pairs, _ = p7.find_runs(tmp_path / "runs", arm="Bt", sched="cosine", seed=9000, phase="pilot")
+    assert sorted(p.lr for p in pairs) == list(GRID)
+
+
+def test_refuses_missing_f5_steps_and_token_drift(tmp_path: Path) -> None:
+    (tmp_path / "runs").mkdir()
+    rng = random.Random(0)
+    c = curve(1.5, 1.4, 1.3, 1.2)
+
+    def pair(lr: float, n: int, **kw: Any) -> p7.Pair:
+        t = make_train(tmp_path, lr, n=n)
+        nll = make_nll(tmp_path, t, c, rng=rng, **kw)
+        meta = json.loads((t / "train_meta.json").read_text("utf-8"))
+        return p7.Pair(lr=lr, train=t, nll=nll, meta=meta)
+
+    with pytest.raises(p7.P7Error, match="checkpoints"):
+        p7.build_runs([pair(1.0e-4, 1, steps=(0, 2, 4))], UIDS, FLAG_KW)
+    good, bumped = pair(2.0e-4, 2), pair(5.0e-5, 3, tok_bump=1)
+    with pytest.raises(p7.P7Error, match="token counts differ"):
+        p7.build_runs([good, bumped], UIDS, FLAG_KW)
+    with pytest.raises(p7.P7Error, match="cases differ"):
+        p7.build_runs([good], UIDS[:-1], FLAG_KW)
+
+
+def test_case_order_does_not_depend_on_row_order(tmp_path: Path) -> None:
+    (tmp_path / "runs").mkdir()
+    t = make_train(tmp_path, 1.0e-4, n=1)
+    make_nll(tmp_path, t, curve(1.5, 1.4, 1.3, 1.2), rng=random.Random(5))
+    pairs, _ = p7.find_runs(tmp_path / "runs", arm="Bt", sched="cosine", seed=9000, phase="pilot")
+    (run,), uids, table, _ = p7.build_runs(pairs, list(reversed(UIDS)), FLAG_KW)
+    assert uids == UIDS
+    tok = np.array([5 + u % 4 for u in UIDS], dtype=float)
+    assert np.array_equal(run.tok[0], tok)
+    assert list(run.epochs) == [0.5, 1.0, 1.5, 2.0] and run.step0_loss == pytest.approx(
+        2.0, abs=0.03
+    )
+    assert table[0]["best_epoch"] == 2.0
+
+
+def test_edge_values_need_edge_from() -> None:
+    edges = {"above": 4.0e-4, "below": 2.5e-5}
+    assert p7.check_grid(GRID, GRID, edges, None) is False
+    with pytest.raises(p7.P7Error, match="--edge-from"):
+        p7.check_grid([*GRID, 4.0e-4], GRID, edges, None)
+    assert p7.check_grid([*GRID, 4.0e-4], GRID, edges, "this_arm") is True
+    assert p7.check_grid([*GRID, 4.0e-4], GRID, edges, "other_arm") is False
+    with pytest.raises(p7.P7Error, match="neither"):
+        p7.check_grid([*GRID, 3.0e-4], GRID, edges, "this_arm")
+    with pytest.raises(p7.P7Error, match="no edge value"):
+        p7.check_grid(GRID, GRID, edges, "this_arm")
+
+
+def test_cli_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from vlsft import model as M
+
+    split_folder = tmp_path / "split-v1"
+    split_folder.mkdir()
+    with (split_folder / "split.csv").open("w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh, lineterminator="\n")
+        w.writerow(["uid", "slice", "group_id"])
+        w.writerows([u, s, g] for u, (s, g) in make_split().items())
+    monkeypatch.setattr(M, "frozen_split", lambda *_: split_folder)
+    flat = curve(1.5, 1.4, 1.35, 1.3)
+    setup_three(tmp_path, {5.0e-5: flat, 1.0e-4: curve(2.1, 2.05, 2.0, 1.9), 2.0e-4: flat})
+    argv = ["--arm", "Bt", "--server-root", str(tmp_path)]
+    assert p7.main(argv) == 2  # needs a decision
+    assert p7.main([*argv, "--sched", "constant"]) == 1  # no runs: stopped, clear message
+
+
+# ----- D-113 monitor (light parts) -----
+
+
+def test_monitor_variant_fits_the_run_id_rule_at_its_longest() -> None:
+    from vlsft import monitor_gen
+
+    rid = runs.build_run_id(
+        phase="pilot",
+        stage="gen",
+        arm="A1",
+        seed=9000,
+        variant=monitor_gen.variant("lr2p5e-5-const", 600),
+        cfg6="abcdef",
+    )
+    assert len(rid) <= runs.MAX_ID_LENGTH and "-lr2p5e-5-const-m600-" in rid
+
+
+def test_monitor_cases_must_be_64_v_cases() -> None:
+    from vlsft import monitor_gen
+
+    class C:
+        def __init__(self, uid: int) -> None:
+            self.uid = uid
+
+    cfg = load_cfg("Bt")
+    v = [C(u) for u in range(1, 101)]
+    got = monitor_gen.monitor_cases(cfg, list(range(64, 0, -1)), v)
+    assert [c.uid for c in got] == list(range(1, 65))
+    with pytest.raises(monitor_gen.MonitorJobError, match="need 64"):
+        monitor_gen.monitor_cases(cfg, list(range(1, 64)), v)
+    with pytest.raises(monitor_gen.MonitorJobError, match="not in V"):
+        monitor_gen.monitor_cases(cfg, list(range(50, 114)), v)
+
+
+# ----- D-071 same-seed-twice (light parts) -----
+
+
+def _ssd_folder(root: Path, name: str, losses: list[float], adapter: bytes) -> Path:
+    f = root / name
+    (f / "checkpoints" / "checkpoint-3").mkdir(parents=True)
+    (f / "checkpoints" / "checkpoint-3" / "adapter_model.safetensors").write_bytes(adapter)
+    with (f / "metrics.jsonl").open("w", encoding="utf-8") as fh:
+        for i, x in enumerate(losses, start=1):
+            rec = {"step": i, "loss": round(x, 4), "grad_norm": x / 3, "learning_rate": 1e-4}
+            fh.write(json.dumps({**rec, "target_tokens": 30}) + "\n")
+    return f
+
+
+def test_same_seed_compare_passes_only_on_identical_runs(tmp_path: Path) -> None:
+    a = _ssd_folder(tmp_path, "a", [2.0, 1.5, 1.2], b"x")
+    b = _ssd_folder(tmp_path, "b", [2.0, 1.5, 1.2], b"x")
+    assert all(ok for ok, _ in ssd.compare(a, b).values())
+    c = _ssd_folder(tmp_path, "c", [2.0, 1.5, 1.20000001], b"x")  # same rounded loss
+    res = ssd.compare(a, c)
+    assert res["identical per-step loss"][0] is True
+    assert res["identical per-step grad_norm"][0] is False  # the unrounded norm differs
+    assert res["identical per-step grad_norm"][1]["step"] == 3
+    d = _ssd_folder(tmp_path, "d", [2.0, 1.5, 1.2], b"y")
+    assert ssd.compare(a, d)["identical final adapter file (sha256)"][0] is False
+
+
+# ----- train_env: tiny model -----
+
+
+@pytest.fixture
+def cases(tmp_path: Path) -> list:
+    """The same synthetic cases as tests/test_m3m4.py's fixture."""
+    pytest.importorskip("PIL")
+    pytest.importorskip("pyarrow")
+    from fixtures import synth
+    from vlsft.data import cohort, source
+
+    rows = [
+        synth.row(
+            uid,
+            f"Finding {uid}: heart size normal, lungs clear.",
+            f"No acute disease {uid}." if uid % 2 == 0 else f"Impression {uid}.",
+        )
+        for uid in range(1, 13)
+    ]
+    sums = synth.write_shards(rows, tmp_path / "shards")
+    return cohort.build_cohort(source.load_rows(tmp_path / "shards", sums)).cases
+
+
+@pytest.mark.train_env
+def test_monitor_job_writes_one_pass_per_checkpoint(tmp_path, hf_assets, cases):
+    torch = pytest.importorskip("torch")
+    import conftest
+    from test_m3m4 import tiny_cfg, train_tiny
+    from vlsft import monitor_gen, schema
+
+    folder, _, _, _ = train_tiny(tmp_path, hf_assets, "A1", cases)
+    meta = json.loads((folder / "train_meta.json").read_text("utf-8"))
+    out = monitor_gen.monitor_job(
+        tiny_cfg("A1"),
+        tmp_path,
+        train_run=folder,
+        meta=meta,
+        arm="A1",
+        seed=8000,
+        model_dir=hf_assets(conftest.TINY),
+        cases=cases[8:10],
+        inputs={"synthetic": "0" * 64},
+        device="cpu",
+        dtype=torch.float32,
+    )
+    assert [f.name.split("-")[5] for f in out] == ["m2", "m4"]
+    for f, step in zip(out, (2, 4), strict=True):
+        rows = list(schema.read_generations(f / "generations.jsonl"))
+        assert len(rows) == 2 and {r["checkpoint"] for r in rows} == {f"checkpoint-{step}"}
+        assert {r["input_condition"] for r in rows} == {"real"}
+        assert {r["parent_run"] for r in rows} == {folder.name}
+        summ = json.loads((f / "gen_summary.json").read_text("utf-8"))
+        assert summ["monitor"] == "D-113" and summ["merger_fix"] == "fix1"
+    only = monitor_gen.monitor_job(
+        tiny_cfg("A1"),
+        tmp_path,
+        train_run=folder,
+        meta=meta,
+        arm="A1",
+        seed=8000,
+        model_dir=hf_assets(conftest.TINY),
+        cases=cases[8:9],
+        inputs={"synthetic": "0" * 64},
+        steps=[4],
+        device="cpu",
+        dtype=torch.float32,
+    )
+    assert len(only) == 1
+
+
+@pytest.mark.train_env
+def test_same_seed_twice_on_the_tiny_model(tmp_path, hf_assets, cases):
+    torch = pytest.importorskip("torch")
+    import conftest
+    from test_m3m4 import tiny_cfg
+
+    (tmp_path / "runs").mkdir()
+    folders = [
+        ssd.ssd_train(
+            tiny_cfg("Bt"),
+            tmp_path,
+            "Bt",
+            8000,
+            rep=rep,
+            model_dir=hf_assets(conftest.TINY),
+            train_cases=cases[:8],
+            inputs={"synthetic": "0" * 64},
+            report_to=[],
+            warn_only=False,
+            steps=3,
+            device="cpu",
+            dtype=torch.float32,
+        )
+        for rep in (1, 2)
+    ]
+    assert folders[0].name.split("-")[4] == "det" and "-det-r2-" in folders[1].name
+    assert ssd.judge(tiny_cfg("Bt"), tmp_path, "Bt", 8000, *folders, inputs={})
+    (judge,) = (tmp_path / "runs").glob("pilot-ssdjudge-*")
+    res = json.loads((judge / "ssdjudge_result.json").read_text("utf-8"))
+    assert res["overall"] == "PASS" and len(res["criteria"]) == 7

@@ -5,7 +5,7 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 
 ## Arm A1
 
-37 value(s) not final.
+40 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
@@ -15,6 +15,9 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `generation.max_new_tokens` | 128 | candidate | P1 | user | guide §3 row 18 (>99% of impressions); D-093 cap-hit rule |
 | `lora.bias` | 'none' | candidate | P3 | user | guide §3 row 19 (framework default, stated); plan l.913-935 asserts it |
 | `lrcheck.edge_value_loses` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G3 |
+| `lrcheck.flags.ma_rise_strict` | True | candidate | P7 | user | D-067 says 'rising'; strictly greater than the previous average is our reading (the Trainer logs loss rounded, so ties occur). Can move the LR through D-098 |
+| `lrcheck.flags.ma_window_after_warmup` | True | candidate | P7 | user | D-067 'after warm-up': our reading is that the averaging window holds post-warm-up steps only (false: windows may reach into warm-up, rises still counted only after it). Can move the LR through D-098 |
+| `lrcheck.flags.spike_window` | 20 | candidate | P7 | user | Wortsman's running window is unknown (research/pilot_instability_and_collapse_thresholds.md l.199); 20 post-warm-up steps, matching ma_window, is our choice; report-only, never moves the LR |
 | `lrcheck.seed_gap_definition` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G5 |
 | `lrcheck.single_survivor` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G2 |
 | `lrcheck.step_down_extended_grid` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G4b |
@@ -49,7 +52,7 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 
 ## Arm Bt
 
-37 value(s) not final.
+40 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
@@ -59,6 +62,9 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `generation.max_new_tokens` | 128 | candidate | P1 | user | guide §3 row 18 (>99% of impressions); D-093 cap-hit rule |
 | `lora.bias` | 'none' | candidate | P3 | user | guide §3 row 19 (framework default, stated); plan l.913-935 asserts it |
 | `lrcheck.edge_value_loses` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G3 |
+| `lrcheck.flags.ma_rise_strict` | True | candidate | P7 | user | D-067 says 'rising'; strictly greater than the previous average is our reading (the Trainer logs loss rounded, so ties occur). Can move the LR through D-098 |
+| `lrcheck.flags.ma_window_after_warmup` | True | candidate | P7 | user | D-067 'after warm-up': our reading is that the averaging window holds post-warm-up steps only (false: windows may reach into warm-up, rises still counted only after it). Can move the LR through D-098 |
+| `lrcheck.flags.spike_window` | 20 | candidate | P7 | user | Wortsman's running window is unknown (research/pilot_instability_and_collapse_thresholds.md l.199); 20 post-warm-up steps, matching ma_window, is our choice; report-only, never moves the LR |
 | `lrcheck.seed_gap_definition` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G5 |
 | `lrcheck.single_survivor` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G2 |
 | `lrcheck.step_down_extended_grid` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G4b |

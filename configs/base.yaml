@@ -146,6 +146,15 @@ lrcheck:
   no_learning_epoch: {value: 1, status: decided, decision: D-067, source: "D-067", proposed_by: ours, decides: user, needed_by: P7}
   step_down_flag: {value: rising_ma, status: decided, decision: D-098, source: "D-098 (as written only moves a flagged default 1e-4: M2 spec §4.3)", proposed_by: ours, decides: user, needed_by: P7}
   step_down_max: {value: 2, status: decided, decision: D-098, source: "D-098", proposed_by: ours, decides: user, needed_by: P7}
+  # D-067 flag details (track p7-glue, 2026-11-25; vlsft.p7). Only nan_inf vetoes; rising_ma can move the LR via D-098; clip_gt_50 and spike are report-only.
+  flags:
+    ma_window: {value: 20, status: decided, decision: D-067, source: "D-067: the 20-step moving average of the training loss", proposed_by: ours, decides: user, needed_by: P7}
+    ma_rise_run: {value: 20, status: decided, decision: D-067, source: "D-067: rising for 20 logged steps in a row, after warm-up", proposed_by: ours, decides: user, needed_by: P7}
+    ma_rise_strict: {value: true, status: candidate, source: "D-067 says 'rising'; strictly greater than the previous average is our reading (the Trainer logs loss rounded, so ties occur). Can move the LR through D-098", proposed_by: Claude, decides: user, needed_by: P7}
+    ma_window_after_warmup: {value: true, status: candidate, source: "D-067 'after warm-up': our reading is that the averaging window holds post-warm-up steps only (false: windows may reach into warm-up, rises still counted only after it). Can move the LR through D-098", proposed_by: Claude, decides: user, needed_by: P7}
+    clip_share: {value: 0.5, status: decided, decision: D-067, source: "D-067: more than 50% of logged steps with pre-clip grad norm above optim.max_grad_norm (Tuning Playbook); report-only", proposed_by: ours, decides: user, needed_by: P7}
+    spike_sd: {value: 3.2, status: decided, decision: D-067, source: "D-067; Wortsman et al. 2023 App. D (arXiv 2304.13013): loss above running mean + 3.2 running SD; report-only", proposed_by: ours, decides: user, needed_by: P7}
+    spike_window: {value: 20, status: candidate, source: "Wortsman's running window is unknown (research/pilot_instability_and_collapse_thresholds.md l.199); 20 post-warm-up steps, matching ma_window, is our choice; report-only, never moves the LR", proposed_by: Claude, decides: user, needed_by: P7}
   vetoed_default: {value: "???", status: open, source: "research/m2_lrcheck_gaps_choice.md G1 (second ask before P7)", proposed_by: ours, decides: user, needed_by: P7}
   single_survivor: {value: "???", status: open, source: "research/m2_lrcheck_gaps_choice.md G2", proposed_by: ours, decides: user, needed_by: P7}
   edge_value_loses: {value: "???", status: open, source: "research/m2_lrcheck_gaps_choice.md G3", proposed_by: ours, decides: user, needed_by: P7}

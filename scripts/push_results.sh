@@ -37,6 +37,8 @@ ALLOW_EXACT=(
   train_meta.json train_summary.json gen_summary.json nll.csv nll_summary.json
   # Medoid stage (D-185): counts and the top uids with scores only.
   medoid_rank_summary.json
+  # P7 glue (track p7-glue): per-LR loss curves and the same-seed judge; numbers only.
+  p7_curves.csv ssdjudge_result.json
 )
 ALLOW_GLOBS=('scores*.jsonl' '*_summary.txt' 'p*_result.json')
 # Never pushed, whatever the lists above say: report text, images or per-case dataset tables
