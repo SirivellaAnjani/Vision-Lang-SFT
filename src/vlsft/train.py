@@ -406,6 +406,9 @@ def train_job(
             import wandb
 
             os.environ["WANDB_LOG_MODEL"] = str(cfg.get("tracking.wandb_log_model"))
+            # D-189: offline on the container by default; an explicit WANDB_MODE still wins.
+            os.environ.setdefault("WANDB_MODE", str(cfg.get("tracking.wandb_mode")))
+            say(f"W&B mode: {os.environ['WANDB_MODE']} (live view: wandb leet {folder}/wandb)")
             names = cfg.get("tracking.naming")
             wandb_run = init_wandb(
                 wandb,

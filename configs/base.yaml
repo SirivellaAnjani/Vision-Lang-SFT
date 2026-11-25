@@ -224,6 +224,7 @@ shadow:
 tracking:
   report_to: {value: [wandb], status: decided, decision: D-060, source: "D-060; considerations B1 (set explicitly)", proposed_by: ours, decides: user, needed_by: P3}
   wandb_log_model: {value: "false", status: decided, decision: D-060, source: "D-060; plan §5 W&B row", proposed_by: ours, decides: user, needed_by: P3}
+  wandb_mode: {value: offline, status: decided, decision: D-189, source: "D-189: every W&B upload hangs on the container (init and sync, 2026-11-25); offline works; live view via wandb leet", proposed_by: Claude, decides: user, needed_by: P3}
   wandb_dir_is_job_folder: {value: true, status: decided, decision: D-144, source: "plan v6.4 box: wandb.init(dir=<run folder>)", proposed_by: Claude, decides: user, needed_by: P3}
   naming: {value: {run_name: run_id, group: phase, job_type: stage}, status: decided, decision: D-144, source: "plan §5 W&B row; plan v6.4 box", proposed_by: Claude, decides: user, needed_by: P3}
   wandb_project: vision-lang-sft
