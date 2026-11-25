@@ -529,6 +529,12 @@ def p7_job(
             "skipped_runs": skipped,
             "flag_settings": flag_settings(cfg),
             "per_lr": table,
+            # D-087 option (d): seed 8000 runs once at the lowest-val-loss LR (not vetoed)
+            "lowest_val_loss_lr": min(
+                (r for r in table if r["best_loss"] is not None and "nan_inf" not in r["flags"]),
+                key=lambda r: r["best_loss"],
+                default={"lr": None},
+            )["lr"],
         }
         result |= decide(
             cfg,

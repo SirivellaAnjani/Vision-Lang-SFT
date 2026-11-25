@@ -3,7 +3,9 @@
 For one arm, one schedule and one seed on one GPU, runs each LR in turn: a training job
 (``python -m vlsft.train``) and then its F5 job (``python -m vlsft.nll``, per-case NLL on V at
 step 0 and every half-epoch checkpoint), each its own process and run folder (rule 27). A failed
-job stops the loop; finished runs are kept. The comparison itself is M2's ``vlsft.stats.lrcheck``.
+job stops the loop; finished runs are kept. After F5 it runs the D-113 monitor job
+(``python -m vlsft.monitor_gen``) on the same run unless ``--no-monitor``; a monitor failure is
+reported and the loop goes on (it can be re-run alone). The comparison itself is ``vlsft.p7``.
 
 D-092 order: Bt cosine on GPU 0 and Bt constant on GPU 1 at the same time (the D-032 schedule
 test), then the seed-8000 runs (D-087 option (d)), then A1 spread over both GPUs:
@@ -50,6 +52,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--lrs", type=float, nargs="+", default=None, help="default lrcheck.grid")
     p.add_argument("--server-root", type=Path, default=None)
     p.add_argument("--no-wandb", action="store_true")
+    p.add_argument("--no-monitor", action="store_true", help="skip the D-113 monitor job")
     a = p.parse_args(argv)
     cfg = load_cfg(a.arm)
     seed = a.seed if a.seed is not None else cfg.get("seeds.pilot")[1]
@@ -84,7 +87,15 @@ def main(argv: list[str] | None = None) -> int:
         if nll_run is None:
             print(f"F5 failed for {train.name}; stopping", flush=True)
             return 1
-        done.append({"lr": lr, "train_run": train.name, "nll_run": nll_run.name})
+        monitor = None
+        if not a.no_monitor:  # D-113, own process (rule 27); a failure never stops training
+            cmd = [sys.executable, "-m", "vlsft.monitor_gen", "--train-run", str(train)]
+            monitor = run_job(cmd, "monitor")
+            if monitor is None:
+                print(f"monitor failed for {train.name}; re-run it alone later", flush=True)
+        done.append(
+            {"lr": lr, "train_run": train.name, "nll_run": nll_run.name, "monitor": bool(monitor)}
+        )
         print(json.dumps(done[-1]), flush=True)
     print("LR check runs done:\n" + json.dumps(done, indent=2), flush=True)
     return 0

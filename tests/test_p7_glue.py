@@ -232,6 +232,7 @@ def test_clear_winner_is_chosen_with_groups_and_sources(tmp_path: Path) -> None:
     folder, res = run_job(tmp_path)
     assert res["outcome"] == "decided" and res["chosen_lr"] == 2.0e-4
     assert res["reason"] == "rule6_winner" and res["extend_edge"] == 4.0e-4  # edge rule
+    assert res["lowest_val_loss_lr"] == 2.0e-4  # D-087's seed-8000 LR
     assert res["resample_unit"] == "duplicate_group" and res["n_groups"] == 6
     assert res["best"]["0.0002"]["epoch"] == 1.5
     assert res["final"] is False and any("seed_gap_definition" in k for k in res["open_keys"])
@@ -289,6 +290,7 @@ def test_nan_run_is_vetoed_from_its_training_log(tmp_path: Path) -> None:
     )
     _, res = run_job(tmp_path)
     assert res["vetoed"] == {"0.0002": "nan_inf"} and res["chosen_lr"] == 1.0e-4
+    assert res["lowest_val_loss_lr"] == 1.0e-4  # a vetoed LR is never the seed-8000 LR
     assert res["per_lr"][2]["flags"] == ["nan_inf"]
 
 
