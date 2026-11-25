@@ -1,14 +1,17 @@
 """Same-seed-twice check (D-071; D-092 step 2): two identical short training runs under full
 determinism must log identical losses at every step.
 
-"P5-style" read as: full determinism (``enable_full_determinism`` before CUDA, D-071) and short,
+"P5-style" read as: the same determinism mode as P5 (``vlsft.determinism``, before CUDA; D-071,
+default ``lean`` per D-190) and short,
 but the **real recipe** (dropout, data shuffling, warm-up + schedule) on R, so every random stream
 is exercised; P5's dropout 0 on 16 cases could not see an unseeded one (track p7-glue). Each run
-is its own process and run folder (stage ``ssd``, variants ``det`` and ``det-r2``); the judge
+is its own process and run folder (stage ``ssd``, variants ``det<mode>`` and ``det<mode>-r2``,
+e.g. ``detlean``); the judge
 (stage ``ssdjudge``) compares, step by step: the logged ``loss`` (rounded by the Trainer), the
 unrounded ``grad_norm``, ``learning_rate`` and ``target_tokens``, plus the final adapter file.
 
     python -m vlsft.ssd --arm Bt                 # both runs, then the judge (one GPU)
+    python -m vlsft.ssd --arm Bt --det hf        # the same under transformers' full mode
 """
 
 from __future__ import annotations
@@ -24,7 +27,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from vlsft import frozen
+from vlsft import determinism, frozen
 from vlsft import model as M
 
 SSD_STEPS = 50  # coding choice (rule 19): past the 25 warm-up updates; minutes per run
@@ -46,6 +49,7 @@ def ssd_train(
     steps: int = SSD_STEPS,
     device: str = "cuda",
     dtype: Any = None,
+    det_mode: str = determinism.DEFAULT,
 ) -> Path:
     from vlsft.train import train_job
 
@@ -57,7 +61,7 @@ def ssd_train(
         seed,
         phase="pilot",
         stage="ssd",
-        variant="det" if rep == 1 else f"det-r{rep}",
+        variant=f"det{det_mode}" if rep == 1 else f"det{det_mode}-r{rep}",
         model_dir=model_dir,
         train_cases=train_cases,
         eval_cases=None,
@@ -66,7 +70,7 @@ def ssd_train(
         report_to=report_to,
         device=device,
         dtype=dtype,
-        determinism=f"enable_full_determinism (D-071), warn_only={warn_only}",
+        determinism=determinism.describe(det_mode, warn_only),
     )
     return folder
 
@@ -152,13 +156,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--rep", type=int, default=None, help="internal: run one repetition only")
     p.add_argument("--steps", type=int, default=SSD_STEPS)
     p.add_argument("--warn-only", action="store_true", help="deterministic algos warn only")
+    p.add_argument("--det", choices=determinism.MODES, default=determinism.DEFAULT)
     p.add_argument("--server-root", type=Path, default=None)
     p.add_argument("--no-wandb", action="store_true")
     p.add_argument("--out-file", type=Path, default=None)
     a = p.parse_args(argv)
     if a.rep is None:  # parent: two child processes, then the judge (CPU only)
         base = [sys.executable, "-m", "vlsft.ssd", "--arm", a.arm, "--seed", str(a.seed)]
-        base += ["--steps", str(a.steps)]
+        base += ["--steps", str(a.steps), "--det", a.det]
         base += ["--warn-only"] if a.warn_only else []
         base += ["--no-wandb"] if a.no_wandb else []
         base += ["--server-root", str(a.server_root)] if a.server_root else []
@@ -175,9 +180,7 @@ def main(argv: list[str] | None = None) -> int:
         root = a.server_root or Path(cfg.get("paths.server_root"))
         return 0 if judge(cfg, root, a.arm, a.seed, *folders, inputs={}) else 1
 
-    from transformers import enable_full_determinism  # D-071: before anything touches CUDA
-
-    enable_full_determinism(a.seed, warn_only=a.warn_only)
+    determinism.enable(a.seed, warn_only=a.warn_only, mode=a.det)  # D-071: before CUDA
     from vlsft.train import load_cfg, require_one_gpu
 
     require_one_gpu()
@@ -199,6 +202,7 @@ def main(argv: list[str] | None = None) -> int:
         report_to=[] if a.no_wandb else list(cfg.get("tracking.report_to")),
         warn_only=a.warn_only,
         steps=a.steps,
+        det_mode=a.det,
     )
     if a.out_file:
         a.out_file.write_text(str(folder) + "\n", encoding="utf-8")

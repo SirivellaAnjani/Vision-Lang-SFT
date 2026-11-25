@@ -619,7 +619,7 @@ def test_same_seed_twice_on_the_tiny_model(tmp_path, hf_assets, cases):
         )
         for rep in (1, 2)
     ]
-    assert folders[0].name.split("-")[4] == "det" and "-det-r2-" in folders[1].name
+    assert folders[0].name.split("-")[4] == "detlean" and "-detlean-r2-" in folders[1].name
     assert ssd.judge(tiny_cfg("Bt"), tmp_path, "Bt", 8000, *folders, inputs={})
     (judge,) = (tmp_path / "runs").glob("pilot-ssdjudge-*")
     res = json.loads((judge / "ssdjudge_result.json").read_text("utf-8"))

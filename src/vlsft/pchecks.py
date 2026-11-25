@@ -7,7 +7,8 @@ mechanically; the user confirms the results in the D-092 sign-off.
     python -m vlsft.pchecks p1 --arm Bt          # untuned smoke, 5 V cases          (GPU)
     python -m vlsft.pchecks p3 --arm Bt          # mask + length audit, every R/V row  (CPU)
     python -m vlsft.pchecks p4 --arm Bt          # step-0 checks P4a/b/c + D-044 (a)   (GPU)
-    python -m vlsft.pchecks p5 --arm Bt          # overfit 16, full determinism        (GPU)
+    python -m vlsft.pchecks p5 --arm Bt          # overfit 16, determinism (D-071/D-190) (GPU)
+    python -m vlsft.pchecks p5 --arm A1 --steps 8 --phase xdet --det hf   # timing only, no judge
     python -m vlsft.pchecks p6 --arm Bt          # 50-step timed dry run + reload      (GPU)
 """
 
@@ -23,7 +24,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from vlsft import frozen, manifest, prompts, runs
+from vlsft import determinism, frozen, manifest, prompts, runs
 from vlsft import model as M
 from vlsft.config import override
 from vlsft.data.text import model_input_text
@@ -430,14 +431,24 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--server-root", type=Path, default=None)
     p.add_argument("--no-train-sum", action="store_true", help="P4: skip D-044 (a)")
     p.add_argument("--warn-only", action="store_true", help="P5: deterministic algos warn only")
+    p.add_argument("--det", choices=determinism.MODES, default=None, help="P5; default lean, D-190")
+    p.add_argument("--steps", type=int, default=None, help="P5 timing only: N steps, no judge")
+    p.add_argument("--phase", default="pilot", help="P5 timing only: an x<tag> phase, e.g. xdet")
     p.add_argument("--no-wandb", action="store_true")
     a = p.parse_args(argv)
+    if a.check != "p5" and (a.det or a.steps is not None or a.phase != "pilot"):
+        p.error("--det, --steps and --phase apply to p5 only")
+    if (a.steps is not None) != (a.phase != "pilot"):
+        p.error("a timing run needs both --steps N and an x<tag> --phase (never the pilot phase)")
+    if a.steps is not None and (a.steps < 1 or not a.phase.startswith("x")):
+        p.error("--steps must be >= 1 and --phase an x<tag> phase (code/CLAUDE.md run IDs)")
 
+    det_desc = None
     if a.check == "p5":  # D-071: before anything touches CUDA
-        from transformers import enable_full_determinism
-
         seed0 = 9000 if a.seed is None else a.seed
-        enable_full_determinism(seed0, warn_only=a.warn_only)
+        det_desc = determinism.enable(
+            seed0, warn_only=a.warn_only, mode=a.det or determinism.DEFAULT
+        )
 
     import torch
 
@@ -533,6 +544,10 @@ def main(argv: list[str] | None = None) -> int:
             warn_only=a.warn_only,
             device=device,
             dtype=dtype,
+            det_mode=a.det or determinism.DEFAULT,
+            det_desc=det_desc,
+            steps=a.steps,
+            phase=a.phase,
         )
     return 0 if ok else 1
 
@@ -551,8 +566,16 @@ def run_p5_p6(
     warn_only: bool,
     device: str,
     dtype: Any,
+    det_mode: str = determinism.DEFAULT,
+    det_desc: str | None = None,
+    steps: int | None = None,
+    phase: str = "pilot",
 ) -> bool:
-    """P5: overfit 16 (D-093, D-071). P6: 50 real steps, then reload (D-093)."""
+    """P5: overfit 16 (D-093, D-071/D-190). P6: 50 real steps, then reload (D-093).
+
+    ``steps`` (P5 only, with an ``x<tag>`` phase): a timing run of the P5 recipe for that many
+    steps; training only, no generation and no judge (research/p5_determinism_speed_choice.md §8).
+    """
     from vlsft import generate as G
     from vlsft.train import train_job
 
@@ -565,12 +588,14 @@ def run_p5_p6(
         ):
             override(cfg, key, value, "P5 per D-093")
         train_cases, eval_cases, gen_cases = pick_p5_cases(slices["R"]), None, None
+        n_steps = steps or P5_STEPS
         plan = {
             "steps_per_epoch": math.ceil(P5_N / cfg.get("train.per_device_batch")),
-            "save_steps": P5_STEPS,
-            "max_steps": P5_STEPS,
+            "save_steps": n_steps,
+            "max_steps": n_steps,
         }
-        det = f"enable_full_determinism (D-071), warn_only={warn_only}"
+        det = det_desc or determinism.describe(det_mode, warn_only)
+        variant = f"det{det_mode}" + (f"-t{steps}" if steps else "")
     else:
         train_cases, eval_cases = slices["R"], slices["V"]
         gen_cases = slices["V"][:P6_N]
@@ -580,14 +605,15 @@ def run_p5_p6(
             "max_steps": P6_STEPS,
         }
         det = "set_seed only (D-071)"
+        variant = "check"
     folder, summary, trainer = train_job(
         cfg,
         root,
         arm,
         seed,
-        phase="pilot",
+        phase=phase,
         stage=check,
-        variant="check",
+        variant=variant,
         model_dir=model_dir,
         train_cases=train_cases,
         eval_cases=eval_cases,
@@ -599,6 +625,12 @@ def run_p5_p6(
         determinism=det,
         keep_trainer=check == "p6",
     )
+    if steps:  # timing only: no generation, no judge
+        med, wall = summary.get("sec_per_step_median_after_3"), summary.get("sec_per_step_wall")
+        say(
+            f"[p5 timing] {steps} steps, {det}: s/step median after 3 {med}, wall {wall} ({folder})"
+        )
+        return True
     chk = Check(
         cfg,
         root,

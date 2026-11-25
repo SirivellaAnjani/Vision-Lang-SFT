@@ -425,6 +425,38 @@ def test_p5_p6_run_end_to_end(tmp_path, hf_assets, cases, monkeypatch, check, ar
         assert crit["LoRA gets gradients; vision tower none"]["verdict"] == "PASS"
     else:
         assert len(res["info"]["case_ids"]) == 4
+        assert len(list((tmp_path / "runs").glob(f"pilot-p5-{arm}-s8000-detlean-*"))) == 1
+
+
+@pytest.mark.train_env
+def test_p5_timing_run_trains_only(tmp_path, hf_assets, cases, monkeypatch):
+    """research/p5_determinism_speed_choice.md §8: --steps N --phase xdet trains N steps of the
+    P5 recipe in an x-phase folder, with no generation and no judge."""
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(pchecks, "P5_N", 4)
+    (tmp_path / "runs").mkdir()
+    ok = pchecks.run_p5_p6(
+        "p5",
+        tiny_cfg("Bt"),
+        tmp_path,
+        "Bt",
+        8000,
+        model_dir=hf_assets(conftest.TINY),
+        slices={"R": cases[:8], "V": cases[8:10]},
+        inputs={"synthetic": "0" * 64},
+        report_to=[],
+        warn_only=False,
+        device="cpu",
+        dtype=torch.float32,
+        det_mode="hf",
+        steps=2,
+        phase="xdet",
+    )
+    assert ok
+    folders = sorted(p.name for p in (tmp_path / "runs").iterdir())
+    assert len(folders) == 1 and folders[0].startswith("xdet-p5-Bt-s8000-dethf-t2-")
+    summary = json.loads((tmp_path / "runs" / folders[0] / "train_summary.json").read_text("utf-8"))
+    assert summary["sec_per_step_wall"] is not None
 
 
 @pytest.mark.train_env
