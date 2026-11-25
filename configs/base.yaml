@@ -56,7 +56,7 @@ generation:
   batch_size: {value: 1, status: decided, decision: D-072, source: "D-072", proposed_by: ours, decides: user, needed_by: P1}
   max_new_tokens: {value: 128, status: candidate, source: "guide §3 row 18 (>99% of impressions); D-093 cap-hit rule", proposed_by: ours, decides: user, needed_by: P1}
   repetition_penalty: {value: 1.0, status: decided, decision: D-086, source: "D-086: passed as a keyword", proposed_by: ours, decides: user, needed_by: P1}
-  autocast_bf16: {value: false, status: open, source: "build note §3 step 8; fact check rows 31-32; research/generation_autocast_choice.md (track m3m4, pending)", proposed_by: Claude, decides: user, needed_by: P6}
+  autocast_bf16: {value: true, status: decided, decision: D-187, source: "D-187; research/generation_autocast_choice.md (every generation pass and F5 under bf16 autocast, as training and eval_loss)", proposed_by: Claude, decides: user, needed_by: P1}
 
 prompt:
   include_indication: {value: false, status: decided, decision: D-041, source: "D-041", proposed_by: ours, decides: user, needed_by: P1}
@@ -116,6 +116,7 @@ runtime:
 frozen:
   split: {value: {name: split, version: 1, sha256: b2c7d8d26f43f53b303e2b3703ce043d7c538f47f4c37ea967b2999911459afd}, status: decided, decision: D-182, source: "D-089, D-144; P0b run pilot-p0b-all-s42-split-20261123-160847-7d30d9; sha256 of split-v1/SHA256SUMS", proposed_by: ours, decides: user, needed_by: every run after P0}
   monitor_ids: {value: {name: monitor_ids, version: 1, sha256: 8506888b8b4818a238397c3472c66c84340c5a2d42a86e6b96f236f73498bf3f}, status: decided, decision: D-182, source: "D-113; P0b run pilot-p0b-all-s42-split-20261123-160847-7d30d9; sha256 of monitor_ids-v1/SHA256SUMS", proposed_by: ours, decides: user, needed_by: P3}
+  medoid: {value: {name: medoid, version: 1, sha256: 94f5841d7bfeb6f722cee6ed526564b389f5513065fd9f4c5366dde4dd1d273e}, status: decided, decision: D-185, source: "D-185; pick run pilot-prep-all-s42-medoid-pick-20261125-063317-45ef92 (medoid uid 3347); sha256 of medoid-v1/SHA256SUMS", proposed_by: ours, decides: user, needed_by: P8 (pilot medoid pass)}
 
 seeds:
   split: {value: 42, status: decided, decision: D-089, source: "D-089", proposed_by: ours, decides: user, needed_by: P0}
