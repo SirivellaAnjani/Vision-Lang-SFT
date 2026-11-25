@@ -467,3 +467,25 @@ def test_launcher_reads_the_folder_from_the_out_file(tmp_path) -> None:
     code = f"import sys, pathlib; pathlib.Path(sys.argv[2]).write_text({str(target)!r})"
     assert mod.run_job([sys.executable, "-c", code], "test") == target
     assert mod.run_job([sys.executable, "-c", "raise SystemExit(3)"], "test") is None
+
+
+def test_wandb_start_falls_back_to_offline(monkeypatch) -> None:
+    """A failed online W&B start must not fail the run (2026-11-25, Bt P5 timeout)."""
+    from vlsft.train import init_wandb
+
+    calls, said = [], []
+
+    class FakeWandb:
+        def init(self, **kw):
+            calls.append(kw.get("mode"))
+            if kw.get("mode") != "offline":
+                raise TimeoutError("Timed out waiting for response")
+            return "offline-run"
+
+    monkeypatch.delenv("WANDB_MODE", raising=False)
+    assert init_wandb(FakeWandb(), said.append, project="p") == "offline-run"
+    assert calls == [None, "offline"] and "offline" in said[0]
+    calls.clear()
+    monkeypatch.setenv("WANDB_MODE", "offline")
+    with pytest.raises(TimeoutError):  # offline asked for explicitly: no retry loop
+        init_wandb(FakeWandb(), said.append, project="p")

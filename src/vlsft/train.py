@@ -92,6 +92,24 @@ def job_config(train_folder: Path) -> tuple[Config, Path, str, int, dict[str, An
     return cfg, train_folder.parent.parent, meta["arm"], int(meta["seed"]), meta
 
 
+def init_wandb(wandb_mod: Any, report: Any, **kw: Any) -> Any:
+    """``wandb.init``, falling back to offline mode when the online start fails.
+
+    2026-11-25, Bt P5 on the container: the online start timed out after 90 s ("communicating run
+    to backend") while both W&B hosts answered ``curl`` in < 0.5 s; an offline run with ``dir`` on
+    ``/data`` is known to work (``research/server_nfs_file_locks_playbook.md`` l.43). A run must
+    never die on its dashboard: ``metrics.jsonl`` is our record (D-060). Offline files stay in the
+    run folder and can be uploaded later with ``wandb sync``.
+    """
+    if os.environ.get("WANDB_MODE") == "offline":
+        return wandb_mod.init(**kw)
+    try:
+        return wandb_mod.init(**kw)
+    except Exception as e:  # any failure to start W&B online
+        report(f"W&B online start failed ({type(e).__name__}: {e}); continuing with W&B offline")
+        return wandb_mod.init(**kw, mode="offline")
+
+
 def steps_plan(n_train: int, cfg: Any) -> dict[str, int]:
     """Integer half-epoch checkpoints over the whole schedule (guide §5.4; build note §2.3)."""
     batch = cfg.get("train.per_device_batch") * cfg.get("train.grad_accum")
@@ -389,7 +407,9 @@ def train_job(
 
             os.environ["WANDB_LOG_MODEL"] = str(cfg.get("tracking.wandb_log_model"))
             names = cfg.get("tracking.naming")
-            wandb_run = wandb.init(
+            wandb_run = init_wandb(
+                wandb,
+                say,
                 project=cfg.get("tracking.wandb_project"),
                 dir=str(folder),
                 name=run_id if names["run_name"] == "run_id" else None,
