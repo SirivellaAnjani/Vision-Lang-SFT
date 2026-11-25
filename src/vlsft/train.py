@@ -290,6 +290,9 @@ def sft_args(
         gradient_checkpointing_kwargs={"use_reentrant": False},
         logging_steps=1,
         logging_first_step=True,
+        # D-067's NaN/inf veto reads the logged loss; the default (True) logs an average of earlier
+        # losses instead of a NaN step (transformers 4.57.6 trainer.py l.2677). Logging only.
+        logging_nan_inf_filter=False,
         save_strategy="steps",
         save_steps=plan["save_steps"],
         save_total_limit=None,  # D-031: keep every checkpoint

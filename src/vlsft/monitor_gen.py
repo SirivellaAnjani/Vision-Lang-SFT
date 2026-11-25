@@ -15,12 +15,13 @@ from __future__ import annotations
 import argparse
 import csv
 import gc
+import json
 import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from vlsft import frozen, nll
+from vlsft import frozen, nll, runs
 from vlsft import generate as G
 from vlsft import model as M
 
@@ -51,6 +52,21 @@ def monitor_cases(cfg: Any, ids: Sequence[int], v_cases: Sequence[Any]) -> list[
     return [by_uid[u] for u in sorted(ids)]
 
 
+def already_done(runs_dir: Path, train_run: str) -> set[str]:
+    """Checkpoints of ``train_run`` that already have a finished D-113 pass (a re-run resumes)."""
+    out = set()
+    for summ in runs_dir.glob("*/gen_summary.json"):
+        folder = summ.parent
+        if runs.read_status(folder) != runs.DONE:
+            continue
+        if json.loads(summ.read_text(encoding="utf-8")).get("monitor") != "D-113":
+            continue
+        meta = json.loads((folder / "run_meta.json").read_text(encoding="utf-8"))
+        if meta.get("parent_run") == train_run:
+            out.add(meta["checkpoint"])
+    return out
+
+
 def variant(train_variant: str | None, step: int) -> str:
     return f"{train_variant}-m{step}" if train_variant else f"m{step}"
 
@@ -79,8 +95,12 @@ def monitor_job(
         ckpts = [c for c in ckpts if int(c.name.split("-")[1]) in set(steps)]
         if not ckpts:
             raise MonitorJobError(f"none of steps {list(steps)} saved under {train_run.name}")
+    done = already_done(server_root / "runs", train_run.name)
+    if skip := [c.name for c in ckpts if c.name in done]:
+        print(f"monitor: already done for {skip} (kept, not repeated)", flush=True)
+    ckpts = [c for c in ckpts if c.name not in done]
     condition = "real" if M.arm_has_image(arm) else "no_image"  # the arm's own condition (D-113)
-    proc = M.load_processor(model_dir, cfg)
+    proc = M.load_processor(model_dir, cfg) if ckpts else None
     folders = []
     for ckpt in ckpts:
         step = int(ckpt.name.split("-")[1])

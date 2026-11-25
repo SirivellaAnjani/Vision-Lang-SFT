@@ -226,21 +226,24 @@ def find_runs(
             skipped.append(f"{folder.name}: {status}")
             continue
         trains.setdefault(float(meta["lr"]), []).append(folder)
+    selected = {f.name for folders in trains.values() for f in folders}
     nlls: dict[str, list[Path]] = {}
     for rm in sorted(runs_dir.glob("*/run_meta.json")):
         folder = rm.parent
         if _stage(folder.name) != "nll" or folder.name in exclude:
             continue
+        parent = json.loads(rm.read_text(encoding="utf-8")).get("parent_run")
+        if parent not in selected:  # another arm, schedule or seed: never blocks this check
+            continue
         status = runs.read_status(folder)
         if status != runs.DONE:
             if status == runs.RUNNING:
-                raise P7Error(f"{folder.name} is still running")
+                raise P7Error(f"{folder.name} is still running (or was killed: --exclude it)")
             skipped.append(f"{folder.name}: {status}")
             continue
         summ = json.loads((folder / "nll_summary.json").read_text(encoding="utf-8"))
         if summ.get("slice") != "V":
             continue
-        parent = json.loads(rm.read_text(encoding="utf-8")).get("parent_run")
         nlls.setdefault(parent, []).append(folder)
     pairs = []
     for lr, folders in sorted(trains.items()):

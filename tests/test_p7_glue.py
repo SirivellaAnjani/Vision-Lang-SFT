@@ -332,10 +332,20 @@ def test_refuses_two_finished_runs_for_one_lr_but_skips_failed(tmp_path: Path) -
 def test_other_schedule_and_seed_are_not_mixed_in(tmp_path: Path) -> None:
     c = curve(1.5, 1.4, 1.35, 1.3)
     setup_three(tmp_path, dict.fromkeys(GRID, c))
-    make_train(tmp_path, 1.0e-4, n=7, sched="constant")
+    const = make_train(tmp_path, 1.0e-4, n=7, sched="constant")
     make_train(tmp_path, 1.0e-4, n=8, seed=8000)
+    # the other schedule's F5 job still running never blocks this check
+    make_nll(tmp_path, const, c, rng=random.Random(1), status=runs.RUNNING)
     pairs, _ = p7.find_runs(tmp_path / "runs", arm="Bt", sched="cosine", seed=9000, phase="pilot")
     assert sorted(p.lr for p in pairs) == list(GRID)
+
+
+def test_running_f5_of_a_selected_run_refuses(tmp_path: Path) -> None:
+    (tmp_path / "runs").mkdir()
+    t = make_train(tmp_path, 1.0e-4, n=1)
+    make_nll(tmp_path, t, curve(1.5, 1.4, 1.3, 1.2), rng=random.Random(0), status=runs.RUNNING)
+    with pytest.raises(p7.P7Error, match="still running"):
+        p7.find_runs(tmp_path / "runs", arm="Bt", sched="cosine", seed=9000, phase="pilot")
 
 
 def test_refuses_missing_f5_steps_and_token_drift(tmp_path: Path) -> None:
@@ -437,6 +447,24 @@ def test_monitor_cases_must_be_64_v_cases() -> None:
         monitor_gen.monitor_cases(cfg, list(range(50, 114)), v)
 
 
+def test_monitor_resume_skips_only_finished_passes(tmp_path: Path) -> None:
+    from vlsft import monitor_gen
+
+    def gen(name: str, parent: str, ckpt: str, status: str, monitor: str | None = "D-113") -> None:
+        f = tmp_path / name
+        f.mkdir()
+        _write_json(f / "run_meta.json", {"parent_run": parent, "checkpoint": ckpt})
+        _write_json(f / "gen_summary.json", {"monitor": monitor} if monitor else {})
+        runs.set_status(f, status)
+
+    gen("g1", "T", "checkpoint-60", runs.DONE)
+    gen("g2", "T", "checkpoint-120", "failed: OOM")  # died: redone
+    gen("g3", "T", "checkpoint-180", runs.RUNNING)  # killed: redone
+    gen("g4", "T", "checkpoint-240", runs.DONE, monitor=None)  # a P6/P8 pass, not D-113
+    gen("g5", "U", "checkpoint-300", runs.DONE)  # another training run
+    assert monitor_gen.already_done(tmp_path, "T") == {"checkpoint-60"}
+
+
 # ----- D-071 same-seed-twice (light parts) -----
 
 
@@ -517,21 +545,53 @@ def test_monitor_job_writes_one_pass_per_checkpoint(tmp_path, hf_assets, cases):
         assert {r["parent_run"] for r in rows} == {folder.name}
         summ = json.loads((f / "gen_summary.json").read_text("utf-8"))
         assert summ["monitor"] == "D-113" and summ["merger_fix"] == "fix1"
-    only = monitor_gen.monitor_job(
-        tiny_cfg("A1"),
+
+    def again() -> list[Path]:
+        return monitor_gen.monitor_job(
+            tiny_cfg("A1"),
+            tmp_path,
+            train_run=folder,
+            meta=meta,
+            arm="A1",
+            seed=8000,
+            model_dir=hf_assets(conftest.TINY),
+            cases=cases[8:9],
+            inputs={"synthetic": "0" * 64},
+            steps=[4],
+            device="cpu",
+            dtype=torch.float32,
+        )
+
+    assert again() == []  # checkpoint-4 already monitored: a re-run resumes, never repeats
+    runs.set_status(out[1], "failed: test")
+    stamps = iter(["20990101-000001", "20990101-000002"])
+    import vlsft.runs as R
+
+    orig = R.utc_stamp
+    R.utc_stamp = lambda *_: next(stamps)
+    try:
+        assert len(again()) == 1
+    finally:
+        R.utc_stamp = orig
+
+
+@pytest.mark.train_env
+def test_trainer_logs_nan_losses_unfiltered(tmp_path):
+    from test_m3m4 import tiny_cfg
+    from vlsft.train import sft_args
+
+    plan = {"steps_per_epoch": 4, "save_steps": 2, "max_steps": 4}
+    args = sft_args(
+        tiny_cfg("Bt"),
         tmp_path,
-        train_run=folder,
-        meta=meta,
-        arm="A1",
-        seed=8000,
-        model_dir=hf_assets(conftest.TINY),
-        cases=cases[8:9],
-        inputs={"synthetic": "0" * 64},
-        steps=[4],
-        device="cpu",
-        dtype=torch.float32,
+        run_id="x",
+        seed=1,
+        plan=plan,
+        has_eval=False,
+        report_to=[],
+        cuda=False,
     )
-    assert len(only) == 1
+    assert args.logging_nan_inf_filter is False  # D-067's NaN veto must see a NaN loss
 
 
 @pytest.mark.train_env
