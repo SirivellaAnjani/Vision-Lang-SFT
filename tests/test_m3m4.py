@@ -57,6 +57,7 @@ def test_arm_files_set_the_merger_rules() -> None:
     assert (a1.get("merger.train"), a1.get("merger.lr")) == (True, 1e-5)  # D-055
     assert (bt.get("merger.train"), bt.get("merger.lr")) == (False, None)  # D-054
     assert a1.get("lora.target_regex") == bt.get("lora.target_regex")
+    assert a1.get("generation.autocast_bf16") is True  # D-187
 
 
 def test_override_records_the_old_value_and_changes_the_hash() -> None:

@@ -5,13 +5,12 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 
 ## Arm A1
 
-37 value(s) not final.
+36 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
 | `data.cohort.require` | ['findings', 'impression', 'img_frontal'] | candidate | P0 | user | register #5 (single candidate, pinned D-094); research/01_dataset.md §3 |
 | `data.views` | 'frontal_only' | candidate | P0 | user | register #6 (pinned D-094); TA Q10 |
-| `generation.autocast_bf16` | False | open | P6 | user | build note §3 step 8; fact check rows 31-32; research/generation_autocast_choice.md (track m3m4, pending) |
 | `generation.max_new_tokens` | 128 | candidate | P1 | user | guide §3 row 18 (>99% of impressions); D-093 cap-hit rule |
 | `lora.bias` | 'none' | candidate | P3 | user | guide §3 row 19 (framework default, stated); plan l.913-935 asserts it |
 | `lrcheck.edge_value_loses` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G3 |
@@ -49,13 +48,12 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 
 ## Arm Bt
 
-37 value(s) not final.
+36 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
 | `data.cohort.require` | ['findings', 'impression', 'img_frontal'] | candidate | P0 | user | register #5 (single candidate, pinned D-094); research/01_dataset.md §3 |
 | `data.views` | 'frontal_only' | candidate | P0 | user | register #6 (pinned D-094); TA Q10 |
-| `generation.autocast_bf16` | False | open | P6 | user | build note §3 step 8; fact check rows 31-32; research/generation_autocast_choice.md (track m3m4, pending) |
 | `generation.max_new_tokens` | 128 | candidate | P1 | user | guide §3 row 18 (>99% of impressions); D-093 cap-hit rule |
 | `lora.bias` | 'none' | candidate | P3 | user | guide §3 row 19 (framework default, stated); plan l.913-935 asserts it |
 | `lrcheck.edge_value_loses` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G3 |

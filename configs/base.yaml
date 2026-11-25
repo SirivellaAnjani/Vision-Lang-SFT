@@ -56,7 +56,7 @@ generation:
   batch_size: {value: 1, status: decided, decision: D-072, source: "D-072", proposed_by: ours, decides: user, needed_by: P1}
   max_new_tokens: {value: 128, status: candidate, source: "guide §3 row 18 (>99% of impressions); D-093 cap-hit rule", proposed_by: ours, decides: user, needed_by: P1}
   repetition_penalty: {value: 1.0, status: decided, decision: D-086, source: "D-086: passed as a keyword", proposed_by: ours, decides: user, needed_by: P1}
-  autocast_bf16: {value: false, status: open, source: "build note §3 step 8; fact check rows 31-32; research/generation_autocast_choice.md (track m3m4, pending)", proposed_by: Claude, decides: user, needed_by: P6}
+  autocast_bf16: {value: true, status: decided, decision: D-187, source: "D-187; research/generation_autocast_choice.md (every generation pass and F5 under bf16 autocast, as training and eval_loss)", proposed_by: Claude, decides: user, needed_by: P1}
 
 prompt:
   include_indication: {value: false, status: decided, decision: D-041, source: "D-041", proposed_by: ours, decides: user, needed_by: P1}
