@@ -5,7 +5,7 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 
 ## Arm A1
 
-39 value(s) not final.
+37 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
@@ -32,8 +32,6 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `scoring.models.pins` | {'StanfordAIMI/RRG_scorers': '6646433b3ad83a10f6e141db76d0ece44312b236', 'bert-base-uncased': '86b5e0934494bd15c9632b12f734a8a67f723594', 'distilbert-base-uncased': '12040accade4e8a0f71eabdb258fecc2e7e948be', 'distilroberta-base': 'fb53ab8802853c8e4fbdbcd0529f21fc6f459b2b', 'IAMJB/RadEvalModernBERT': '95c7f8b916f9082afa8b830623403cd798b496de', 'Angelakeke/RaTE-NER-Deberta': '66d4b8189374f9b137e1b8633951ca4b4d758673', 'FremyCompany/BioLORD-2023-C': '4bb5abd13930002136e3a5750b84474763c775c5', 'StanfordAIMI/SRR-BERT-Leaves-with-Statuses': 'aaae29ea9fa94b70815411c9d72fd48078e89cef', 'microsoft/BiomedVLP-CXR-BERT-general': '6172dbfa7c061d635a4b86761b80e324e1995496'} | candidate | scorer warm-up | user | HF API commit shas 2026-11-22/23 (research/radeval_version_choice.md §4.2); the RadGraph-XL backbone is added at the warm-up; checked at the warm-up (M5 spec §2.4) |
 | `scoring.models.scorers_dir` | 'models/scorers-v1' | candidate | scorer warm-up | Claude (rule 19) | M5 spec §2.4; P-M5-3 (lands with D-173's tree change) |
 | `scoring.parallel_cards` | False | candidate | main-run scoring | Claude (rule 19) | M5 spec §3.5: true only if the §3.9 cross-card pass shows identical judge text on every pair |
-| `scoring.references.sha256` | '???' | **missing** | P2 | P0b freeze | the split-v<N> SHA256SUMS hash at P0b's freeze |
-| `scoring.references.version` | '???' | **missing** | P2 | P0b freeze | set when P0b freezes split-v<N> |
 | `scoring.too_short.as_missing` | False | candidate | after P2 | user | D-080 item 4: true if P2 shows an empty hypothesis gets 0 significant errors |
 | `shadow.ci_level` | '???' | **missing** | P7 | user | G7 |
 | `shadow.loss_gap_resamples` | '???' | **missing** | P7 | user | G7 |
@@ -51,7 +49,7 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 
 ## Arm Bt
 
-39 value(s) not final.
+37 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
@@ -78,8 +76,6 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `scoring.models.pins` | {'StanfordAIMI/RRG_scorers': '6646433b3ad83a10f6e141db76d0ece44312b236', 'bert-base-uncased': '86b5e0934494bd15c9632b12f734a8a67f723594', 'distilbert-base-uncased': '12040accade4e8a0f71eabdb258fecc2e7e948be', 'distilroberta-base': 'fb53ab8802853c8e4fbdbcd0529f21fc6f459b2b', 'IAMJB/RadEvalModernBERT': '95c7f8b916f9082afa8b830623403cd798b496de', 'Angelakeke/RaTE-NER-Deberta': '66d4b8189374f9b137e1b8633951ca4b4d758673', 'FremyCompany/BioLORD-2023-C': '4bb5abd13930002136e3a5750b84474763c775c5', 'StanfordAIMI/SRR-BERT-Leaves-with-Statuses': 'aaae29ea9fa94b70815411c9d72fd48078e89cef', 'microsoft/BiomedVLP-CXR-BERT-general': '6172dbfa7c061d635a4b86761b80e324e1995496'} | candidate | scorer warm-up | user | HF API commit shas 2026-11-22/23 (research/radeval_version_choice.md §4.2); the RadGraph-XL backbone is added at the warm-up; checked at the warm-up (M5 spec §2.4) |
 | `scoring.models.scorers_dir` | 'models/scorers-v1' | candidate | scorer warm-up | Claude (rule 19) | M5 spec §2.4; P-M5-3 (lands with D-173's tree change) |
 | `scoring.parallel_cards` | False | candidate | main-run scoring | Claude (rule 19) | M5 spec §3.5: true only if the §3.9 cross-card pass shows identical judge text on every pair |
-| `scoring.references.sha256` | '???' | **missing** | P2 | P0b freeze | the split-v<N> SHA256SUMS hash at P0b's freeze |
-| `scoring.references.version` | '???' | **missing** | P2 | P0b freeze | set when P0b freezes split-v<N> |
 | `scoring.too_short.as_missing` | False | candidate | after P2 | user | D-080 item 4: true if P2 shows an empty hypothesis gets 0 significant errors |
 | `shadow.ci_level` | '???' | **missing** | P7 | user | G7 |
 | `shadow.loss_gap_resamples` | '???' | **missing** | P7 | user | G7 |
