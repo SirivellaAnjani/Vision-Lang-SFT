@@ -169,6 +169,7 @@ split_rule:
   se_percentile: {value: 90, status: decided, decision: D-114, source: "D-114 item 4; labelled 'our judgement'", proposed_by: ours, decides: user, needed_by: P8}
   reachability: {value: procedure_aware_p10_power_ge_0.80, status: decided, decision: D-153, source: "D-153 item 3", proposed_by: ours, decides: user, needed_by: P8}
   power_grid_draws_min: {value: 10000, status: decided, decision: D-153, source: "D-153 item 2", proposed_by: ours, decides: user, needed_by: P8}
+  power_grid_draws: {value: 100000, status: candidate, source: "research/d153_power_grid_values_choice.md §4 (100k: MCSE 0.0013 at power 0.8, about 20 s per n); inside D-153's >= 10,000; not yet accepted", proposed_by: ours, decides: user, needed_by: P8 (before V is scored)}
   alpha_step: {value: 0.0167, status: decided, decision: D-153, source: "D-153 item 2 (Holm step 1)", proposed_by: ours, decides: user, needed_by: P8}
   true_seed_sd: {value: 0.0, status: decided, decision: D-153, source: "D-153 item 2 (stated assumption)", proposed_by: ours, decides: user, needed_by: P8}
   power_grid:
