@@ -311,6 +311,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--refpool", required=True, help="vlsft.refpool analysis ID")
     p.add_argument("--s4-bug-hunt-done", action="store_true")
     p.add_argument("--server-root", type=Path, default=None)
+    p.add_argument("--out-file", type=Path, default=None, help="write the job folder path here")
     a = p.parse_args(argv)
     from vlsft import model as M
     from vlsft.p7 import groups_of
@@ -320,7 +321,7 @@ def main(argv: list[str] | None = None) -> int:
     root = a.server_root or Path(cfg.get("paths.server_root"))
     try:
         split_folder = M.frozen_split(cfg, root)
-        s1_job(
+        folder, _ = s1_job(
             cfg,
             root,
             score_ids=a.score,
@@ -334,6 +335,8 @@ def main(argv: list[str] | None = None) -> int:
     except (S1Error, StatsError, FileNotFoundError, KeyError) as e:
         print(f"S-1 STOPPED: {e}", file=sys.stderr, flush=True)
         return 1
+    if a.out_file:
+        a.out_file.write_text(str(folder) + "\n", encoding="utf-8")
     return 0
 
 

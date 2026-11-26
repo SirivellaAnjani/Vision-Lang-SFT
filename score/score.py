@@ -64,6 +64,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--phase", help="run-ID phase (default: the stage)")
     p.add_argument("--root", type=Path, help="server root (default: paths.server_root)")
     p.add_argument("--device", help="override scoring.device, e.g. cuda:1 for pass B1c")
+    p.add_argument("--out-file", type=Path, help="write the job folder path here")
     sub = p.add_subparsers(dest="mode", required=True)
     g = sub.add_parser("gen")
     g.add_argument("--runs", nargs="+", required=True, help="generation run IDs")
@@ -552,6 +553,8 @@ def main(argv: list[str] | None = None) -> int:
     }[args.mode]
     folder = run(args, cfg, root)
     print(f"done {folder}")
+    if args.out_file:
+        args.out_file.write_text(str(folder) + "\n", encoding="utf-8")
     return 0
 
 

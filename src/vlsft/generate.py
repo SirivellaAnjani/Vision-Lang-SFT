@@ -219,6 +219,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--slice", default="V", choices=sorted(SPLIT_OF_SLICE))
     p.add_argument("--condition", default=None, help="default: real (A1), no_image (Bt)")
     p.add_argument("--n", type=int, default=None, help="first N cases by uid (default: all)")
+    p.add_argument("--out-file", type=Path, default=None, help="write the job folder path here")
     a = p.parse_args(argv)
     import torch
 
@@ -252,6 +253,8 @@ def main(argv: list[str] | None = None) -> int:
         extra=info,
     )
     print(f"gen job {folder}: {len(rows)} outputs; merger restore {info}", flush=True)
+    if a.out_file:
+        a.out_file.write_text(str(folder) + "\n", encoding="utf-8")
     return 0
 
 

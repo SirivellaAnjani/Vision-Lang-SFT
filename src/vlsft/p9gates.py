@@ -216,6 +216,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m vlsft.p9gates", description=__doc__.splitlines()[0])
     p.add_argument("--gen", nargs="+", required=True, help="generation run IDs on V")
     p.add_argument("--server-root", type=Path, default=None)
+    p.add_argument("--out-file", type=Path, default=None, help="write the job folder path here")
     a = p.parse_args(argv)
     from vlsft import model as M
     from vlsft.monitor_gen import monitor_ids
@@ -233,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
             refs[str(rec["case_id"])] = rec["impression"]
         ids, id_hash = monitor_ids(cfg, root)
         inputs = {"split/SHA256SUMS": cfg.get("frozen.split")["sha256"], **id_hash}
-        _, result = gates_job(
+        folder, result = gates_job(
             cfg,
             root,
             gen_ids=a.gen,
@@ -245,6 +246,8 @@ def main(argv: list[str] | None = None) -> int:
     except (GatesError, schema.SchemaError) as e:
         print(f"P9 GATES STOPPED: {e}", file=sys.stderr, flush=True)
         return 1
+    if a.out_file:
+        a.out_file.write_text(str(folder) + "\n", encoding="utf-8")
     return 0 if result["empty_pass"] else 3
 
 
