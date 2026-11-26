@@ -162,6 +162,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out-file", type=Path, default=None)
     a = p.parse_args(argv)
     if a.rep is None:  # parent: two child processes, then the judge (CPU only)
+        from vlsft import runs
+
+        print(f"code pinned to {runs.pin_code()[:12]} (every job refuses other code)", flush=True)
         base = [sys.executable, "-m", "vlsft.ssd", "--arm", a.arm, "--seed", str(a.seed)]
         base += ["--steps", str(a.steps), "--det", a.det]
         base += ["--warn-only"] if a.warn_only else []

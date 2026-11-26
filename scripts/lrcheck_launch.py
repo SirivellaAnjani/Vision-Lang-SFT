@@ -54,6 +54,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-wandb", action="store_true")
     p.add_argument("--no-monitor", action="store_true", help="skip the D-113 monitor job")
     a = p.parse_args(argv)
+    from vlsft import runs
+
+    print(f"code pinned to {runs.pin_code()[:12]} (every job refuses other code)", flush=True)
     cfg = load_cfg(a.arm)
     seed = a.seed if a.seed is not None else cfg.get("seeds.pilot")[1]
     lrs = a.lrs or cfg.get("lrcheck.grid")

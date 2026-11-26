@@ -6,11 +6,18 @@ Analysis ID: ``<phase>-<what>-<YYYYMMDD-HHMMSS>``. Timestamps are UTC (R3).
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 
+REPO = Path(__file__).resolve().parents[2]
+# Code pin (D-191 follow-up, track p7-glue, 2026-11-25): a chain fixes the commit it starts on;
+# every job refuses to create its folder if the code on disk is at another commit, so a `git pull`
+# in the middle of a chain can never make a later step run new code.
+CODE_PIN_ENV = "VLSFT_CODE_PIN"
 MAX_ID_LENGTH = 64
 TIMESTAMP_FORMAT = "%Y%m%d-%H%M%S"
 TIMESTAMP_ZONE = "UTC"
@@ -101,10 +108,55 @@ def create_job_folder(parent: Path, job_id: str) -> Path:
     """
     if not parent.is_dir():
         raise FileNotFoundError(f"{parent} doesn't exist; the server skeleton creates it")
+    check_code_pin()  # before any folder exists: a refused job leaves nothing behind
     folder = parent / job_id
     folder.mkdir(exist_ok=False)
     set_status(folder, RUNNING)
     return folder
+
+
+class CodePinError(RuntimeError):
+    """The code on disk is not at the commit this chain was pinned to (a pull mid-chain)."""
+
+
+def code_head(repo: Path = REPO) -> str:
+    """The commit checked out in the code repo; raises if git can't say."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError) as e:
+        raise CodePinError(f"can't read the code commit in {repo}: {e}") from e
+    if not re.fullmatch(r"[0-9a-f]{40}", out):
+        raise CodePinError(f"can't read the code commit in {repo}: {out!r}")
+    return out
+
+
+def check_code_pin(repo: Path = REPO) -> None:
+    """Refuse when ``VLSFT_CODE_PIN`` is set and the checked-out commit differs from it."""
+    pin = os.environ.get(CODE_PIN_ENV, "").strip().lower()
+    if not pin:
+        return
+    if not re.fullmatch(r"[0-9a-f]{7,40}", pin):
+        raise CodePinError(f"{CODE_PIN_ENV}={pin!r} is not a commit hash (7-40 hex characters)")
+    head = code_head(repo)
+    if not head.startswith(pin):
+        raise CodePinError(
+            f"STOP: code/ is at {head[:12]} but this chain started on {pin[:12]}; "
+            "a git pull happened mid-chain. Nothing was run. Start a new chain "
+            f"(its first line re-pins; or `unset {CODE_PIN_ENV}`)."
+        )
+
+
+def pin_code(repo: Path = REPO) -> str:
+    """Pin this process and every child it starts to the current commit (unless already pinned)."""
+    if not os.environ.get(CODE_PIN_ENV, "").strip():
+        os.environ[CODE_PIN_ENV] = code_head(repo)
+    check_code_pin(repo)
+    return os.environ[CODE_PIN_ENV]
 
 
 def set_status(folder: Path, status: str) -> None:
