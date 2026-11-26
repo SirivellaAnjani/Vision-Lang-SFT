@@ -134,6 +134,10 @@ seeds:
 monitor:
   n_cases: {value: 64, status: decided, decision: D-113, source: "D-113: stratified normal/abnormal, proportional (about 42/22)", proposed_by: ours, decides: user, needed_by: P3}
 
+p9_gates:
+  s4_points: {value: 15, status: decided, decision: D-068, source: "D-068 (our judgement); D-113: read on the 64 monitor cases and on V, either > 15 points -> bug hunt", proposed_by: ours, decides: user, needed_by: P9 (read at P8)}
+  cap_hit_rate: {value: 0.01, status: decided, decision: D-093, source: "D-093 cap-hit row: more than 1% of outputs at max_new_tokens -> inspect each hit first", proposed_by: ours, decides: user, needed_by: P9 (read at P8)}
+
 lrcheck:
   ceiling_hit_deadline: {value: "2026-12-18", status: decided, decision: D-115, source: "D-115", proposed_by: ours, decides: user, needed_by: P7}
   deadline_instant: {value: "2026-12-18T23:59:59-05:00", status: decided, decision: D-158, source: "D-158 (amends D-115's clock note)", proposed_by: Claude, decides: user, needed_by: P7}
