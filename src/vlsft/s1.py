@@ -257,7 +257,12 @@ def s1_job(
             "split": split_choice,
             "counted": counts,
             "per_metric": per_metric,
-            "grid": {"id": grid_id, "built_utc": grid.get("built_utc"), "draws": grid["draws"]},
+            "grid": {
+                "id": grid_id,
+                "built_utc": grid.get("built_utc"),
+                "draws": grid["draws"],
+                "table_sha256": grid["table_sha256"],
+            },
             "gates": {
                 "id": gates_id,
                 "s4_fires": gates["s4_fires"],

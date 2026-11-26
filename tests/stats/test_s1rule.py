@@ -137,6 +137,7 @@ def test_rouge_in_the_window_switches_when_it_counts(tmp_path: Path) -> None:
     assert res["per_metric"]["radgraph_partial"]["n70"]["M"]["reachable"]
     assert not res["per_metric"]["green_sig_count"]["n60"]["M"]["reachable"]
     assert res["split"] == "60/10/30"
+    assert len(res["grid"]["table_sha256"]) == 64
     assert res["per_metric"]["green_sig_count"]["n_complete_V"] == len(V) - 1
     reps = np.load(folder / "s1_replicates.npz")
     assert reps["rougeL_f1__sd_case"].shape == (10_000,) and float(reps["rougeL_f1__delta"]) == 0.01
