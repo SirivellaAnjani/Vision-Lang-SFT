@@ -32,6 +32,7 @@ from typing import Any
 from vlsft import manifest, runs
 from vlsft.config import Config
 from vlsft.p7 import P7Error, _sha, build_runs, find_runs, flag_settings, groups_of
+from vlsft.paths import LOCAL_ROOT
 from vlsft.stats.ceiling import CeilingRun
 from vlsft.stats.errors import StatsError
 from vlsft.stats.params import ceiling_check
@@ -69,9 +70,15 @@ def pick(pairs: list[Any], lr: float) -> Any | None:
     return hits[0] if hits else None
 
 
-def launch_line(arm: str, sched: str, seed: int, lr: float) -> str:
+def launch_line(arm: str, sched: str, seed: int, lr: float, root: Path) -> str:
+    """The container line for D-112's run, in the house form (m3m4_server_commands.md l.37):
+    our own uv env on local disk, never plain ``python`` (code/CLAUDE.md). GPU 0 by default."""
+    r = root.as_posix()
     return (
-        f"python scripts/lrcheck_launch.py --arm {arm} --sched {sched} --seed {seed} --lrs {lr:g}"
+        f"cd {r}/scratch && . {r}/env.sh && export PYTHONDONTWRITEBYTECODE=1 "
+        f"UV_PROJECT_ENVIRONMENT={LOCAL_ROOT}/envs/train CUDA_VISIBLE_DEVICES=0 && "
+        f"uv run --project {r}/code --locked python {r}/code/scripts/lrcheck_launch.py "
+        f'--arm {arm} --sched {sched} --seed {seed} --lrs {lr:g}; echo "exit=$?"'
     )
 
 
@@ -189,7 +196,7 @@ def ceiling_job(
         if found[s_second] is None:
             result |= {
                 "outcome": "needs_seed8000_run",
-                "launch_line": launch_line(arm, sched, s_second, lr),
+                "launch_line": launch_line(arm, sched, s_second, lr, root),
             }
         else:
             ceiling_runs, ceiling_epoch, uids = {}, None, None

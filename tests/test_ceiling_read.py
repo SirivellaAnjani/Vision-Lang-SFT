@@ -74,7 +74,10 @@ def test_missing_seed8000_run_at_the_chosen_lr_prints_its_launch_line(tmp_path: 
     setup(tmp_path, {9000: FALLING, 8000: FALLING}, seed8000_lr=5.0e-5)
     _, res = job(tmp_path, pid)
     assert res["outcome"] == "needs_seed8000_run"
-    assert "--seed 8000" in res["launch_line"] and "--lrs 0.0001" in res["launch_line"]
+    line = res["launch_line"]
+    assert "--seed 8000" in line and "--lrs 0.0001" in line
+    assert "UV_PROJECT_ENVIRONMENT=/opt/dlproject/envs/train" in line and " python -m" not in line
+    assert line.startswith("cd ") and "uv run --project" in line
     assert ceiling_read.EXIT[res["outcome"]] == 2
 
 

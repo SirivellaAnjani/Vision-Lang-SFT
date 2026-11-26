@@ -59,7 +59,9 @@ def checkpoint_name(best_epoch: float, steps_per_epoch: int, saved: Sequence[str
     return name
 
 
-def pick_models(cfg: Config, root: Path, p7_id: str) -> list[dict[str, Any]]:
+def pick_models(
+    cfg: Config, root: Path, p7_id: str, exclude: Sequence[str] = ()
+) -> list[dict[str, Any]]:
     from vlsft import model as M
     from vlsft.p7 import build_runs, find_runs, flag_settings, groups_of
 
@@ -75,7 +77,12 @@ def pick_models(cfg: Config, root: Path, p7_id: str) -> list[dict[str, Any]]:
     out = []
     for seed in sorted(cfg.get("seeds.pilot"), reverse=True):  # 9000, 8000
         pairs, _ = find_runs(
-            root / "runs", arm="A1", sched=res["sched"], seed=seed, phase=res["phase"]
+            root / "runs",
+            arm="A1",
+            sched=res["sched"],
+            seed=seed,
+            phase=res["phase"],
+            exclude=tuple(exclude),
         )
         hit = [p for p in pairs if float(p.lr) == lr]
         if len(hit) != 1:
@@ -176,6 +183,13 @@ def report(rec: Mapping[str, Any]) -> str:
             )
     if "error" in rec:
         lines += ["", f"**STOPPED:** {rec['error']}"]
+        done = [k for k in ("gens", "gates", "score", "s1") if k in rec]
+        lines.append(
+            f"Stages finished before the stop: {done or 'none'}. Re-run only the failed stage "
+            "with its own command (e.g. `python -m vlsft.s1 --score <id> --gates <id> "
+            "--grid <id> --refpool <id> --s4-bug-hunt-done` after an S4 bug hunt); "
+            "a finished stage is never re-run (rule 27)."
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -197,7 +211,7 @@ def p8_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
             determinism="driver only",
         )
         py = sys.executable
-        rec["models"] = pick_models(cfg, root, a.p7)
+        rec["models"] = pick_models(cfg, root, a.p7, a.exclude)
         rec["gens"] = run_gens(gen_cmds(rec["models"], root), a.gpus)
         gates = run_step([py, "-m", "vlsft.p9gates", "--gen", *rec["gens"]], "D-113 gates")
         rec["gates"] = gates.name
@@ -275,6 +289,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--gpus", nargs="+", default=["0"], help="GPU indices; two = one seed each")
     p.add_argument("--s4-bug-hunt-done", action="store_true")
     p.add_argument("--no-push", action="store_true")
+    p.add_argument("--exclude", nargs="*", default=[], help="training run IDs to leave out")
     p.add_argument("--server-root", type=Path, default=None)
     a = p.parse_args(argv)
     from vlsft.train import load_cfg
