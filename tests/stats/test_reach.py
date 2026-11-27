@@ -259,22 +259,25 @@ SPLIT = (
 SD = {"rougeL_f1": 0.004, "radgraph_partial": 0.05, "green_sig_count": 0.05}  # delta .01/.01/.05
 
 
-def _cfg(*, pin: dict | None = None, max_rate: float | None = None):
+def _cfg(*, pin: bool | dict = False, max_rate: float | None = None):
+    """The test config; ``pin=True`` pins the fingerprint of this very config (final mode)."""
     cfg = load_cfg("A1")
 
     def put(key: str, value, status: str = "candidate") -> None:
         cfg.entries[key] = dataclasses.replace(cfg.entries[key], value=value, status=status)
 
     put("split_rule.power_grid_draws", 10_000, "decided")
-    if pin is not None:
-        put("split_rule.d023.code_sha256", pin, "decided")
     if max_rate is not None:
         sc = dict(cfg.entries["split_rule.d023.self_check"].value, max_pass_rate=max_rate)
         put("split_rule.d023.self_check", sc, "decided")
+    if pin is True:
+        put("split_rule.d023.code_sha256", d023_read.code_sha256(cfg), "decided")
+    elif isinstance(pin, dict):
+        put("split_rule.d023.code_sha256", pin, "decided")
     return cfg
 
 
-def _scores(root: Path, seeds: list[int], *, missing: bool = True) -> list[str]:
+def _scores(root: Path, seeds: list[int], *, missing: bool = True, constant: str = "") -> list[str]:
     rng = np.random.default_rng(7)
     case = {m: rng.normal(0, SD[m] * 0.8, len(V)) for m in SD}
     rows = []
@@ -293,7 +296,7 @@ def _scores(root: Path, seeds: list[int], *, missing: bool = True) -> list[str]:
                 }
                 for m in SD:
                     noise = rng.normal(0, SD[m] * 0.6 * math.sqrt(5))
-                    row[m] = 0.5 + (case[m][i] + noise if cond == "real" else 0.0)
+                    row[m] = 0.5 + (case[m][i] + noise if cond == "real" and m != constant else 0.0)
                 rows.append(row)
     if missing:
         rows[0]["green_sig_count"] = None  # a GREEN parse failure: missing, never 0 (D-080)
@@ -318,15 +321,27 @@ def test_final_mode_refuses_while_the_code_is_not_frozen(tmp_path: Path) -> None
     )
     with pytest.raises(MissingValueError):
         _run(tmp_path, unfrozen, "final")
-    bad = dict(d023_read.code_sha256(), **{"src/vlsft/stats/reach.py": "0" * 64})
-    with pytest.raises(d023_read.D023Error, match="freeze"):
-        _run(tmp_path, _cfg(pin=bad), "final")
+    good = d023_read.code_sha256(_cfg())
+    for key, value in (
+        ("src/vlsft/stats/reach.py", "0" * 64),  # a code change
+        ("numpy", "2.0.0"),  # another library version
+        ("seed_uses", "{}"),  # another seed stream
+    ):
+        with pytest.raises(d023_read.D023Error, match=f"freeze.*{key}"):
+            _run(tmp_path, _cfg(pin=dict(good, **{key: value})), "final")
+    # a changed config value the read uses (here the draws) also refuses
+    changed = _cfg(pin=good)
+    changed.entries["split_rule.power_grid_draws"] = dataclasses.replace(
+        changed.entries["split_rule.power_grid_draws"], value=20_000
+    )
+    with pytest.raises(d023_read.D023Error, match="config_values"):
+        _run(tmp_path, changed, "final")
     assert not any((tmp_path / "analysis").iterdir())
 
 
 def test_final_mode_reads_binding_labels(tmp_path: Path) -> None:
     _scores(tmp_path, [1000, 2000, 3000, 4000, 5000])
-    folder, res = _run(tmp_path, _cfg(pin=d023_read.code_sha256()), "final")
+    folder, res = _run(tmp_path, _cfg(pin=True), "final")
     assert res["binding"] and not res["report_only"] and res["mode"] == "final"
     r = res["per_metric"]
     assert r["rougeL_f1"]["M"]["reachable"] and r["rougeL_f1"]["K"]["reachable"]
@@ -344,7 +359,8 @@ def test_final_mode_reads_binding_labels(tmp_path: Path) -> None:
     se = ro["seed_effect"]
     assert se["sigma_s_sq_bound"]["M_power_p10"] <= se["sigma_s_sq"]["M_power_p10"] + 1e-12
     assert runs.read_status(folder) == runs.DONE
-    assert json.loads((folder / "self_check.json").read_text("utf-8"))["rougeL_f1"]["ok"]
+    sc = json.loads((folder / "self_check.json").read_text("utf-8"))["rougeL_f1"]
+    assert sc["ok"] and len(sc["rows"]) == 3 * 3 * 2  # rho x (two spreads + fixed x) x +-delta
     assert res["versions"]["numpy"] == np.__version__ and res["code_frozen"]
     reps = np.load(folder / "d023_replicates.npz")
     assert reps["rougeL_f1__sd_case"].shape == (10_000,)
@@ -373,10 +389,34 @@ def test_a_failed_self_check_stops_before_any_label(tmp_path: Path) -> None:
     assert (folder / "self_check.json").exists() and not (folder / "d023_result.json").exists()
 
 
+def test_a_degenerate_primary_is_undetermined_and_the_others_are_read(tmp_path: Path) -> None:
+    # check F4 (D-209's reading): one constant metric doesn't stop the read of the others
+    _scores(tmp_path, [9000, 8000], constant="radgraph_partial")
+    folder, res = _run(tmp_path, _cfg(), "p8")
+    r = res["per_metric"]["radgraph_partial"]
+    assert r["degenerate"] and r["label"] == "undetermined (degenerate)"
+    assert "M" in res["per_metric"]["rougeL_f1"]
+    assert "UNDETERMINED" in (folder / "d023_summary.txt").read_text("utf-8")
+
+
+def test_weighted_five_seed_equals_explicit_resamples() -> None:
+    # check F5: the weighted bootstrap form against redrawn rows
+    from vlsft.stats.s1rule import case_weights
+
+    d = _five_seed_data(40, 0.5, 0.0, seed=10)
+    idx = np.random.default_rng(3).integers(0, 40, (5, 40))
+    sd, rho = five_seed_weighted(d, case_weights(40, idx))
+    for b in range(5):
+        p = five_seed_point(d[idx[b]], 0.8)
+        assert sd[b] == pytest.approx(p["sd_case"], rel=1e-12)
+        assert rho[b] == pytest.approx(p["rho"], rel=1e-12)
+
+
 def test_the_config_pin_matches_the_frozen_files() -> None:
     # D-231 item 8: a change to any frozen file must come with a new pin (and a dated note).
-    pin = load_cfg("A1").entries["split_rule.d023.code_sha256"].value
-    now = d023_read.code_sha256()
+    cfg = load_cfg("A1")
+    pin = cfg.entries["split_rule.d023.code_sha256"].value
+    now = d023_read.code_sha256(cfg)
     bad = sorted(k for k in set(pin) | set(now) if pin.get(k) != now.get(k))
     assert not bad, (
         f"{bad} changed after the D-231 freeze. Only track m6 may change these, before the final "

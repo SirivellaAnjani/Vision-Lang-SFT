@@ -42,7 +42,7 @@ import scipy
 
 from vlsft import manifest, runs
 from vlsft.config import Config
-from vlsft.seeds import stream
+from vlsft.seeds import USE_INDEX, stream
 from vlsft.stats.errors import StatsError
 from vlsft.stats.reach import (
     SE_PCT,
@@ -82,6 +82,40 @@ FROZEN_FUNCTIONS = (
     "vlsft.stats.s1rule:case_weights",
     "vlsft.stats.s1rule:group_weights",
     "vlsft.stats.resample:draw_indices",
+    "vlsft.seeds:stream",
+    "vlsft.seeds:seed_sequence",
+    "vlsft.seeds:_spawn_index",
+)
+FROZEN_SEED_USES = (
+    ("power_grid", "d023_label"),
+    ("power_grid", "d023_seed_shift"),
+    ("bootstrap", "d023_case_bootstrap"),
+)
+# Every config value the read uses (rule check F1, 2026-11-27); the pin key itself is excluded.
+FROZEN_CONFIG = (
+    "split_rule.reachability",
+    "split_rule.se_percentile",
+    "split_rule.multiplier",
+    "split_rule.alpha_step",
+    "split_rule.power_grid_draws",
+    "split_rule.power_grid_draws_min",
+    "split_rule.power_grid.resid_share",
+    "split_rule.d023.read",
+    "split_rule.d023.rho_estimator",
+    "split_rule.d023.bootstrap",
+    "split_rule.d023.n_rule",
+    "split_rule.d023.seed_bound_level",
+    "split_rule.d023.power_levels",
+    "split_rule.d023.k_multipliers",
+    "split_rule.d023.true_effect_fractions",
+    "split_rule.d023.seed_shift_sd_points",
+    "split_rule.d023.self_check",
+    "seeds.power_grid",
+    "seeds.bootstrap",
+    "seeds.main",
+    "seeds.pilot",
+    "analysis.margins.primary",
+    "scoring.forms",
 )
 # Open keys that don't touch this read: the u grid is ablation A20's (D-231).
 NOT_READ = ("split_rule.power_grid.sd_case",)
@@ -95,23 +129,36 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def code_sha256(repo: Path = REPO) -> dict[str, str]:
-    """SHA-256 of each frozen file and frozen function's source, line endings normalised to LF."""
-    out = {
-        rel: hashlib.sha256((repo / rel).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
-        for rel in FROZEN_FILES
-    }
+def _h(text: str) -> str:
+    return hashlib.sha256(text.replace("\r\n", "\n").encode("utf-8")).hexdigest()
+
+
+def code_sha256(cfg: Config, repo: Path = REPO) -> dict[str, str]:
+    """The D-231 item 8 fingerprint ("the script, seed and library versions frozen"):
+
+    - SHA-256 of each frozen file and frozen function's source (LF-normalised);
+    - SHA-256 of the config values this read uses (``FROZEN_CONFIG``, the pin itself excluded);
+    - the spawn indices of the three seed uses it draws from;
+    - the NumPy and SciPy versions, as strings.
+    """
+    out = {rel: _h((repo / rel).read_bytes().decode("utf-8")) for rel in FROZEN_FILES}
     for ref in FROZEN_FUNCTIONS:
         mod, name = ref.split(":")
-        src = inspect.getsource(getattr(importlib.import_module(mod), name))
-        out[ref] = hashlib.sha256(src.replace("\r\n", "\n").encode("utf-8")).hexdigest()
+        out[ref] = _h(inspect.getsource(getattr(importlib.import_module(mod), name)))
+    values = {k: cfg.peek(k) for k in FROZEN_CONFIG}
+    out["config_values"] = _h(json.dumps(values, sort_keys=True, default=str))
+    out["seed_uses"] = json.dumps(
+        {f"{p}/{u}": USE_INDEX[p][u] for p, u in FROZEN_SEED_USES}, sort_keys=True
+    )
+    out["numpy"] = np.__version__
+    out["scipy"] = scipy.__version__
     return out
 
 
 def check_freeze(cfg: Config, repo: Path = REPO) -> dict[str, str]:
-    """Final mode: the frozen hashes must match the code that runs (D-231 item 8)."""
+    """Final mode: the frozen fingerprint must match what runs (D-231 item 8)."""
     pin = cfg.get("split_rule.d023.code_sha256")  # MissingValueError while "???"
-    now = code_sha256(repo)
+    now = code_sha256(cfg, repo)
     if dict(pin) != now:
         bad = sorted(k for k in set(pin) | set(now) if pin.get(k) != now.get(k))
         raise D023Error(f"code differs from the D-231 freeze (split_rule.d023.code_sha256): {bad}")
@@ -192,7 +239,7 @@ def d023_job(
         raise D023Error("split_rule.reachability changed; the code implements D-231's P10 >= 0.80")
     if float(cfg.get("split_rule.se_percentile")) != SE_PCT:
         raise D023Error("split_rule.se_percentile changed; the code implements K's P90 (D-114)")
-    code = check_freeze(cfg, repo) if mode == "final" else code_sha256(repo)
+    code = check_freeze(cfg, repo) if mode == "final" else code_sha256(cfg, repo)
     d023 = {
         k: cfg.get(f"split_rule.d023.{k}")
         for k in (
@@ -259,16 +306,32 @@ def d023_job(
         prep: dict[str, dict[str, Any]] = {}
         checks: dict[str, Any] = {}
         # 1. Per primary: data, simulation, self-check. No label before every check passes.
+        degenerate: dict[str, dict[str, Any]] = {}
         for m in PRIMARIES:
             keep, d, f_m = delta_matrix(cells, m, v_ids, seeds)
-            if len(keep) < 3:
-                raise D023Error(f"{m}: {len(keep)} complete V cases")
             n_unr = n_test * (1 - f_m)
             n = round_half_up(n_unr)
+            # D-209's reading carried over: a metric with < 3 complete cases or a constant Delta
+            # is "degenerate, undetermined"; the other primaries are still read (check F4).
             level = float(d023["seed_bound_level"])
-            point = five_seed_point(d, level) if mode == "final" else two_seed_point(d, level)
-            if not point["sd_case"] > 0:
-                raise D023Error(f"{m}: SD_case is 0 on V (degenerate metric)")
+            point: dict[str, Any] = {}
+            if len(keep) < 3:
+                why = f"{len(keep)} complete V cases"
+            elif float(np.ptp(d)) == 0.0:
+                why = "Delta is constant over every complete case and seed"
+            else:
+                point = five_seed_point(d, level) if mode == "final" else two_seed_point(d, level)
+                why = "" if point["sd_case"] > 0 else "SD_case is 0 on V"
+            if why:
+                degenerate[m] = {
+                    "degenerate": True,
+                    "label": "undetermined (degenerate)",
+                    "reason": why,
+                    "n_complete_V": len(keep),
+                    "f_missing": f_m,
+                    "n_unrounded": n_unr,
+                }
+                continue
             st = draw_stats(
                 n,
                 draws,
@@ -281,7 +344,8 @@ def d023_job(
                 st,
                 n,
                 alpha,
-                x_values=[x_pt / float(f) for f in sc["spread_factors"]],
+                x_values=[x_pt / float(f) for f in sc["spread_factors"]]
+                + [float(v) / math.sqrt(n) for v in sc["x_sqrt_n"]],
                 rho_values=sc["rho"],
                 effects=sc["effects"],
                 max_rate=float(sc["max_pass_rate"]),
@@ -308,6 +372,9 @@ def d023_job(
         per_metric: dict[str, Any] = {}
         reps: dict[str, Any] = {"bootstrap_seed": np.array([cfg.get("seeds.bootstrap")])}
         for m in PRIMARIES:
+            if m in degenerate:
+                per_metric[m] = degenerate[m]
+                continue
             p = prep[m]
             d, n, delta, point = p["d"], p["n"], p["delta"], p["point"]
             groups = np.array([split[int(c)][1] for c in p["keep"]])
@@ -401,6 +468,9 @@ def box(result: Mapping[str, Any]) -> str:
     k = result["k_multiplier"]
     lines = [f"D-023 read {result['analysis_id']}: {tag}"]
     for m, r in result["per_metric"].items():
+        if r.get("degenerate"):
+            lines.append(f"  {m}: UNDETERMINED (degenerate: {r['reason']}; D-209's reading)")
+            continue
         pt = r["point"]
         te = r["report_only"]["true_effect"]
         lines.append(
@@ -413,7 +483,7 @@ def box(result: Mapping[str, Any]) -> str:
         se = r["report_only"]["seed_effect"]
         lines.append(
             "    report-only: M power at "
-            + ", ".join(f"mu={k}d {v['M_power_p10']:.3f}" for k, v in te.items())
+            + ", ".join(f"mu={c}d {v['M_power_p10']:.3f}" for c, v in te.items())
             + f"; at sigma_s {se['sigma_s_sq']['M_power_p10']:.3f}"
             + f", at its bound {se['sigma_s_sq_bound']['M_power_p10']:.3f}"
         )
