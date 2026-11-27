@@ -623,11 +623,8 @@ def seed_leg(
     gap_ext = None
     l_all = lowest_val_loss_lr(lr_runs9, no_learning_epoch, extra_vetoes=extra)
     if l_all is not None and l_all not in orig:
-        if l_all not in runs8:  # D-205: extension pairs use the newer gap only "if it ran"
-            notes.append(
-                f"D-087's extra seed-8000 run at edge value {l_all:g} not found: extension pairs "
-                "use the original gap"
-            )
+        if l_all not in runs8:  # D-087: "one more run if the edge rule moves that LR"
+            raise NeedsRun(l_all, "the edge value is now the lowest-val-loss LR (D-087, D-205)")
         else:
             used.append(l_all)
             v8 = veto_of(runs8[l_all], no_learning_epoch)
