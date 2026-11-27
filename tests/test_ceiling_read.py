@@ -1,5 +1,5 @@
-"""D-111 ceiling-hit read job, report-only since D-218 (track m6): held / not held on synthetic
-missing seed-8000 run, and the refusals. Light (no torch); fixtures from ``test_p7_glue``."""
+"""D-111 ceiling read (report-only since D-218; track m6): held / not held on synthetic P7 runs,
+D-112's missing seed-8000 run, the refusals. Light (no torch); fixtures from ``test_p7_glue``."""
 
 from __future__ import annotations
 
