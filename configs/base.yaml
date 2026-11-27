@@ -213,7 +213,7 @@ stats:
   zero_se_resamples: {value: drop_and_count, status: decided, decision: D-038, source: "D-038", proposed_by: ours, decides: user, needed_by: final analysis}
   resample_unit: {value: duplicate_group, status: decided, decision: D-100, source: "D-100", proposed_by: ours, decides: user, needed_by: final analysis}
   permutation_resamples: {value: 100000, status: decided, decision: D-163, source: "D-163 item 2", proposed_by: ours, decides: user, needed_by: final analysis}
-  identical_delta_verdict: {value: "???", status: open, source: "M2 spec I-I5; research/m2_lrcheck_gaps_choice.md G6", proposed_by: ours, decides: user, needed_by: final analysis}
+  identical_delta_verdict: {value: undetermined_degenerate_p1_descriptive, status: decided, decision: D-209, source: "D-209 (Ask 2 B1, (C+); confirmed 2026-11-26 with G >= 681 known): degenerate_undetermined, TOST p := 1, intervals [c, c], superiority as usual", proposed_by: ours, decides: user, needed_by: final analysis}
 
 ceiling_hit:
   resamples: {value: 2000, status: decided, decision: D-111, source: "D-111", proposed_by: ours, decides: user, needed_by: P7}

@@ -38,6 +38,7 @@ def _units(unit: str, group_ids: Any, case_ids: Any) -> tuple[Any, Any]:
 
 # Ask 2 (D-201-D-205): the rule each gap key names is the one `choose_lr` implements. Any other
 # value refuses, so a config can never claim a rule the code does not apply.
+IDENTICAL_DELTA_RULE = "undetermined_degenerate_p1_descriptive"  # D-209 (C+)
 IMPLEMENTED_GAP_RULES = {
     "lrcheck.vetoed_default": "nan_next_lower_nolearn_both_sides_stop_else_argmin_tie_lower",
     "lrcheck.single_survivor": "take_no_extend",
@@ -131,6 +132,11 @@ def final_contrast(
     and ``permutation/sign_flip_confirmatory``."""
     if cfg.get("stats.resample_unit") != "duplicate_group":
         raise StatsError("D-100: the confirmatory contrast resamples D-037 groups")
+    if (rule := cfg.get("stats.identical_delta_verdict")) != IDENTICAL_DELTA_RULE:
+        raise StatsError(
+            f"stats.identical_delta_verdict = {rule!r}, but the code implements "
+            f"{IDENTICAL_DELTA_RULE!r}"
+        )
     margins = cfg.get("analysis.margins.primary")
     res = paired_contrast(
         a,

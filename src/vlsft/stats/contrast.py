@@ -1,4 +1,10 @@
-"""The paired contrast: one F8 row per metric (spec M2 §2.5; D-038, D-100, D-145, D-163)."""
+"""The paired contrast: one F8 row per metric (spec M2 §2.5; D-038, D-100, D-145, D-163, D-209).
+
+D-209 (C+): a metric whose delta is the same in every complete case (spec I-I5) gets the verdict
+``degenerate_undetermined`` in place of D-038's, both TOST p := 1 (it sorts last in Holm and blocks
+no other metric), intervals [c, c], and superiority as usual. The share of string-identical output
+pairs is added by the caller, which holds the texts.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +14,7 @@ from typing import Any
 
 import numpy as np
 
-from vlsft.stats.errors import NeedsDecision, StatsError, check_level, require_generator
+from vlsft.stats.errors import StatsError, check_level, require_generator
 from vlsft.stats.intervals import (
     percentile_interval,
     studentized_interval,
@@ -44,6 +50,11 @@ class ContrastRow:
     trusted: bool
     n_boot: int
     n_perm: int
+    degenerate: bool = False  # D-209: every complete case has the same delta
+    degenerate_note: str = ""
+
+
+DEGENERATE_VERDICT = "degenerate_undetermined"  # D-209 (C+)
 
 
 @dataclass(frozen=True)
@@ -113,12 +124,10 @@ def paired_contrast(
     idx = draw_indices(rng_boot, sums.n_clusters, n_boot)  # once, shared (I-R2)
     draws = bootstrap_draws(sums, idx)
 
+    degenerate = {j for j in range(len(metrics)) if draws.degenerate[j]}
     for j, m in enumerate(metrics):
-        if draws.degenerate[j]:
-            raise NeedsDecision(
-                "stats.identical_delta_verdict",
-                f"{m}: every complete case has the same delta ({draws.m_hat[j]!r})",
-            )
+        if j in degenerate:
+            continue
         scale = float(np.nanmax(np.abs(delta[:, j])))
         if not draws.se_hat[j] > 1e-12 * max(scale, 1e-300):
             raise StatsError(
@@ -136,6 +145,9 @@ def paired_contrast(
 
     tost_p = {}
     for j, m in enumerate(metrics):
+        if j in degenerate:  # D-209: both legs p := 1
+            tost_p[m] = {"studentized": 1.0, "percentile": 1.0}
+            continue
         ms, ss = draws.rstar[:, j], draws.sestar[:, j]
         tost_p[m] = {
             "studentized": tost_p_studentized(draws.m_hat[j], draws.se_hat[j], ms, ss, margins[m]),
@@ -149,9 +161,23 @@ def paired_contrast(
     for j, m in enumerate(metrics):
         ms, ss = draws.rstar[:, j], draws.sestar[:, j]
         level = tost[j].level
-        si = studentized_interval(draws.m_hat[j], draws.se_hat[j], ms, ss, level)
+        c = float(draws.m_hat[j])
         d = delta[:, j]
         d = d[np.isfinite(d)]
+        if j in degenerate:
+            tost_interval = {"studentized": (c, c), "percentile": (c, c)}
+            verdict, n_dropped = DEGENERATE_VERDICT, 0
+            note = (
+                f"delta = {c!r} on {m} in all {int(sums.n_complete[j])} complete cases "
+                f"({sums.n_clusters} groups); TOST undetermined (D-209)"
+            )
+        else:
+            si = studentized_interval(draws.m_hat[j], draws.se_hat[j], ms, ss, level)
+            tost_interval = {
+                "studentized": (si.low, si.high),
+                "percentile": percentile_interval(ms, level),
+            }
+            verdict, n_dropped, note = tost[j].verdict, si.n_dropped, ""
         rows[m] = ContrastRow(
             metric=m,
             n_complete=int(sums.n_complete[j]),
@@ -169,17 +195,16 @@ def paired_contrast(
             tost_p=tost_p[m],
             tost_step=tost[j].step,
             tost_level=level,
-            tost_interval={
-                "studentized": (si.low, si.high),
-                "percentile": percentile_interval(ms, level),
-            },
-            tost_verdict=tost[j].verdict,
-            n_dropped_studentized=si.n_dropped,
+            tost_interval=tost_interval,
+            tost_verdict=verdict,
+            n_dropped_studentized=n_dropped,
             n_zero_den=int(draws.zero_den[j]),
             tie_rate=float(np.mean(d == 0)),
             trusted=bool(trust[m]),
             n_boot=int(n_boot),
             n_perm=int(n_perm),
+            degenerate=j in degenerate,
+            degenerate_note=note,
         )
     return ContrastResult(rows=rows, superiority=sup, tost=tost, alpha=float(alpha))
 

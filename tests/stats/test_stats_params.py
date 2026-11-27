@@ -28,7 +28,7 @@ def _base():
         "tost_methods": leaf(["studentized", "percentile"]),
         "resample_unit": leaf("duplicate_group"),
         "permutation_resamples": leaf(10000),
-        "identical_delta_verdict": leaf("???", "open"),
+        "identical_delta_verdict": leaf(params.IDENTICAL_DELTA_RULE),
     }
     base["lrcheck"] = {
         "grid": leaf([5.0e-5, 1.0e-4, 2.0e-4]),

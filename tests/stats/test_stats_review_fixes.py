@@ -12,7 +12,7 @@ from vlsft.config import load_config
 from vlsft.stats import params
 from vlsft.stats.ceiling import CeilingRun, ceiling_hit
 from vlsft.stats.contrast import paired_contrast
-from vlsft.stats.errors import NeedsDecision, StatsError
+from vlsft.stats.errors import StatsError
 from vlsft.stats.lrcheck import LRRun, choose_lr
 from vlsft.stats.multiplicity import holm_tost
 
@@ -44,13 +44,16 @@ def _contrast(a, b, clusters, **kw):
 
 
 @pytest.mark.parametrize("seed", range(30))
-def test_constant_nonzero_delta_in_multi_case_groups_needs_decision(seed):
+def test_constant_nonzero_delta_in_multi_case_groups_is_degenerate(seed):
+    """F-2 with D-209 (C+): a - b == 0.1 up to float rounding in every case -> degenerate."""
     g = np.random.default_rng(seed)
     sizes = g.integers(1, 7, 50)
     cl = np.repeat(np.arange(50), sizes)
     b = g.uniform(size=cl.size)
-    with pytest.raises(NeedsDecision):  # a - b == 0.1 up to float rounding in every case
-        _contrast({"m": b + 0.1}, {"m": b}, cl)
+    row = _contrast({"m": b + 0.1}, {"m": b}, cl).rows["m"]
+    assert row.degenerate and row.tost_verdict == "degenerate_undetermined"
+    assert row.tost_p == {"studentized": 1.0, "percentile": 1.0}
+    assert row.mean_delta == pytest.approx(0.1)
 
 
 def test_equal_group_means_with_different_cases_is_a_clear_error():

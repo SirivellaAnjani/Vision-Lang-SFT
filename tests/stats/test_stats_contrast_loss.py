@@ -5,8 +5,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from vlsft.stats.contrast import paired_contrast, paired_intervals
-from vlsft.stats.errors import NeedsDecision, StatsError
+from vlsft.stats.contrast import DEGENERATE_VERDICT, paired_contrast, paired_intervals
+from vlsft.stats.errors import StatsError
 from vlsft.stats.loss import loss_differences, token_loss
 
 METRICS = ("rougeL_f1", "radgraph_partial", "green_sig_count")
@@ -76,14 +76,24 @@ def test_explicit_methods_required():
         _run(a, b, cl, tost_methods=("percentile",))
 
 
-def test_identical_delta_needs_decision():
-    """I-I5 / G6: every complete case has the same delta -> NeedsDecision until Ask 2."""
+def test_identical_delta_is_degenerate_undetermined():
+    """I-I5 / D-209 (C+): delta = c in every complete case -> verdict degenerate_undetermined,
+    both TOST p := 1, intervals [c, c]; sign-flip p = 1 when c = 0; other metrics unaffected."""
     a, b, cl = _data()
+    base = _run(a, b, cl)
     b = dict(b)
     b["rougeL_f1"] = np.asarray(a["rougeL_f1"]).copy()
-    with pytest.raises(NeedsDecision) as e:
-        _run(a, b, cl)
-    assert e.value.key == "stats.identical_delta_verdict"
+    res = _run(a, b, cl)
+    row = res.rows["rougeL_f1"]
+    assert row.degenerate and row.tost_verdict == DEGENERATE_VERDICT
+    assert row.tost_p == {"studentized": 1.0, "percentile": 1.0}
+    assert row.tost_interval == {"studentized": (0.0, 0.0), "percentile": (0.0, 0.0)}
+    assert row.p_perm == 1.0 and not row.superiority_rejected
+    assert "all" in row.degenerate_note and "D-209" in row.degenerate_note
+    for m in METRICS:
+        if m != "rougeL_f1":
+            assert not res.rows[m].degenerate
+            assert res.rows[m].tost_p == base.rows[m].tost_p
 
 
 def test_untrusted_metric_not_rejected():
