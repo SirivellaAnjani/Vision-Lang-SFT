@@ -365,6 +365,17 @@ def test_no_learning_rerun_reproduced_becomes_a_veto(tmp_path: Path) -> None:
         )
 
 
+def test_training_loss_check_is_report_only() -> None:
+    """D-216: a failed 'training loss fell' check is printed but never stops P7."""
+    row = {
+        "lr": 2.0e-4,
+        "fault_checks": {"train_loss_fell_epoch1": "fail", "weights_moved": "pass"},
+    }
+    assert p7.stopping_faults([(9000, [row])]) == []
+    row["fault_checks"]["weights_moved"] = "fail"
+    assert p7.stopping_faults([(9000, [row])]) == ["seed 9000 lr 0.0002 weights_moved"]
+
+
 def test_fault_check_failure_is_a_bug(tmp_path: Path) -> None:
     """D-201: an adapter that never moved gives exactly the step-0 val loss -> fault, exit 3."""
     setup_three(

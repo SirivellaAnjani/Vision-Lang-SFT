@@ -535,6 +535,21 @@ def train_ids_check(pairs: Sequence[Pair], table: list[dict[str, Any]]) -> None:
         )
 
 
+REPORT_ONLY_FAULT_CHECKS = frozenset({"train_loss_fell_epoch1"})  # D-216 (amends D-201)
+
+
+def stopping_faults(tables: Sequence[tuple[int, Sequence[Mapping[str, Any]]]]) -> list[str]:
+    """D-201 fault checks that failed and stop P7; D-216's report-only check is printed in the
+    table but never stops it."""
+    return [
+        f"seed {s} lr {r['lr']:g} {name}"
+        for s, tab in tables
+        for r in tab
+        for name, v in r["fault_checks"].items()
+        if v == "fail" and name not in REPORT_ONLY_FAULT_CHECKS
+    ]
+
+
 def groups_of(split_folder: Path) -> dict[int, tuple[str, int]]:
     """uid -> (slice, D-037 group id) from a frozen ``split.csv``."""
     with (split_folder / "split.csv").open(encoding="utf-8") as fh:
@@ -907,13 +922,7 @@ def p7_job(
             runs8_list, _, table8, _ = build_runs(pairs8, v_uids, settings)
             train_ids_check(pairs8, table8)
             result["seed8000_runs"] = table8
-        faults = [
-            f"seed {s} lr {r['lr']:g} {name}"
-            for s, tab in ((seed, table), (seed8, table8))
-            for r in tab
-            for name, v in r["fault_checks"].items()
-            if v == "fail"
-        ]
+        faults = stopping_faults(((seed, table), (seed8, table8)))
         outcome: dict[str, Any] | None = None
         if faults:
             outcome = {
