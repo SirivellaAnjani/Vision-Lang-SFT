@@ -15,6 +15,7 @@ The ``train_env`` tests train the tiny Qwen2.5-VL on the CPU (CI and server only
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +30,7 @@ from vlsft import model as M
 from vlsft import nll, pchecks, prompts, schema
 from vlsft.config import override
 from vlsft.data import cohort, source
-from vlsft.train import load_cfg, lr_tag, steps_plan
+from vlsft.train import load_cfg, lr_tag, pre_clip_group_norms, steps_plan
 
 # ----- light tests (laptop) -----
 
@@ -85,6 +86,19 @@ def test_p5_cases_are_8_normal_8_abnormal_distinct() -> None:
     got = pchecks.pick_p5_cases(cases)
     assert len(got) == 16 and sum(c.label_normal for c in got) == 8
     assert len({c.findings for c in got}) == 16 and len({c.impression for c in got}) == 16
+
+
+def test_pre_clip_group_norms_undo_the_shared_clip_factor() -> None:
+    """D-213: one global clip factor c = min(1, cap / (total + 1e-6)) is divided back out."""
+    # pre-clip groups 3 and 4 -> total 5, cap 1: c = 1 / (5 + 1e-6); post-clip squares c²·9, c²·16
+    c = 1.0 / (5.0 + 1e-6)
+    pre = pre_clip_group_norms({"lora": c * c * 9.0, "merger": c * c * 16.0}, 5.0, 1.0)
+    assert math.isclose(pre["lora"], 3.0, rel_tol=1e-9)
+    assert math.isclose(pre["merger"], 4.0, rel_tol=1e-9)
+    # not clipped (total below the cap) and no cap: the post-clip norm is the pre-clip norm
+    assert pre_clip_group_norms({"lora": 0.25}, 0.5, 1.0) == {"lora": 0.5}
+    assert pre_clip_group_norms({"lora": 4.0}, 2.0, 0.0) == {"lora": 2.0}
+    assert pre_clip_group_norms({"lora": 4.0}, float("nan"), 1.0) == {"lora": 2.0}
 
 
 def test_english_proxy() -> None:
@@ -170,6 +184,10 @@ def test_1_loss_covers_only_the_impression_and_counts_match(tmp_path, hf_assets,
     assert len(epoch1) == 4 and sum(epoch1) == expected  # D-044 counts = supervised tokens
     assert summary["first_epoch_target_tokens"] == expected
     assert [x["step"] for x in logs if "eval_loss" in x] == [0, 2, 4]  # eval_on_start + half-epochs
+    for x in (x for x in logs if "grad_norm" in x):  # D-213: per-group pre-clip norms add up
+        groups = [x["grad_norm_lora"]] + ([x["grad_norm_merger"]] if arm == "A1" else [])
+        assert ("grad_norm_merger" in x) == (arm == "A1")
+        assert math.isclose(math.hypot(*groups), x["grad_norm"], rel_tol=1e-3)
     assert summary["checkpoints"] == ["checkpoint-2", "checkpoint-4"]  # every one kept
 
 

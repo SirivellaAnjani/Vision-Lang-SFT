@@ -13,6 +13,9 @@ What it guarantees (each could change a reported number):
   kept and ``max_steps % save_steps == 0`` (D-031), cosine + 25 warm-up updates (D-032, D-064);
 - per-step target-token counts in train mode (D-044), our own ``metrics.jsonl`` and W&B (D-060).
 
+Report-only (D-213): each optimizer group's pre-clip gradient norm (``grad_norm_lora``,
+``grad_norm_merger`` in A1) beside the Trainer's global ``grad_norm`` on every logged step.
+
 Server: ``python -m vlsft.train --arm Bt --seed 9000 --lr 1e-4`` (one visible GPU).
 """
 
@@ -126,6 +129,24 @@ def steps_plan(n_train: int, cfg: Any) -> dict[str, int]:
     return {"steps_per_epoch": per_epoch, "save_steps": save, "max_steps": max_steps}
 
 
+def pre_clip_group_norms(
+    post_sq: Mapping[str, float], grad_norm: float, max_norm: float | None
+) -> dict[str, float]:
+    """Each parameter group's pre-clip gradient norm (D-213), from post-clip squared norms.
+
+    The Trainer clips once over all trainable parameters (one global norm) and only then calls
+    ``on_pre_optimizer_step``, so a callback sees clipped gradients. torch's ``clip_grad_norm_``
+    multiplies every gradient by the same ``c = min(1, max_norm / (total + 1e-6))``, where
+    ``total`` is the pre-clip global norm the Trainer logs as ``grad_norm``. So each group's
+    pre-clip norm is its post-clip norm divided by ``c``. Report-only: nothing trained reads it.
+    """
+    if max_norm is None or max_norm <= 0 or not math.isfinite(grad_norm):
+        c = 1.0
+    else:
+        c = min(1.0, max_norm / (grad_norm + 1e-6))
+    return {k: math.sqrt(max(v, 0.0)) / c for k, v in post_sq.items()}
+
+
 def trainer_class() -> Any:
     import torch
     from transformers import TrainerCallback
@@ -209,6 +230,14 @@ def trainer_class() -> Any:
             if "loss" in logs:
                 logs["target_tokens"] = self._target_tokens
                 self._target_tokens = 0
+            if "grad_norm" in logs:  # D-213: per-group pre-clip norms, same step as grad_norm
+                for cb in self.callback_handler.callbacks:
+                    sq = getattr(cb, "group_sq", None)
+                    if sq:
+                        pre = pre_clip_group_norms(
+                            sq, float(logs["grad_norm"]), self.args.max_grad_norm
+                        )
+                        logs.update({f"grad_norm_{k}": v for k, v in pre.items()})
             super().log(logs, start_time)
 
     class JsonlCallback(TrainerCallback):
@@ -231,6 +260,7 @@ def trainer_class() -> Any:
             self.cuda = cuda
             self.times: list[float] = []
             self.grads: dict[str, Any] = {}
+            self.group_sq: dict[str, float] = {}
 
         def on_step_begin(self, *_a: Any, **_kw: Any) -> None:
             if self.cuda:
@@ -243,9 +273,23 @@ def trainer_class() -> Any:
             self.times.append(time.perf_counter() - self.t0)
 
         def on_pre_optimizer_step(self, _args: Any, _state: Any, _control: Any, **kw: Any) -> None:
+            model = kw["model"]
+            # D-213: squared post-clip gradient norm per optimizer group, every step (report-only;
+            # reads gradients, changes nothing). The trainer's log() turns them into pre-clip norms.
+            sq: dict[str, Any] = {}
+            for n, p in model.named_parameters():
+                if p.grad is None or not p.requires_grad:
+                    continue
+                if ".merger.modules_to_save." in n:
+                    g = "merger"
+                elif "lora_" in n:
+                    g = "lora"
+                else:
+                    continue
+                sq[g] = sq.get(g, 0.0) + p.grad.detach().float().pow(2).sum()
+            self.group_sq = {k: float(v) for k, v in sq.items()}
             if self.grads:
                 return
-            model = kw["model"]
             lora = [p for n, p in model.named_parameters() if "lora_" in n and p.requires_grad]
             merger = [p for n, p in model.named_parameters() if ".merger.modules_to_save." in n]
             vision = [
