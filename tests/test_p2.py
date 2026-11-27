@@ -92,8 +92,25 @@ def _fake_score_job(runs: Path, n: int, gen_id: str, pairs: int, cases: int) -> 
     return job
 
 
+REFCHECK = {
+    "n": 1346,
+    "radgraph_zero_entity_share": 0.0123,
+    "ratescore_zero_share": 0.02,
+    "no_relation_share": 0.3,
+    "empty_after_strip": 2,
+    "partial_units_k": {"counts": {"4": 10}, "min": 0, "median": 4, "max": 30},
+    "ratescore_note": "text",
+}
+
+
 def _job_args(**kw) -> argparse.Namespace:
-    base = {"select": [], "gpu": "0", "skip_tests": False, "no_push": True}
+    base = {
+        "select": [],
+        "gpu": "0",
+        "skip_tests": False,
+        "skip_refcheck": False,
+        "no_push": True,
+    }
     return argparse.Namespace(**{**base, **kw})
 
 
@@ -110,8 +127,13 @@ def test_chain_passes_every_earlier_score_job_and_reports_timing(tmp_path, monke
 
     def fake_run(cmd, _env, _log_file, _cwd):
         calls.append(list(cmd))
-        if "score.py" in " ".join(cmd):
-            n = sum("score.py" in " ".join(c) for c in calls)
+        if cmd[-1] == "refcheck":
+            ref = runs / "pilot-score-refs-s0-refcheck-20261128-000000-abcdef"
+            ref.mkdir()
+            (ref / "refcheck.json").write_text(json.dumps(REFCHECK), "utf-8")
+            Path(cmd[cmd.index("--out-file") + 1]).write_text(str(ref) + "\n", "utf-8")
+        elif "gen" in cmd:
+            n = sum("gen" in c for c in calls)
             gen_id = cmd[cmd.index("--runs") + 1]
             job = _fake_score_job(runs, n, gen_id, pairs=10 if n == 1 else 2, cases=8)
             Path(cmd[cmd.index("--out-file") + 1]).write_text(str(job) + "\n", "utf-8")
@@ -126,7 +148,8 @@ def test_chain_passes_every_earlier_score_job_and_reports_timing(tmp_path, monke
     )
     code = p2.p2_job(cfg, tmp_path, _job_args(select=["pilot-gen-Bt-s9000-lr2e-4-m"]))
     assert code == 0
-    scoring = [c for c in calls if "score.py" in " ".join(c)]
+    assert calls[2][-1] == "refcheck"  # after the shell tests and the offline check
+    scoring = [c for c in calls if "gen" in c]
     assert [c[c.index("--runs") + 1] for c in scoring] == gens
     assert "--cache-from" not in scoring[0]
     assert len(scoring[2][scoring[2].index("--cache-from") + 1 :]) == 2  # both earlier jobs
@@ -143,8 +166,10 @@ def test_chain_passes_every_earlier_score_job_and_reports_timing(tmp_path, monke
     }
     text = (folder / "p2_summary.txt").read_text()
     assert "GREEN seconds per judged pair: **4.00**" in text and "19.00 GiB" in text
+    assert "RadGraph-XL zero-entity share: 0.0123" in text and "median 4" in text
+    assert result["refcheck_run"].endswith("refcheck-20261128-000000-abcdef")
     sources = (folder / "SOURCES").read_text().split()
-    assert set(gens) <= set(sources) and len(sources) == 6
+    assert set(gens) <= set(sources) and len(sources) == 7  # 3 gen + refcheck + 3 score
 
 
 def test_failed_shell_tests_stop_before_any_scoring(tmp_path, monkeypatch) -> None:
@@ -165,7 +190,7 @@ def test_failed_shell_tests_stop_before_any_scoring(tmp_path, monkeypatch) -> No
         pilot=True,
     )
     assert p2.p2_job(cfg, tmp_path, _job_args(select=["pilot-gen-Bt-"])) == 1
-    assert not any("score.py" in " ".join(c) for c in calls)
+    assert not any("gen" in c or "refcheck" in c for c in calls)
     folder = next((tmp_path / "analysis").iterdir())
     assert (folder / "STATUS").read_text().startswith("failed: P2Error: shell tests failed")
     assert "STOPPED" in (folder / "p2_summary.txt").read_text()
@@ -174,3 +199,32 @@ def test_failed_shell_tests_stop_before_any_scoring(tmp_path, monkeypatch) -> No
 def test_report_without_jobs_still_renders() -> None:
     text = p2.report({"shell_tests": "exit 0", "error": "P2Error: boom"})
     assert "STOPPED" in text and "GREEN timing" not in text
+
+
+def test_failed_refcheck_is_reported_and_the_chain_still_runs(tmp_path, monkeypatch) -> None:
+    from vlsft.config import load_config
+
+    monkeypatch.delenv("VLSFT_CODE_PIN", raising=False)
+    runs = tmp_path / "runs"
+    (tmp_path / "analysis").mkdir()
+    _gen(runs, GEN.format(60, 1))
+
+    def fake_run(cmd, _env, _log_file, _cwd):
+        if cmd[-1] == "refcheck":
+            return 1, 3.0
+        if "gen" in cmd:
+            job = _fake_score_job(runs, 1, GEN.format(60, 1), pairs=4, cases=8)
+            Path(cmd[cmd.index("--out-file") + 1]).write_text(str(job) + "\n", "utf-8")
+        return 0, 5.0
+
+    monkeypatch.setattr(p2, "run_logged", fake_run)
+    cfg = load_config(
+        p2.REPO / "configs" / "base.yaml",
+        p2.REPO / "configs" / "arms" / "Bt.yaml",
+        stage="pilot",
+        pilot=True,
+    )
+    assert p2.p2_job(cfg, tmp_path, _job_args(select=["pilot-gen-Bt-"])) == 0
+    folder = next((tmp_path / "analysis").iterdir())
+    text = (folder / "p2_summary.txt").read_text()
+    assert "reference check: FAILED (exit 1)" in text and "GREEN seconds per judged pair" in text
