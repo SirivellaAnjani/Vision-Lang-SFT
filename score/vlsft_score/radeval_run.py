@@ -37,6 +37,24 @@ def rouge_bertscore(evaluator: Any, refs: Sequence[str], hyps: Sequence[str]) ->
     ]
 
 
+def load_rouge() -> Any:
+    """ROUGE alone (the P7 monitor job, track ``bt-monitor-score``): no BERTScore, so no
+    DistilBERT and no scorer warm-up. Same RadEval commit and ``rougeL`` key as
+    ``load_rouge_bertscore``."""
+    from radeval import RadEval
+
+    return RadEval(metrics=["rouge"], per_sample=True, show_progress=False)
+
+
+def rouge_l(evaluator: Any, refs: Sequence[str], hyps: Sequence[str]) -> list[float]:
+    """Per-pair ``rougeL`` F-measure (B47's key), from a ``load_rouge`` evaluator."""
+    res = evaluator(refs=list(refs), hyps=list(hyps))
+    vals = [float(v) for v in res["rougeL"]]
+    if len(vals) != len(refs):
+        raise RuntimeError(f"RadEval returned {len(vals)} rougeL values for {len(refs)} pairs")
+    return vals
+
+
 def bleu_corpus(refs: Sequence[str], hyps: Sequence[str]) -> float:
     """BLEU-4 on the full lists, unrounded, by RadEval's own scorer (``metrics/bleu/bleu.py``).
 

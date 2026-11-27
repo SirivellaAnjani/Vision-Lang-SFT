@@ -174,23 +174,36 @@ def shadow_check(
     val_losses: Mapping[int, tuple[Any, Any]],
     group_ids: Any,
     case_ids: Any,
+    monitor_group_ids: Any = None,
+    metrics: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """D-031: replay the curve; where a pick differs, compare the two checkpoints on the monitor
-    and on val loss. Stream ``bootstrap/shadow_check`` (in ``code/`` main from 5f1a6a0); its
-    settings are ``???`` until Ask 2 (G7), so this raises until both land.
+    and on val loss. Stream ``bootstrap/shadow_check`` (in ``code/`` main from 5f1a6a0).
 
-    ``monitor``: checkpoint index -> {metric: per-case scores on the 64 monitor cases}.
+    ``monitor``: checkpoint index -> {metric: per-case scores on the 64 monitor cases}. Every
+    metric is a per-case value whose case mean is the reported rate, so a set-level rate (e.g. the
+    template rate) is recomputed on each resampled set (D-210).
+    ``monitor_group_ids``: the D-037 group of each monitor case, in the same order; required when
+    ``shadow.monitor_resample_unit`` is ``duplicate_group`` (D-210).
+    ``metrics``: a subset of ``shadow.monitor_metrics`` when one cannot be computed (e.g. the
+    P7 monitor job without its copy stage); the caller reports which were left out.
     ``val_losses``: checkpoint index -> (per-case NLL, tokens) on V. The val-loss gap uses the LR
     check's unit (``lrcheck.resample_unit``; D-163) with the other unit beside it (review F-1).
     """
     rng = stream(cfg, "bootstrap", "shadow_check")
-    metrics = cfg.get("shadow.monitor_metrics")
+    configured = list(cfg.get("shadow.monitor_metrics"))
+    if metrics is None:
+        metrics = configured
+    elif not metrics or set(metrics) - set(configured):
+        raise StatsError(f"metrics {list(metrics)} must be a non-empty subset of {configured}")
     n_mon = cfg.get("shadow.monitor_resamples")
     n_loss = cfg.get("shadow.loss_gap_resamples")
     level = cfg.get("shadow.ci_level")
     mon_unit = cfg.get("shadow.monitor_resample_unit")
-    if mon_unit != "case":
-        raise StatsError(f"monitor resample unit {mon_unit!r} not implemented (G7)")
+    if mon_unit not in ("case", "duplicate_group"):
+        raise StatsError(f"unknown monitor resample unit {mon_unit!r}")
+    if mon_unit == "duplicate_group" and monitor_group_ids is None:
+        raise StatsError("shadow.monitor_resample_unit is duplicate_group: pass monitor_group_ids")
     decider, report = _units(cfg.get("lrcheck.resample_unit"), group_ids, case_ids)
     res = shadow_replay(curve, cfg.get("shadow.patience"), cfg.get("shadow.threshold"))
     out: dict[str, Any] = {"replay": res, "comparisons": {}}
@@ -201,9 +214,15 @@ def shadow_check(
         a = {m: monitor[x][m] for m in metrics}
         b = {m: monitor[y][m] for m in metrics}
         n_cases = len(next(iter(a.values())))
-        mon = paired_intervals(
-            a, b, clusters=list(range(n_cases)), n_resamples=n_mon, level=level, rng=rng
-        )
+        if mon_unit == "case":
+            mon_clusters: Any = list(range(n_cases))
+        else:
+            mon_clusters = list(monitor_group_ids)
+            if len(mon_clusters) != n_cases:
+                raise StatsError(
+                    f"{len(mon_clusters)} monitor group IDs for {n_cases} monitor cases"
+                )
+        mon = paired_intervals(a, b, clusters=mon_clusters, n_resamples=n_mon, level=level, rng=rng)
         gaps = {
             name: loss_differences(
                 {x: val_losses[x], y: val_losses[y]},
