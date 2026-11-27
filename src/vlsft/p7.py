@@ -231,6 +231,67 @@ def flags_from_log(
     return frozenset(flags), detail
 
 
+def burst_readout(
+    recs: Sequence[Mapping[str, Any]],
+    *,
+    warmup_steps: int,
+    epochs: Sequence[float],
+    losses: Sequence[float],
+    step0_loss: float,
+) -> dict[str, Any]:
+    """D-226's report-only burst readout for one run; it never feeds the LR rule.
+
+    - the largest post-warm-up pre-clip gradient norm (the Trainer's logged ``grad_norm``), its
+      step, and the post-warm-up median for scale; the same maximum per optimizer group where
+      D-213's ``grad_norm_lora`` / ``grad_norm_merger`` are logged;
+    - every val-loss checkpoint that sits above both its neighbours (step 0 is the first one's
+      left neighbour; the last checkpoint has no right neighbour, so it is never listed).
+    """
+    post = [r for r in recs if int(r["step"]) > warmup_steps]
+    out: dict[str, Any] = {}
+    for key in ("grad_norm", "grad_norm_lora", "grad_norm_merger"):
+        vals = [(float(r[key]), int(r["step"])) for r in post if _finite(r.get(key))]
+        if not vals:
+            continue
+        top, at = max(vals)
+        name = "max_post_warmup_" + key
+        out[name] = top
+        out[name + "_step"] = at
+        if key == "grad_norm":
+            med = float(np.median([v for v, _ in vals]))
+            out["median_post_warmup_grad_norm"] = med
+            out["max_over_median"] = top / med if med > 0 else None
+    pts = [(float(e), float(x)) for e, x in zip(epochs, losses, strict=True)]
+    series = [(0.0, float(step0_loss)), *pts]
+    out["val_loss_local_peaks"] = [
+        {"epoch": e, "loss": x}
+        for (_, a), (e, x), (_, b) in zip(series[:-2], series[1:-1], series[2:], strict=True)
+        if all(map(math.isfinite, (a, x, b))) and x > a and x > b
+    ]
+    return out
+
+
+def _burst_line(b: Mapping[str, Any]) -> str:
+    if "max_post_warmup_grad_norm" in b:
+        ratio = b.get("max_over_median")
+        norm = (
+            f"max post-warm-up grad norm {b['max_post_warmup_grad_norm']:.3g} at step "
+            f"{b['max_post_warmup_grad_norm_step']}"
+            + (f" ({ratio:.1f}x median {b['median_post_warmup_grad_norm']:.3g})" if ratio else "")
+        )
+    else:
+        norm = "no post-warm-up grad norm logged"
+    groups = [
+        f"{g} {b[f'max_post_warmup_grad_norm_{g}']:.3g}"
+        for g in ("lora", "merger")
+        if f"max_post_warmup_grad_norm_{g}" in b
+    ]
+    if groups:
+        norm += " [max by group: " + ", ".join(groups) + "]"
+    peaks = ", ".join(f"e{p['epoch']:g} ({p['loss']:.4f})" for p in b["val_loss_local_peaks"])
+    return f"    burst readout (D-226, report-only): {norm}; val-loss peaks: {peaks or 'none'}"
+
+
 def flag_settings(cfg: Config) -> dict[str, Any]:
     return {
         "ma_window": cfg.get("lrcheck.flags.ma_window"),
@@ -485,6 +546,13 @@ def build_runs(
                 "best_loss": float(losses[i]) if i is not None else None,
                 "loss_by_epoch": {str(e): float(x) for e, x in zip(epochs, losses, strict=True)},
                 "fault_checks": _fault_checks(p, recs, resolved, epochs, losses, step0),
+                "burst": burst_readout(
+                    recs,
+                    warmup_steps=int(_value(resolved["sched.warmup_steps"])),
+                    epochs=epochs,
+                    losses=[float(x) for x in losses],
+                    step0_loss=step0,
+                ),
             }
         )
     _step0_check(table)
@@ -772,6 +840,8 @@ def box(result: Mapping[str, Any]) -> str:
             f"  lr {row['lr']:g}: step0 {row['step0_loss']:.4f}, best {row['best_loss']} "
             f"at epoch {row['best_epoch']}, flags {row['flags'] or '-'}"
         )
+        if row.get("burst"):
+            lines.append(_burst_line(row["burst"]))
     leg = result.get("seed_leg") or {}
     lines.append(f"  seed leg: {leg.get('state', 'none')}, gap {leg.get('seed_gap')}")
     if result["outcome"] == "decided":

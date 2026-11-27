@@ -283,6 +283,37 @@ def test_tie_fix_is_exact_on_ties() -> None:
     }
 
 
+def test_burst_readout_reports_the_largest_post_warmup_norm_and_val_peaks() -> None:
+    """D-226: report-only. Warm-up steps are ignored; groups appear when D-213 logged them;
+    a val-loss checkpoint above both neighbours is listed (step 0 is the first one's left
+    neighbour); the last checkpoint is never listed."""
+    norms = [50.0] * 5 + [2.0] * 40 + [9.0] + [2.0] * 14  # 50.0 only inside warm-up
+    recs = _recs([1.0] * 60, norms)
+    recs[45]["grad_norm_lora"], recs[45]["grad_norm_merger"] = 8.5, 3.0  # step 46
+    recs[10]["grad_norm_lora"] = 1.0
+    b = p7.burst_readout(
+        recs,
+        warmup_steps=5,
+        epochs=[0.5, 1.0, 1.5, 2.0, 2.5],
+        losses=[1.2, 1.0, 1.1, 0.9, 1.3],
+        step0_loss=2.0,
+    )
+    assert b["max_post_warmup_grad_norm"] == 9.0 and b["max_post_warmup_grad_norm_step"] == 46
+    assert b["median_post_warmup_grad_norm"] == 2.0 and b["max_over_median"] == 4.5
+    assert b["max_post_warmup_grad_norm_lora"] == 8.5
+    assert b["max_post_warmup_grad_norm_merger"] == 3.0
+    assert b["val_loss_local_peaks"] == [{"epoch": 1.5, "loss": 1.1}]  # 2.5 is last: never
+    line = p7._burst_line(b)
+    assert "9 at step 46 (4.5x median 2)" in line and "lora 8.5, merger 3" in line
+    assert "e1.5 (1.1000)" in line
+    nogroups = p7.burst_readout(
+        _recs([1.0] * 10), warmup_steps=0, epochs=[1.0, 2.0], losses=[1.5, 1.0], step0_loss=2.0
+    )
+    assert "max_post_warmup_grad_norm_lora" not in nogroups
+    assert nogroups["val_loss_local_peaks"] == []
+    assert "val-loss peaks: none" in p7._burst_line(nogroups)
+
+
 def test_flag_settings_come_from_the_config() -> None:
     s = p7.flag_settings(load_cfg("Bt"))
     assert s == FLAG_KW  # D-067 values with the D-206 / D-207 readings
@@ -308,6 +339,9 @@ def test_clear_winner_is_chosen_with_groups_and_sources(tmp_path: Path) -> None:
     assert res["best"]["0.0002"]["epoch"] == 1.5
     assert res["final"] is False and res["seed_leg"]["state"] == "none"  # no seed leg yet
     assert all(v != "fail" for r in res["per_lr"] for v in r["fault_checks"].values())
+    assert all("val_loss_local_peaks" in r["burst"] for r in res["per_lr"])  # D-226
+    assert res["chosen_lr"] == 2.0e-4  # the readout never moves the choice
+    assert "burst readout (D-226, report-only)" in p7.box(res)
     sources = (folder / "SOURCES").read_text("utf-8").split()
     assert len(sources) == 6 and all(s.startswith("pilot-") for s in sources)
     assert runs.read_status(folder) == runs.DONE
