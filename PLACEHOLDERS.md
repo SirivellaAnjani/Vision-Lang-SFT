@@ -5,7 +5,7 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 
 ## Arm A1
 
-21 value(s) not final.
+19 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
@@ -14,7 +14,6 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `generation.max_new_tokens` | 128 | candidate | P1 | user | guide §3 row 18 (>99% of impressions); D-093 cap-hit rule |
 | `lora.bias` | 'none' | candidate | P3 | user | guide §3 row 19 (framework default, stated); plan l.913-935 asserts it |
 | `optim.lr` | 0.0001 | candidate | P3 | P7 | D-057 default; P7 (the LR check) chooses it per arm; --lr overrides it per run |
-| `optim.max_grad_norm` | 1.0 | candidate | P3 | user | guide §3 row 12 (framework default, stated); one global norm over LoRA + merger |
 | `optim.name` | 'adamw_torch_fused' | candidate | P3 | user | D-074 says set optim explicitly; this is transformers 4.57.6's default at torch >= 2.8 (D-074 consequences) |
 | `prompt.image_only_user_text` | 'impression:' | candidate | P2 | user | D-081 as amended by D-116; P2 plumbing only (D-168); TA Q2 |
 | `scoring.green.fallback_trigger_hours` | 48 | candidate | after P2 timing | user | M5 spec §5 C1: projected main-run GREEN wall-clock on one card; our judgement; a fallback to batch 8 needs the user's OK (D-072 style) |
@@ -24,7 +23,6 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `scoring.models.scorers_dir` | 'models/scorers-v1' | candidate | scorer warm-up | Claude (rule 19) | M5 spec §2.4; P-M5-3 (lands with D-173's tree change) |
 | `scoring.parallel_cards` | False | candidate | main-run scoring | Claude (rule 19) | M5 spec §3.5: true only if the §3.9 cross-card pass shows identical judge text on every pair |
 | `scoring.too_short.as_missing` | False | candidate | after P2 | user | D-080 item 4: true if P2 shows an empty hypothesis gets 0 significant errors |
-| `split.final_scheme` | '???' | **missing** | P8 freeze | user | D-114: P8 chooses 70_10_20 or 60_10_30; nothing reads it before |
 | `split.fold_map` | {'T20': [0, 1], 'T10': [2], 'V': [3], 'R': [4, 5, 6, 7, 8, 9]} | candidate | P0 | user | register #8 (candidate [Claude]); 10 folds, then the seeded permutation |
 | `split.n_folds` | 10 | candidate | P0 | user | register #8 (candidate [Claude]) |
 | `split_rule.power_grid.sd_case` | '???' | **missing** | ablation A20 only | user | UNUSED by the D-023 read since D-231 (exact lookup in spread at the realised n, no u grid); needed only if ablation A20 builds the D-153 u grid (vlsft.s1_grid). D-153 item 5 |
@@ -33,7 +31,7 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 
 ## Arm Bt
 
-21 value(s) not final.
+19 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
@@ -42,7 +40,6 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `generation.max_new_tokens` | 128 | candidate | P1 | user | guide §3 row 18 (>99% of impressions); D-093 cap-hit rule |
 | `lora.bias` | 'none' | candidate | P3 | user | guide §3 row 19 (framework default, stated); plan l.913-935 asserts it |
 | `optim.lr` | 0.0001 | candidate | P3 | P7 | D-057 default; P7 (the LR check) chooses it per arm; --lr overrides it per run |
-| `optim.max_grad_norm` | 1.0 | candidate | P3 | user | guide §3 row 12 (framework default, stated); one global norm over LoRA + merger |
 | `optim.name` | 'adamw_torch_fused' | candidate | P3 | user | D-074 says set optim explicitly; this is transformers 4.57.6's default at torch >= 2.8 (D-074 consequences) |
 | `prompt.image_only_user_text` | 'impression:' | candidate | P2 | user | D-081 as amended by D-116; P2 plumbing only (D-168); TA Q2 |
 | `scoring.green.fallback_trigger_hours` | 48 | candidate | after P2 timing | user | M5 spec §5 C1: projected main-run GREEN wall-clock on one card; our judgement; a fallback to batch 8 needs the user's OK (D-072 style) |
@@ -52,7 +49,6 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `scoring.models.scorers_dir` | 'models/scorers-v1' | candidate | scorer warm-up | Claude (rule 19) | M5 spec §2.4; P-M5-3 (lands with D-173's tree change) |
 | `scoring.parallel_cards` | False | candidate | main-run scoring | Claude (rule 19) | M5 spec §3.5: true only if the §3.9 cross-card pass shows identical judge text on every pair |
 | `scoring.too_short.as_missing` | False | candidate | after P2 | user | D-080 item 4: true if P2 shows an empty hypothesis gets 0 significant errors |
-| `split.final_scheme` | '???' | **missing** | P8 freeze | user | D-114: P8 chooses 70_10_20 or 60_10_30; nothing reads it before |
 | `split.fold_map` | {'T20': [0, 1], 'T10': [2], 'V': [3], 'R': [4, 5, 6, 7, 8, 9]} | candidate | P0 | user | register #8 (candidate [Claude]); 10 folds, then the seeded permutation |
 | `split.n_folds` | 10 | candidate | P0 | user | register #8 (candidate [Claude]) |
 | `split_rule.power_grid.sd_case` | '???' | **missing** | ablation A20 only | user | UNUSED by the D-023 read since D-231 (exact lookup in spread at the realised n, no u grid); needed only if ablation A20 builds the D-153 u grid (vlsft.s1_grid). D-153 item 5 |

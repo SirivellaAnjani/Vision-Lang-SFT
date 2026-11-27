@@ -43,6 +43,9 @@ ALLOW_EXACT=(
   readouts.json readouts.txt image_effect.csv
   # D-231 D-023 read (track m6): labels, power numbers and bootstrap replicates only.
   d023_result.json self_check.json d023_replicates.npz
+  # M5 scoring (track p2-scoring): numbers and settings only; judge texts, pair caches and
+  # RadGraph annotations (they hold report text) stay on the server.
+  refcheck.json results_header.json guards.json corpus.json
 )
 ALLOW_GLOBS=('scores*.jsonl' '*_summary.txt' 'p*_result.json')
 # Never pushed, whatever the lists above say: report text, images or per-case dataset tables

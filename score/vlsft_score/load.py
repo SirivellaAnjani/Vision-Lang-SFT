@@ -78,7 +78,7 @@ def check_same_case_sets(rows: Iterable[Mapping[str, Any]]) -> None:
 
 
 def final_scheme(cfg: Any) -> str | None:
-    """``split.final_scheme``, or None while it is ``???`` (pending until P8's freeze, D-114)."""
+    """``split.final_scheme``, or None while it is ``???`` (60_10_30 since D-196)."""
     try:
         value = cfg.get("split.final_scheme")
     except MissingValueError:

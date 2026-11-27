@@ -217,3 +217,14 @@ def test_same_arm_seed_case_in_two_files_raises(tmp_path: Path) -> None:  # S4 F
     b = two_case_file(tmp_path, "b.jsonl", run_id="pilot-gen-A1-copy")
     with pytest.raises(load.LoadError, match="across files"):
         load.load_generation_files([a, b])
+
+
+def test_repo_final_scheme_scores_like_pending() -> None:
+    """D-196 fixed 60/10/30: the allowed slices are those the pending value already allowed."""
+    import yaml
+
+    base = Path(__file__).resolve().parents[2] / "configs" / "base.yaml"
+    value = yaml.safe_load(base.read_text(encoding="utf-8"))["split"]["final_scheme"]["value"]
+    assert value == "60_10_30" and value in load.SCHEMES
+    for split in ("T", "R", "V"):
+        assert load.allowed_slices(split, value) == load.allowed_slices(split, None)
