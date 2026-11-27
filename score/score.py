@@ -375,6 +375,21 @@ def run_pairs(args: argparse.Namespace, cfg: Config, root: Path) -> Path:
     )
 
 
+def ratescore_zero(scored: list[str], optional: Any) -> tuple[list[bool] | None, str | None]:
+    """RaTEScore self-score 0 per reference (D-080 item 6), or (None, error) if it can't run.
+
+    RaTEScore is nice-to-have (D-079; B76 removes a failing one for every arm). Its failure
+    must not cost the RadGraph-XL numbers of the same check (P2 warm-up 2026-11-27: medspacy's
+    spaCy 3.7.5 / thinc 8.2.4 don't import under numpy 2.4.6).
+    """
+    filled = [t for t in scored if t]  # RaTEScore on empty text may fail (S4 F-13)
+    try:
+        rate = iter(optional("ratescore", filled, filled))
+        return [next(rate) == 0 if t else True for t in scored], None  # empty: no entity
+    except Exception as e:  # reported in refcheck.json, never silent
+        return None, f"{type(e).__name__}: {e}"[:300]
+
+
 def run_refcheck(args: argparse.Namespace, cfg: Config, root: Path) -> Path:
     from vlsft_score import radeval_run, radgraph_run
 
@@ -405,15 +420,15 @@ def run_refcheck(args: argparse.Namespace, cfg: Config, root: Path) -> Path:
         try:
             scored = [scored_text(t, "stripped") for t in texts]  # the primary form
             anns = radgraph_run.annotate(scored, scorer=radgraph_run.load(scorers_dir / "radgraph"))
-            filled = [t for t in scored if t]  # RaTEScore on empty text may fail (S4 F-13)
-            rate = iter(radeval_run.optional("ratescore", filled, filled))
-            zero = [next(rate) == 0 if t else True for t in scored]  # empty: no entity
+            zero, rate_error = ratescore_zero(scored, radeval_run.optional)
             models.check_unchanged(scorers_dir, before)
             report = modes.refcheck_report(texts, anns, zero)
             report["ratescore_note"] = (
                 "RaTEScore of each stripped reference against itself; 0 read as no entity "
                 "[inferred, check at the first refcheck]"
             )
+            if rate_error is not None:
+                report["ratescore_error"] = rate_error
             table.write_json(folder / "refcheck.json", report)
         finally:
             finalize_manifest(folder, cfg)
