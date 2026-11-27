@@ -555,6 +555,34 @@ def test_other_schedule_and_seed_are_not_mixed_in(tmp_path: Path) -> None:
     assert sorted(p.lr for p in pairs) == list(GRID)
 
 
+def test_no_image_f5_pass_never_counts_as_the_runs_f5_job(tmp_path: Path) -> None:
+    """D-056: a report-only ``--condition no_image`` F5 job on a selected run (done or still
+    running) is skipped by its run_meta flag; without the flag it would be a second F5 job."""
+    import shutil
+
+    c = curve(1.5, 1.4, 1.35, 1.3)
+    setup_three(tmp_path, dict.fromkeys(GRID, c))
+    before, _ = p7.find_runs(tmp_path / "runs", arm="Bt", sched="cosine", seed=9000, phase="pilot")
+    own = before[1].nll
+    extra = []
+    for i, status in enumerate((runs.DONE, runs.RUNNING)):
+        f = own.with_name(own.name.replace("-V-", "-V-noimg-").replace("abcdef", f"abcde{i}"))
+        shutil.copytree(own, f)
+        meta = json.loads((f / "run_meta.json").read_text("utf-8"))
+        _write_json(f / "run_meta.json", meta | {"run_id": f.name, "arm_own_condition": False})
+        runs.set_status(f, status)
+        extra.append(f)
+    after, _ = p7.find_runs(tmp_path / "runs", arm="Bt", sched="cosine", seed=9000, phase="pilot")
+    assert [p.nll.name for p in after] == [p.nll.name for p in before]
+    meta = json.loads((extra[0] / "run_meta.json").read_text("utf-8"))
+    _write_json(
+        extra[0] / "run_meta.json", {k: v for k, v in meta.items() if k != "arm_own_condition"}
+    )
+    shutil.rmtree(extra[1])
+    with pytest.raises(p7.P7Error, match="2 finished F5"):  # the flag is what keeps P7 working
+        p7.find_runs(tmp_path / "runs", arm="Bt", sched="cosine", seed=9000, phase="pilot")
+
+
 def test_running_f5_of_a_selected_run_refuses(tmp_path: Path) -> None:
     (tmp_path / "runs").mkdir()
     t = make_train(tmp_path, 1.0e-4, n=1)

@@ -9,6 +9,10 @@ the supervised tokens are exactly ``<impression><|im_end|>\\n`` (D-162).
 As a job (rule 27): ``python -m vlsft.nll --train-run <runs/ID> --slice V`` scores the base model
 (step 0: adapter off; A1's merger in fp32, D-093 P4b) and every ``checkpoint-*`` of a training run,
 and writes ``nll.csv`` (step, case_id, nll_sum, n_tokens) in its own job folder.
+
+``--condition no_image`` scores an A1 run with the X-ray withheld (D-056; D-220 item 4 (c)): the
+same ``no_image`` rows as ``vlsft.generate --condition no_image`` and P8 (D-116 prompt, D-145
+type (i)). Its run ID carries ``noimg`` and its manifest the condition; P7 ignores it (report-only).
 """
 
 from __future__ import annotations
@@ -25,11 +29,40 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from vlsft import manifest, runs
+from vlsft import manifest, runs, schema
 from vlsft import model as M
 
 REPO = Path(__file__).resolve().parents[2]
+CONDITIONS = ("real", "no_image")  # the F5 input conditions (D-056)
 log = logging.getLogger("nll")
+
+
+class InputCheckError(RuntimeError):
+    """A batch's image content doesn't match its row (image content without an image, or none)."""
+
+
+def own_condition(arm: str) -> str:
+    """The condition an arm trains and is selected on: A1 with its image, Bt without."""
+    return "real" if M.arm_has_image(arm) else "no_image"
+
+
+def resolve_condition(arm: str, condition: str | None) -> str:
+    cond = condition or own_condition(arm)
+    if cond not in CONDITIONS:
+        raise SystemExit(f"--condition {cond!r}: F5 supports {CONDITIONS}")
+    if cond == "real" and not M.arm_has_image(arm):
+        raise SystemExit(f"--condition real: arm {arm} has no image input (D-054)")
+    return cond
+
+
+def check_image_content(batch: Mapping[str, Any], n_images: int, image_pad_id: int) -> None:
+    """Every F5 batch: an image row carries pixels and image tokens, a no-image row neither."""
+    pixels = batch.get("pixel_values") is not None or batch.get("image_grid_thw") is not None
+    pads = bool((batch["input_ids"] == image_pad_id).any())
+    if n_images and not (pixels and pads):
+        raise InputCheckError(f"image row without pixels/image tokens ({pixels=}, {pads=})")
+    if not n_images and (pixels or pads):
+        raise InputCheckError(f"no-image row reached the model with ({pixels=}, {pads=})")
 
 
 def autocast(device: str, enabled: bool) -> Any:
@@ -53,12 +86,14 @@ def per_case_nll(
     import torch.nn.functional as F
 
     coll = M.collator(proc)
+    pad_id = proc.tokenizer.convert_tokens_to_ids(M.IMAGE_PAD)
     was_training = model.training
     model.eval()
     out = []
     try:
         for r in rows:
             batch = coll([M.RowDataset([r])[0]])
+            check_image_content(batch, len(r["images"]), pad_id)
             labels = batch.pop("labels").to(device)
             batch = {k: v.to(device) if hasattr(v, "to") else v for k, v in batch.items()}
             with torch.no_grad(), autocast(device, amp):
@@ -111,24 +146,37 @@ def nll_job(
     step0: bool = True,
     device: str = "cuda",
     dtype: Any = None,
+    condition: str | None = None,
 ) -> Path:
-    """One F5 job: per-case NLL at step 0 (base) and at each checkpoint, in its own folder."""
+    """One F5 job: per-case NLL at step 0 (base) and at each checkpoint, in its own folder.
+
+    ``condition`` defaults to the arm's own (unchanged behaviour); ``no_image`` on A1 withholds
+    the X-ray (D-056) and adds ``noimg`` to the run ID's variant."""
     import torch
 
     dtype = dtype or torch.bfloat16
     amp = True  # matches the Trainer's eval forward (bf16 autocast; generation_autocast_choice.md)
+    cond = resolve_condition(arm, condition)
+    own = cond == own_condition(arm)
+    base = slice_ if own else f"{slice_}-{schema.CONDITION_TO_VARIANT[cond]}"
     tag = train_meta.get("variant")
     run_id = runs.build_run_id(
         phase=train_meta["phase"],
         stage="nll",
         arm=arm,
         seed=seed,
-        variant=f"{slice_}-{tag}" if tag else slice_,
+        variant=f"{base}-{tag}" if tag else base,
         cfg6=cfg.cfg6(),
     )
     folder = runs.create_job_folder(root / "runs", run_id)
     handler = manifest.setup_job_logging(folder)
-    summary: dict[str, Any] = {"slice": slice_, "n_cases": len(cases), "autocast_bf16": amp}
+    summary: dict[str, Any] = {
+        "slice": slice_,
+        "n_cases": len(cases),
+        "autocast_bf16": amp,
+        "condition": cond,
+        "arm_own_condition": own,
+    }
     try:
         manifest.write_manifest(
             folder,
@@ -140,6 +188,7 @@ def nll_job(
             determinism="set_seed only (D-071)",
             parent_run=train_run.name,
             checkpoint="all" if not steps else ",".join(map(str, steps)),
+            extra_meta={"input_condition": cond, "arm_own_condition": own},
         )
         proc = M.load_processor(model_dir, cfg)
         ckpts = checkpoints(train_run)
@@ -159,12 +208,13 @@ def nll_job(
                     model.eval()
                 else:
                     model, _ = M.load_trained(model_dir, ckpt, cfg, dtype, device)
-                pairs = per_case_nll(model, proc, M.iter_rows(cases, arm), device, amp=amp)
+                pairs = per_case_nll(model, proc, M.iter_rows(cases, arm, cond), device, amp=amp)
                 for c, (x, tok) in zip(cases, pairs, strict=True):
                     w.writerow([step, c.uid, repr(x), tok])
                 fh.flush()
                 summary[f"loss_step{step}"] = token_loss(pairs)
-                msg = f"step {step}: token-averaged {slice_} loss {token_loss(pairs):.6f}"
+                label = slice_ if own else f"{slice_} {cond}"
+                msg = f"step {step}: token-averaged {label} loss {token_loss(pairs):.6f}"
                 log.info("%s (%.0f s)", msg, time.perf_counter() - t0)
                 print(msg, flush=True)
                 del model
@@ -189,12 +239,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--slice", default="V", choices=("V", "R", "T10", "T20"))
     p.add_argument("--steps", type=int, nargs="*", help="checkpoint steps (default: all + 0)")
     p.add_argument("--no-step0", action="store_true", help="skip the base-model reference")
+    p.add_argument(
+        "--condition",
+        default=None,
+        choices=CONDITIONS,
+        help="default: the arm's own (A1 real, Bt no_image); no_image on A1 = D-056 pass",
+    )
     p.add_argument("--out-file", type=Path, default=None, help="write the job folder path here")
     a = p.parse_args(argv)
     from vlsft.train import job_config, require_one_gpu
 
     require_one_gpu()
     cfg, root, arm, seed, train_meta = job_config(a.train_run)
+    resolve_condition(arm, a.condition)  # refuse before loading data
     cases, inputs = M.load_cases(cfg, root, [a.slice])
     folder = nll_job(
         cfg,
@@ -209,6 +266,7 @@ def main(argv: list[str] | None = None) -> int:
         inputs=inputs,
         steps=a.steps,
         step0=not a.no_step0,
+        condition=a.condition,
     )
     if a.out_file:
         a.out_file.write_text(str(folder) + "\n", encoding="utf-8")

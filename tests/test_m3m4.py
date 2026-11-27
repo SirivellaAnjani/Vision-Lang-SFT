@@ -46,6 +46,43 @@ def test_lr_tags_fit_the_run_id_rule() -> None:
     ]
 
 
+def test_nll_condition_defaults_to_the_arms_own_and_refuses_others() -> None:
+    assert nll.resolve_condition("A1", None) == "real"
+    assert nll.resolve_condition("Bt", None) == "no_image"
+    assert nll.resolve_condition("A1", "no_image") == "no_image"
+    for arm, cond in (("Bt", "real"), ("A1", "donor"), ("A1", "medoid")):
+        with pytest.raises(SystemExit):
+            nll.resolve_condition(arm, cond)
+
+
+def test_nll_input_check_catches_image_content_in_the_wrong_row() -> None:
+    np = pytest.importorskip("numpy")
+    pad = 7
+    with_img = {"input_ids": np.array([[1, pad, pad, 2]]), "pixel_values": np.zeros((4, 3))}
+    no_img = {"input_ids": np.array([[1, 2, 3]])}
+    nll.check_image_content(with_img, 1, pad)
+    nll.check_image_content(no_img, 0, pad)
+    for batch, n in ((with_img, 0), (no_img, 1), ({"input_ids": with_img["input_ids"]}, 0)):
+        with pytest.raises(nll.InputCheckError):
+            nll.check_image_content(batch, n, pad)
+
+
+def test_no_image_f5_run_ids_fit_at_their_longest() -> None:
+    from vlsft import runs
+
+    for lr in (5e-5, 1e-4, 2e-4, 4e-4):  # D-208 (c) grid; the constant run adds -const
+        for sl in ("V", "T20"):
+            rid = runs.build_run_id(
+                phase="pilot",
+                stage="nll",
+                arm="A1",
+                seed=9000,
+                variant=f"{sl}-{schema.CONDITION_TO_VARIANT['no_image']}-{lr_tag(lr)}-const",
+                cfg6="abcdef",
+            )
+            assert len(rid) <= 64 and "-noimg-" in rid
+
+
 def test_half_epoch_plan_on_the_frozen_r_slice() -> None:
     cfg = load_cfg("Bt")
     assert steps_plan(1911, cfg) == {"steps_per_epoch": 120, "save_steps": 60, "max_steps": 600}
@@ -504,6 +541,111 @@ def test_nll_job_and_job_config_read_a_training_run(tmp_path, hf_assets, cases):
     assert sorted({int(x.split(",")[0]) for x in lines[1:]}) == [0, 2, 4]
     assert len(lines) == 1 + 3 * 2
     assert out.name.startswith("pilot-nll-A1-s8000-V-tiny-")
+
+
+@pytest.mark.train_env
+def test_nll_no_image_condition_on_a1(tmp_path, hf_assets, cases, monkeypatch):
+    """D-056 F5 pass: no image reaches the model, the input equals Bt's and the generation
+    prompt (D-116), token counts match, the default job is unchanged, and the condition is
+    recorded in the run ID, run_meta.json and nll_summary.json."""
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    from vlsft import generate as G
+    from vlsft import runs
+    from vlsft.train import job_config
+
+    folder, _, _, _ = train_tiny(tmp_path, hf_assets, "A1", cases)
+    _cfg, root, arm, seed, meta = job_config(folder)
+    stamps = iter(f"20261127-1200{i:02d}" for i in range(10))
+    monkeypatch.setattr(runs, "utc_stamp", lambda _now=None: next(stamps))
+    model_dir = hf_assets(conftest.TINY)
+    kw = {
+        "arm": arm,
+        "seed": seed,
+        "train_meta": meta,
+        "train_run": folder,
+        "model_dir": model_dir,
+        "cases": cases[8:10],
+        "slice_": "V",
+        "inputs": {"synthetic": "0" * 64},
+        "device": "cpu",
+        "dtype": torch.float32,
+    }
+    default = nll.nll_job(tiny_cfg("A1"), root, **kw)
+    real = nll.nll_job(tiny_cfg("A1"), root, condition="real", **kw)
+    noimg = nll.nll_job(tiny_cfg("A1"), root, condition="no_image", **kw)
+
+    # the default job: same ID shape and bytes as an explicit "real" job
+    assert default.name.startswith("pilot-nll-A1-s8000-V-tiny-") and "noimg" not in default.name
+    assert (default / "nll.csv").read_bytes() == (real / "nll.csv").read_bytes()
+    # ... and its step-0 rows equal the pre-change call, per_case_nll(M.iter_rows(cases, arm))
+    proc = M.load_processor(model_dir, tiny_cfg("A1"))
+    base = M.load_model(model_dir, torch.float32, "cpu")
+    M.cast_merger_fp32(base)
+    old = nll.per_case_nll(base.eval(), proc, M.iter_rows(cases[8:10], "A1"), "cpu")
+    lines = (default / "nll.csv").read_text("utf-8").splitlines()[1:]
+    assert [ln for ln in lines if ln.startswith("0,")] == [
+        f"0,{c.uid},{x!r},{t}" for c, (x, t) in zip(cases[8:10], old, strict=True)
+    ]
+
+    # the no-image job: its own folder, condition recorded everywhere
+    assert noimg.name.startswith("pilot-nll-A1-s8000-V-noimg-tiny-")
+    rm = json.loads((noimg / "run_meta.json").read_text("utf-8"))
+    assert (rm["input_condition"], rm["arm_own_condition"]) == ("no_image", False)
+    sm = json.loads((noimg / "nll_summary.json").read_text("utf-8"))
+    assert (sm["condition"], sm["arm_own_condition"]) == ("no_image", False)
+    rd = json.loads((default / "run_meta.json").read_text("utf-8"))
+    assert (rd["input_condition"], rd["arm_own_condition"]) == ("real", True)
+
+    def rows(path):
+        return [ln.split(",") for ln in (path / "nll.csv").read_text("utf-8").splitlines()[1:]]
+
+    img_rows, no_rows = rows(default), rows(noimg)
+    assert [(r[0], r[1], r[3]) for r in img_rows] == [(r[0], r[1], r[3]) for r in no_rows]
+    assert any(a[2] != b[2] for a, b in zip(img_rows, no_rows, strict=True))  # image mattered
+
+    # no image token or pixel reaches the model under no_image
+    pad = proc.tokenizer.convert_tokens_to_ids(M.IMAGE_PAD)
+
+    class Spy:
+        training = False
+
+        def __init__(self):
+            self.seen = []
+
+        def eval(self):
+            return self
+
+        def train(self, _mode=True):
+            return self
+
+        def __call__(self, **b):
+            self.seen.append(b)
+            return SimpleNamespace(
+                logits=torch.zeros(1, b["input_ids"].shape[1], len(proc.tokenizer))
+            )
+
+    spy = Spy()
+    nll.per_case_nll(spy, proc, M.iter_rows(cases[8:10], "A1", "no_image"), "cpu", amp=False)
+    assert len(spy.seen) == 2
+    for b in spy.seen:
+        assert b.get("pixel_values") is None and b.get("image_grid_thw") is None
+        assert not bool((b["input_ids"] == pad).any())
+
+    # the same input as Bt's own rows and as the no-image generation prompt (D-116)
+    coll = M.collator(proc)
+    for c in cases[8:10]:
+        a1 = coll([M.RowDataset(M.make_rows([c], "A1", "no_image"))[0]])
+        bt = coll([M.RowDataset(M.make_rows([c], "Bt"))[0]])
+        assert torch.equal(a1["input_ids"], bt["input_ids"])
+        assert torch.equal(a1["labels"], bt["labels"])
+        row = M.make_rows([c], "A1", "no_image")[0]
+        enc = proc(
+            text=[G.render(proc, row)], images=None, return_tensors="pt", add_special_tokens=False
+        )
+        n = int((a1["labels"][0] == -100).sum())
+        assert torch.equal(a1["input_ids"][0, :n], enc["input_ids"][0])
 
 
 def test_launcher_reads_the_folder_from_the_out_file(tmp_path) -> None:

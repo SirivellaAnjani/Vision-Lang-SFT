@@ -47,6 +47,23 @@ def test_manifest_files_written(write_cfg, tmp_path: Path) -> None:
     assert "commit:" in (folder / "code.txt").read_text(encoding="utf-8")
 
 
+def test_extra_meta_lands_in_run_meta_and_never_replaces_a_key(write_cfg, tmp_path: Path) -> None:
+    import json
+
+    cfg = load_config(*write_cfg(minimal_base(), minimal_arm()), stage="pilot", pilot=True)
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    kw = {"repo": REPO, "run_seed": 9000, "inputs_sha256": {}, "determinism": "set_seed"}
+    name = "pilot-nll-A1-s9000-V-noimg-x-20261127-141502-aaaaaa"
+    folder = create_job_folder(runs, name)
+    write_manifest(folder, cfg, run_id=name, extra_meta={"input_condition": "no_image"}, **kw)
+    meta = json.loads((folder / "run_meta.json").read_text(encoding="utf-8"))
+    assert meta["input_condition"] == "no_image" and meta["run_id"] == name
+    other = create_job_folder(runs, name.replace("141502", "141503"))
+    with pytest.raises(ValueError, match="parent_run"):
+        write_manifest(other, cfg, run_id=other.name, extra_meta={"parent_run": "x"}, **kw)
+
+
 def test_no_secret_reaches_the_job_folder(
     write_cfg, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

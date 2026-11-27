@@ -120,8 +120,12 @@ def write_manifest(
     determinism: str,
     parent_run: str | None = None,
     checkpoint: str | None = None,
+    extra_meta: Mapping[str, Any] | None = None,
 ) -> None:
-    """Write the manifest files into a freshly created job folder, before any work."""
+    """Write the manifest files into a freshly created job folder, before any work.
+
+    ``extra_meta``: job-specific keys added to ``run_meta.json`` (e.g. F5's input condition);
+    they may not replace a standard key."""
     resolved = cfg.to_nested()
     (folder / "config.resolved.yaml").write_text(
         yaml.safe_dump(resolved, sort_keys=True, allow_unicode=True), encoding="utf-8"
@@ -146,6 +150,10 @@ def write_manifest(
         "timestamp_zone": TIMESTAMP_ZONE,
         "b75": dict.fromkeys(B75_SLOTS),
     }
+    clash = set(extra_meta or {}) & set(meta)
+    if clash:
+        raise ValueError(f"extra_meta may not replace run_meta keys {sorted(clash)}")
+    meta.update(extra_meta or {})
     (folder / "run_meta.json").write_text(
         json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )

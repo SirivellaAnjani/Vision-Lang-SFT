@@ -333,8 +333,11 @@ def _nll_jobs(
         folder = rm.parent
         if _stage(folder.name) != "nll" or folder.name in exclude:
             continue
-        parent = json.loads(rm.read_text(encoding="utf-8")).get("parent_run")
+        meta = json.loads(rm.read_text(encoding="utf-8"))
+        parent = meta.get("parent_run")
         if parent not in parents:  # another arm, schedule or seed: never blocks this check
+            continue
+        if not meta.get("arm_own_condition", True):  # a report-only no-image pass (D-056)
             continue
         status = runs.read_status(folder)
         if status != runs.DONE:
