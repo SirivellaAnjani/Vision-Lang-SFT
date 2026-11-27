@@ -1,19 +1,21 @@
-"""D-111 ceiling-hit read after a P7 stage (D-111 items 1-3, 7; D-112; spec M2 §2.8).
+"""D-111 ceiling-hit read after a P7 stage, report-only since D-218 (D-111 items 3, 7; D-112).
 
 An analysis job (rule 27; ``analysis/<ID>/`` with ``SOURCES``). It reads one P7 result
 (``analysis/<P7 ID>/p7_result.json``), takes its chosen LR, finds the finished seed-9000 and
 seed-8000 training runs at that LR with their F5 jobs (``vlsft.p7.find_runs``), and calls M2's
-rule through ``vlsft.stats.params.ceiling_check``: it fires iff, in both seeds, the lowest val
-loss is at the final checkpoint and the interval of L(e4) - L(e5) lies above 0.
+rule through ``vlsft.stats.params.ceiling_check``: the e5 condition holds iff, in both seeds,
+the lowest val loss is at the final checkpoint and the interval of L(e4) - L(e5) lies above 0.
+
+**D-218 (2026-11-27):** the epoch ceiling stays at 5; D-111 items 4-6 (raise to 8, re-runs,
+deadline fallback) are retired. This read only **reports** each seed's best-checkpoint position and
+whether the e5 condition held (D-111 items 3, 7); nothing acts on it. An 8-epoch run is ablation
+A22.
 
 Outcomes (``ceiling_result.json``, printed in a box):
-- ``fires`` / ``does_not_fire`` (exit 0). ``final`` is false while the P7 result was not final.
-- ``needs_seed8000_run``: D-112, no finished seed-8000 run at the chosen LR; prints the launcher
-  line for it (exit 2).
-
-D-111 item 6 (the projected-finish fallback) is not computed here (m6 plan v2, audit
-``research/m6_plan_audit.md``): the job prints its inputs, and the sum is done by hand only if
-the rule fires.
+- ``condition_held`` / ``condition_not_held`` (exit 0), report-only. ``final`` is false while the
+  P7 result was not final.
+- ``needs_seed8000_run``: no finished seed-8000 run at the chosen LR (D-112); prints the launcher
+  line for it (exit 2). The read needs both seeds.
 
     python -m vlsft.ceiling_read --p7 pilot-p7a1cos-20261126-101500
 """
@@ -25,7 +27,6 @@ import json
 import logging
 import sys
 from collections.abc import Mapping
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +40,7 @@ from vlsft.stats.params import ceiling_check
 
 REPO = Path(__file__).resolve().parents[2]
 log = logging.getLogger("ceiling_read")
-EXIT = {"fires": 0, "does_not_fire": 0, "needs_seed8000_run": 2}
+EXIT = {"condition_held": 0, "condition_not_held": 0, "needs_seed8000_run": 2}
 
 
 class CeilingReadError(RuntimeError):
@@ -82,26 +83,6 @@ def launch_line(arm: str, sched: str, seed: int, lr: float, root: Path) -> str:
     )
 
 
-def finish_inputs(pairs: Mapping[int, Any], cfg: Config) -> dict[str, Any]:
-    """D-111 item 6's inputs for the hand sum: time of read, deadline, allowance, s/step."""
-    out: dict[str, Any] = {
-        "time_of_read_utc": datetime.now(UTC).isoformat(timespec="seconds"),
-        "deadline_instant": cfg.get("lrcheck.deadline_instant"),
-        "non_gpu_allowance_days": cfg.get("lrcheck.non_gpu_allowance_days"),
-        "per_seed": {},
-    }
-    for seed, p in pairs.items():
-        summ = json.loads((p.train / "train_summary.json").read_text(encoding="utf-8"))
-        out["per_seed"][str(seed)] = {
-            "train_run": p.train.name,
-            "steps_per_epoch": p.meta["steps_per_epoch"],
-            "max_steps": p.meta["max_steps"],
-            "sec_per_step_median_after_3": summ.get("sec_per_step_median_after_3"),
-            "sec_per_step_wall": summ.get("sec_per_step_wall"),
-        }
-    return out
-
-
 def box(result: Mapping[str, Any]) -> str:
     lines = [
         f"D-111 ceiling read {result['arm']} {result['sched']} at LR {result['chosen_lr']:g}: "
@@ -122,9 +103,7 @@ def box(result: Mapping[str, Any]) -> str:
                 f"{result['ceiling_epoch']:g}) = {c['diff']:.4f} [{lo:.4f}, {hi:.4f}] "
                 f"{'> 0' if c['b'] else 'not > 0'}{'; (a) without (b)' if c['a_without_b'] else ''}"
             )
-        if result["outcome"] == "fires":
-            lines.append("  FIRES: raise the ceiling 5 -> 8 for every arm (D-111 item 4),")
-            lines.append("  unless the projected finish passes the deadline (item 6; hand sum).")
+        lines.append("  REPORT ONLY (D-218): the ceiling stays at 5; 8 epochs is ablation A22.")
     if not result["final"]:
         lines.append("  NOT FINAL: the P7 result it reads is not final (open lrcheck keys, D-094)")
     width = max(len(x) for x in lines)
@@ -218,7 +197,8 @@ def ceiling_job(
                 case_ids=uids,
             )
             result |= {
-                "outcome": "fires" if res.fires else "does_not_fire",
+                "outcome": "condition_held" if res.fires else "condition_not_held",
+                "report_only": "D-218",
                 "ceiling_epoch": ceiling_epoch,
                 "comparator_epoch": ceiling_epoch - 1.0,
                 "n_val_cases": len(uids),
@@ -236,7 +216,6 @@ def ceiling_job(
                     }
                     for s, c in res.per_seed.items()
                 },
-                "item6_inputs": finish_inputs(found, cfg),
             }
         (folder / "ceiling_result.json").write_text(
             json.dumps(result, indent=2, default=str) + "\n", encoding="utf-8"

@@ -139,9 +139,9 @@ p9_gates:
   cap_hit_rate: {value: 0.01, status: decided, decision: D-093, source: "D-093 cap-hit row: more than 1% of outputs at max_new_tokens -> inspect each hit first", proposed_by: ours, decides: user, needed_by: P9 (read at P8)}
 
 lrcheck:
-  ceiling_hit_deadline: {value: "2026-12-18", status: decided, decision: D-115, source: "D-115", proposed_by: ours, decides: user, needed_by: P7}
-  deadline_instant: {value: "2026-12-18T23:59:59-05:00", status: decided, decision: D-158, source: "D-158 (amends D-115's clock note)", proposed_by: Claude, decides: user, needed_by: P7}
-  non_gpu_allowance_days: {value: 3, status: decided, decision: D-115, source: "D-115", proposed_by: ours, decides: user, needed_by: P7}
+  ceiling_hit_deadline: {value: "2026-12-18", status: decided, decision: D-115, source: "UNUSED since D-218 (D-111 items 4-6 retired; kept for the record). D-115", proposed_by: ours, decides: user, needed_by: P7}
+  deadline_instant: {value: "2026-12-18T23:59:59-05:00", status: decided, decision: D-158, source: "UNUSED since D-218 (D-111 items 4-6 retired; kept for the record). D-158 (amends D-115's clock note)", proposed_by: Claude, decides: user, needed_by: P7}
+  non_gpu_allowance_days: {value: 3, status: decided, decision: D-115, source: "UNUSED since D-218 (D-111 items 4-6 retired; kept for the record). D-115", proposed_by: ours, decides: user, needed_by: P7}
   grid: {value: [5.0e-5, 1.0e-4, 2.0e-4], status: decided, decision: D-057, source: "D-057; guide §4 (M2 spec §3)", proposed_by: ours, decides: user, needed_by: P7}
   default_lr: {value: 1.0e-4, status: decided, decision: D-057, source: "D-057", proposed_by: ours, decides: user, needed_by: P7}
   edge_values: {value: {above: 4.0e-4, below: 2.5e-5}, status: decided, decision: D-057, source: "guide §4 item 7, by reference (D-057; D-163 item 1)", proposed_by: ours, decides: user, needed_by: P7}

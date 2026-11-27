@@ -1,4 +1,4 @@
-"""D-111 ceiling-hit read job (track m6): fires / doesn't fire on synthetic P7 runs, D-112's
+"""D-111 ceiling-hit read job, report-only since D-218 (track m6): held / not held on synthetic
 missing seed-8000 run, and the refusals. Light (no torch); fixtures from ``test_p7_glue``."""
 
 from __future__ import annotations
@@ -46,26 +46,26 @@ def job(root: Path, pid: str) -> tuple[Path, dict[str, Any]]:
     return ceiling_read.ceiling_job(load_cfg("Bt"), root, p7_id=pid, split=split, split_sha="x")
 
 
-def test_fires_when_both_seeds_still_fall_at_the_final_checkpoint(tmp_path: Path) -> None:
+def test_condition_held_when_both_seeds_still_fall_at_the_final_checkpoint(tmp_path: Path) -> None:
     pid = p7_result(tmp_path)
     setup(tmp_path, {9000: FALLING, 8000: FALLING})
     folder, res = job(tmp_path, pid)
-    assert res["outcome"] == "fires"
+    assert res["outcome"] == "condition_held" and res["report_only"] == "D-218"
     assert res["ceiling_epoch"] == 2.0 and res["comparator_epoch"] == 1.0
     assert all(c["a"] and c["b"] for c in res["per_seed"].values())
     assert set(res["per_seed"]) == {"9000", "8000"}
-    assert "item6_inputs" in res and res["item6_inputs"]["deadline_instant"]
+    assert "item6_inputs" not in res and "REPORT ONLY (D-218)" in ceiling_read.box(res)
     assert runs.read_status(folder) == runs.DONE
     assert pid in (folder / "SOURCES").read_text(encoding="utf-8")
     on_disk = json.loads((folder / "ceiling_result.json").read_text(encoding="utf-8"))
-    assert on_disk["outcome"] == "fires"
+    assert on_disk["outcome"] == "condition_held"
 
 
 def test_one_seed_turning_up_means_no_fire(tmp_path: Path) -> None:
     pid = p7_result(tmp_path)
     setup(tmp_path, {9000: FALLING, 8000: TURNING})
     _, res = job(tmp_path, pid)
-    assert res["outcome"] == "does_not_fire"
+    assert res["outcome"] == "condition_not_held"
     assert res["per_seed"]["8000"]["best_epoch"] == 1.5 and not res["per_seed"]["8000"]["a"]
 
 
