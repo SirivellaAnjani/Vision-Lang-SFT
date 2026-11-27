@@ -84,4 +84,23 @@ class RadEvalScorers:
             "green_seconds": self.green_seconds,
             "green_pairs_judged": self.green_pairs,
             "green_seconds_per_pair": per_pair,
+            **peak_gpu_memory(),
         }
+
+
+def peak_gpu_memory() -> dict[str, float | None]:
+    """This process's peak GPU memory on its card, in GiB (report-only; P2 sizing).
+
+    Reads torch's own counters, so it covers every scorer this job loaded (GREEN dominates);
+    other processes on the card are not counted. None when torch never touched CUDA.
+    """
+    import sys
+
+    torch = sys.modules.get("torch")  # never import torch just to report
+    if torch is None or not torch.cuda.is_available() or not torch.cuda.is_initialized():
+        return {"gpu_peak_allocated_gib": None, "gpu_peak_reserved_gib": None}
+    gib = 1024**3
+    return {
+        "gpu_peak_allocated_gib": torch.cuda.max_memory_allocated() / gib,
+        "gpu_peak_reserved_gib": torch.cuda.max_memory_reserved() / gib,
+    }

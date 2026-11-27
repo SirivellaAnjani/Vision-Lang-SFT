@@ -1,0 +1,388 @@
+"""P2 as one job (CLAUDE.md rule 12): shell tests -> offline check -> scoring chain -> report.
+
+P2 is the pilot's end-to-end scoring check (guide P2 row; D-093: one row per case x arm x
+metric, a parse failure is missing, never 0, the error table saved). Each scoring pass is still
+its own ``score/score.py gen`` job and folder (rule 27); this driver only chains them, stops at
+the first failure, and writes one report ``analysis/<ID>/p2_summary.txt`` plus
+``p2_result.json`` (both pushed with ``scripts/push_results.sh``, as are the score folders).
+
+1. **Shell tests** (M5 spec §6, T-RE-1..4, 7, 8): ``pytest tests/score -m radeval`` in envs/score
+   with ``VLSFT_REQUIRE_SCORERS=1``, offline, reading ``models/scorers-v1``. A failure stops P2.
+2. **Offline check** (T-RE-5): with the network off (a dead local proxy), RadEval imports and
+   every must-have scorer plus GREEN loads from the scorer folders, which stay unchanged.
+   Reported, not a stop: the scoring jobs run offline anyway (``HF_HUB_OFFLINE=1``).
+3. **Scoring chain:** one ``gen`` job per generation run, in the order given, each reading every
+   earlier job's pair cache (``--cache-from``; spec §3.5), all on one card (``parallel_cards``
+   false). A failed job stops the chain.
+4. **Report:** GREEN seconds per judged pair, judged pairs per case, each job's wall time and
+   fixed overhead, peak GPU memory, GREEN section statuses, rows per job.
+
+    python -m vlsft.p2 --select pilot-gen-A1-s9000-base-p1- pilot-gen-Bt-s9000-lr2e-4-m --gpu 0
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from vlsft import manifest, runs
+from vlsft.config import Config, load_config
+
+REPO = Path(__file__).resolve().parents[2]
+log = logging.getLogger("p2")
+SCORE_ENV = "/opt/dlproject/envs/score"  # D-173 (code/CLAUDE.md)
+STANZA_DIR = "/opt/dlproject/cache/stanza"  # Stanza's models for T-RE-1's temporal metric
+CKPT_RE = re.compile(r"-m(\d+)-\d{8}-\d{6}-")  # monitor generation runs: ...-m<step>-<stamp>-
+
+
+class P2Error(RuntimeError):
+    """A P2 stage failed or its inputs are not clean."""
+
+
+def say(msg: str) -> None:
+    print(f"=== {time.strftime('%H:%M:%S')} {msg}", flush=True)
+    log.info(msg)
+
+
+def select_runs(runs_dir: Path, prefixes: Sequence[str]) -> list[str]:
+    """Done generation runs per prefix, in prefix order; within one prefix by checkpoint step.
+
+    Every prefix must match at least one ``done`` run; a run matched twice is refused.
+    """
+    chosen: list[str] = []
+    for prefix in prefixes:
+        if not prefix.startswith("pilot-gen-"):
+            raise P2Error(f"{prefix!r} is not a generation-run prefix (pilot-gen-...)")
+        found = sorted(
+            p.name
+            for p in runs_dir.iterdir()
+            if p.is_dir()
+            and p.name.startswith(prefix)
+            and (p / "STATUS").is_file()
+            and runs.read_status(p) == runs.DONE
+            and (p / "generations.jsonl").is_file()
+        )
+        if not found:
+            raise P2Error(f"no done generation run starts with {prefix!r}")
+        found.sort(key=lambda n: (int(m.group(1)) if (m := CKPT_RE.search(n)) else -1, n))
+        dup = sorted(set(found) & set(chosen))
+        if dup:
+            raise P2Error(f"run(s) matched by two prefixes: {dup}")
+        chosen += found
+    return chosen
+
+
+def score_env(root: Path, gpu: str) -> dict[str, str]:
+    """Environment for every envs/score process: local env, scorer folders, one card."""
+    scorers = root / "models" / "scorers-v1"
+    return {
+        **os.environ,
+        "UV_PROJECT_ENVIRONMENT": SCORE_ENV,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "CUDA_VISIBLE_DEVICES": gpu,
+        "STANZA_RESOURCES_DIR": STANZA_DIR,
+        "VLSFT_REQUIRE_SCORERS": "1",
+        "VLSFT_GREEN_DIR": str(root / "models" / "GREEN-RadLlama2-7b-832389d5"),
+        "VLSFT_SCORERS_DIR": str(scorers),
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "HF_HUB_CACHE": str(scorers / "hf"),
+        "NLTK_DATA": str(scorers / "nltk"),
+    }
+
+
+UV_SCORE = ["uv", "run", "--locked", "--project", str(REPO / "score")]
+
+
+def score_cmd(gen_id: str, cache_from: Sequence[str], out_file: Path, gpu: str) -> list[str]:
+    """One scoring job; ``--cache-from`` names every earlier score job of this chain.
+
+    ``--device cuda:<gpu>`` because score.py sets ``CUDA_VISIBLE_DEVICES`` from it.
+    """
+    cmd = [*UV_SCORE, "python", str(REPO / "score" / "score.py"), "--stage", "pilot", "--pilot"]
+    cmd += ["--device", f"cuda:{gpu}", "--out-file", str(out_file), "gen", "--runs", gen_id]
+    if cache_from:
+        cmd += ["--cache-from", *cache_from]
+    return cmd
+
+
+OFFLINE_CHECK = """
+import os,sys
+from pathlib import Path
+sys.path[:0]=[{repo!r}+'/score',{repo!r}+'/src']
+from vlsft_score import models
+S=Path({scorers!r});G=Path({green!r})
+os.environ.update(models.offline_env(S,network_off=True))
+b=models.snapshot(S);bg=models.snapshot(G)
+import radeval
+from vlsft_score import radgraph_run,chexbert_run,radeval_run,green_run
+r=['No pleural effusion.'];h=['No effusion.']
+print('radgraph-xl',radgraph_run.score(r,h,model_cache_dir=S/'radgraph')[0]['radgraph_partial'])
+print('chexbert',chexbert_run.labels(r,scorer=chexbert_run.load(hf_cache=S/'hf'))[0])
+print('rouge+bertscore',radeval_run.rouge_bertscore(radeval_run.load_rouge_bertscore(),r,h)[0])
+green_run.load_scorer(G,output_dir=Path('.'),batch_size=1)
+print('GREEN loaded')
+models.check_unchanged(S,b);models.check_unchanged(G,bg)
+print('T-RE-5 OK: offline with the network off; scorer folders unchanged')
+"""
+
+
+def status_counts(rows: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, int]]:
+    """Counts of every ``*_status`` column's values (GREEN sections: ok / no_errors / failure)."""
+    out: dict[str, Counter[str]] = {}
+    for r in rows:
+        for k, v in r.items():
+            if k.endswith("_status"):
+                out.setdefault(k, Counter())[str(v)] += 1
+    return {k: dict(sorted(c.items())) for k, c in sorted(out.items())}
+
+
+def job_summary(folder: Path, wall: float, gen_id: str) -> dict[str, Any]:
+    """The numbers P2 reports for one scoring job, read from its own output files."""
+    header = json.loads((folder / "results_header.json").read_text("utf-8"))
+    timing = header.get("timing", {})
+    rows = [json.loads(x) for x in (folder / "scores.jsonl").read_text("utf-8").splitlines() if x]
+    cases = len({(r.get("run_id"), r.get("case_id")) for r in rows})
+    guards = json.loads((folder / "guards.json").read_text("utf-8"))
+    pairs = timing.get("green_pairs_judged") or 0
+    green_s = timing.get("green_seconds") or 0.0
+    return {
+        "score_run": folder.name,
+        "gen_run": gen_id,
+        "cases": cases,
+        "rows": len(rows),
+        "wall_seconds": round(wall, 1),
+        "green_seconds": round(green_s, 1),
+        "green_pairs_judged": pairs,
+        "green_seconds_per_pair": timing.get("green_seconds_per_pair"),
+        "judged_pairs_per_case": (pairs / cases) if cases else None,
+        "wall_seconds_per_case": (wall / cases) if cases else None,
+        "non_green_seconds": round(wall - green_s, 1),
+        "gpu_peak_allocated_gib": timing.get("gpu_peak_allocated_gib"),
+        "gpu_peak_reserved_gib": timing.get("gpu_peak_reserved_gib"),
+        "status_counts": status_counts(rows),
+        "cache_stats": guards.get("cache_stats"),
+        "removed_metrics": guards.get("removed_metrics"),
+    }
+
+
+def totals(jobs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    pairs = sum(j["green_pairs_judged"] for j in jobs)
+    green = sum(j["green_seconds"] for j in jobs)
+    cases = sum(j["cases"] for j in jobs)
+    wall = sum(j["wall_seconds"] for j in jobs)
+    peaks = [j["gpu_peak_reserved_gib"] for j in jobs if j["gpu_peak_reserved_gib"] is not None]
+    peaks_a = [j["gpu_peak_allocated_gib"] for j in jobs if j["gpu_peak_allocated_gib"] is not None]
+    return {
+        "jobs": len(jobs),
+        "cases": cases,
+        "green_pairs_judged": pairs,
+        "green_seconds": round(green, 1),
+        "green_seconds_per_pair": (green / pairs) if pairs else None,
+        "judged_pairs_per_case": (pairs / cases) if cases else None,
+        "wall_seconds": round(wall, 1),
+        "wall_seconds_per_case": (wall / cases) if cases else None,
+        "mean_non_green_seconds_per_job": ((wall - green) / len(jobs)) if jobs else None,
+        "gpu_peak_reserved_gib_max": max(peaks) if peaks else None,
+        "gpu_peak_allocated_gib_max": max(peaks_a) if peaks_a else None,
+    }
+
+
+def _f(x: Any, nd: int = 2) -> str:
+    return "n/a" if x is None else f"{x:.{nd}f}"
+
+
+def report(rec: Mapping[str, Any]) -> str:
+    lines = ["# P2 report (end-to-end scoring)", ""]
+    lines.append(f"- shell tests: {rec.get('shell_tests', 'not run')}")
+    lines.append(f"- offline check (T-RE-5): {rec.get('offline_check', 'not run')}")
+    t = rec.get("totals")
+    if t:
+        lines += [
+            "",
+            "## GREEN timing and memory (the P2 numbers)",
+            f"- GREEN seconds per judged pair: **{_f(t['green_seconds_per_pair'])}** "
+            f"({t['green_pairs_judged']} pairs judged, {_f(t['green_seconds'], 1)} s)",
+            f"- judged pairs per case: {_f(t['judged_pairs_per_case'])} "
+            "(2 forms; cache hits and stripped == raw pairs lower it)",
+            f"- wall seconds per case, all scorers and overheads: {_f(t['wall_seconds_per_case'])}",
+            f"- mean non-GREEN seconds per job (load, hash checks, other scorers): "
+            f"{_f(t['mean_non_green_seconds_per_job'], 1)}",
+            f"- peak GPU memory of one scoring process: reserved "
+            f"{_f(t['gpu_peak_reserved_gib_max'])} GiB, allocated "
+            f"{_f(t['gpu_peak_allocated_gib_max'])} GiB",
+            f"- {t['jobs']} jobs, {t['cases']} cases, wall {_f(t['wall_seconds'] / 3600, 2)} h",
+        ]
+    jobs = rec.get("jobs", [])
+    if jobs:
+        lines += [
+            "",
+            "## Per job",
+            "| gen run | cases | rows | wall s | GREEN s/pair | pairs/case | peak GiB | statuses |",
+            "|---|---|---|---|---|---|---|---|",
+        ]
+        for j in jobs:
+            st = "; ".join(
+                f"{k}: {', '.join(f'{v}={n}' for v, n in c.items())}"
+                for k, c in j["status_counts"].items()
+            )
+            lines.append(
+                f"| `{j['gen_run']}` | {j['cases']} | {j['rows']} | {_f(j['wall_seconds'], 0)} | "
+                f"{_f(j['green_seconds_per_pair'])} | {_f(j['judged_pairs_per_case'])} | "
+                f"{_f(j['gpu_peak_reserved_gib'])} | {st} |"
+            )
+    if "error" in rec:
+        lines += ["", f"**STOPPED:** {rec['error']}"]
+        lines.append(
+            "Score jobs finished before the stop are kept and pushed; a new P2 can read their "
+            "caches. Re-run the rest with `--select` for the remaining runs."
+        )
+    return "\n".join(lines) + "\n"
+
+
+def run_logged(
+    cmd: Sequence[str], env: Mapping[str, str], log_file: Path, cwd: Path
+) -> tuple[int, float]:
+    """Run one step, its output both on screen and in ``log_file``; return (exit, seconds)."""
+    say(f"run: {' '.join(cmd[:12])}{' ...' if len(cmd) > 12 else ''}")
+    start = time.perf_counter()
+    with log_file.open("a", encoding="utf-8") as fh:
+        proc = subprocess.Popen(
+            list(cmd), cwd=cwd, env=dict(env), stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        )
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            line = raw.decode("utf-8", errors="replace")
+            sys.stdout.write(line)
+            fh.write(line)
+        rc = proc.wait()
+    return rc, time.perf_counter() - start
+
+
+def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
+    runs.pin_code(REPO)  # every stage runs the same commit
+    gen_ids = select_runs(root / "runs", a.select)
+    aid = runs.build_analysis_id(phase="pilot", what="p2")
+    folder = runs.create_job_folder(root / "analysis", aid)
+    handler = manifest.setup_job_logging(folder)
+    work = folder / "work"  # T-RE-3 writes GREEN files to its working folder; never pushed
+    work.mkdir()
+    rec: dict[str, Any] = {"select": list(a.select), "gen_runs": gen_ids, "gpu": a.gpu}
+    env = score_env(root, a.gpu)
+    code = 1
+    try:
+        manifest.write_manifest(
+            folder,
+            cfg,
+            run_id=aid,
+            repo=REPO,
+            run_seed=None,
+            inputs_sha256={},
+            determinism="driver only",
+        )
+        say(f"P2: {len(gen_ids)} generation runs: {gen_ids}")
+        if a.skip_tests:
+            rec["shell_tests"] = "skipped (--skip-tests)"
+        else:
+            tests = [*UV_SCORE, "pytest", "-p", "no:cacheprovider", "-m", "radeval", "-q", "-rA"]
+            rc, secs = run_logged(
+                [*tests, str(REPO / "tests" / "score")], env, folder / "shell_tests.log", work
+            )
+            rec["shell_tests"] = f"exit {rc} in {secs:.0f} s (log: shell_tests.log)"
+            if rc:
+                raise P2Error(f"shell tests failed (exit {rc}); see shell_tests.log")
+        check = OFFLINE_CHECK.format(
+            repo=str(REPO),
+            scorers=env["VLSFT_SCORERS_DIR"],
+            green=env["VLSFT_GREEN_DIR"],
+        )
+        rc, secs = run_logged(
+            [*UV_SCORE, "python", "-c", check], env, folder / "offline_check.log", work
+        )
+        rec["offline_check"] = (
+            f"{'passed' if rc == 0 else f'FAILED (exit {rc})'} in {secs:.0f} s "
+            "(log: offline_check.log)"
+        )
+        done: list[str] = []
+        rec["jobs"] = []
+        for gen_id in gen_ids:
+            fd, tmp = tempfile.mkstemp(prefix="p2-score-", suffix=".txt")
+            os.close(fd)
+            rc, secs = run_logged(
+                score_cmd(gen_id, done, Path(tmp), a.gpu), env, folder / "scoring.log", REPO
+            )
+            out = Path(tmp).read_text("utf-8").strip()
+            Path(tmp).unlink(missing_ok=True)
+            if rc or not out:
+                raise P2Error(f"scoring {gen_id} failed (exit {rc}); see scoring.log")
+            job = Path(out)
+            done.append(job.name)
+            rec["jobs"].append(job_summary(job, secs, gen_id))
+            rec["totals"] = totals(rec["jobs"])
+            j = rec["jobs"][-1]
+            say(
+                f"scored {gen_id}: {j['cases']} cases, GREEN "
+                f"{_f(j['green_seconds_per_pair'])} s/pair, wall {j['wall_seconds']:.0f} s"
+            )
+        rec["score_runs"] = done
+        code = 0
+    except Exception as e:
+        rec["error"] = f"{type(e).__name__}: {e}"
+        say(f"P2 STOPPED: {rec['error']}")
+    finally:
+        rec.setdefault("score_runs", [j["score_run"] for j in rec.get("jobs", [])])
+        runs.write_sources(folder, [*gen_ids, *rec["score_runs"]])
+        (folder / "p2_summary.txt").write_text(report(rec), encoding="utf-8")
+        (folder / "p2_result.json").write_text(
+            json.dumps(rec, indent=2, default=str) + "\n", "utf-8"
+        )
+        runs.set_status(folder, runs.DONE if code == 0 else f"failed: {rec.get('error', '')[:300]}")
+        manifest.finalize_manifest(folder, cfg)
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+    if not a.no_push:
+        push = REPO / "scripts" / "push_results.sh"
+        for rid in [*rec["score_runs"], aid]:
+            if subprocess.run(["bash", str(push), rid]).returncode:
+                say(f"push of {rid} failed: push it alone with bash scripts/push_results.sh {rid}")
+    print(report(rec), flush=True)
+    print(f"P2 {'done' if code == 0 else 'STOPPED'}: analysis/{aid}", flush=True)
+    return code
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="python -m vlsft.p2", description=__doc__.splitlines()[0])
+    p.add_argument(
+        "--select",
+        nargs="+",
+        required=True,
+        help="generation-run ID prefixes, scored in this order (by checkpoint within a prefix)",
+    )
+    p.add_argument("--gpu", default="0", help="the one card every scoring process uses")
+    p.add_argument("--skip-tests", action="store_true", help="skip the shell tests (re-runs)")
+    p.add_argument("--no-push", action="store_true")
+    p.add_argument("--server-root", type=Path, default=None)
+    a = p.parse_args(argv)
+    cfg = load_config(
+        REPO / "configs" / "base.yaml",
+        REPO / "configs" / "arms" / "Bt.yaml",
+        stage="pilot",
+        pilot=True,
+    )
+    root = a.server_root or Path(cfg.get("paths.server_root"))
+    return p2_job(cfg, root, a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

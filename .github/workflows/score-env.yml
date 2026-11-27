@@ -1,0 +1,102 @@
+# CI job `score-env` (M5 spec §2.1 / proposal P-M5-4; track p2-scoring, the user 2026-11-27:
+# "Yes, go + CI job"). Builds envs/score from score/uv.lock on a throwaway runner and runs the
+# core scoring tests inside it, so a broken lock or an import problem shows up here, not on the
+# server. It does NOT replace the server build: CI machines can't hand an environment to the
+# container, and GREEN needs the A100.
+# The scorer warm-up (score/warmup.py, ~5 GB of scorer models) runs only on a manual dispatch
+# with `warmup: true` (DLProject rule 3: multi-GB model downloads need the user's go-ahead).
+name: score-env
+
+on:
+  push:
+    paths:
+      - "score/**"
+      - "tests/score/**"
+      - "src/vlsft/**"
+      - "configs/**"
+      - ".github/workflows/score-env.yml"
+  workflow_dispatch:
+    inputs:
+      warmup:
+        description: "Also run the CPU scorer warm-up (downloads ~5 GB of scorer models)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: score-env-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  score-env:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      UV_PROJECT_ENVIRONMENT: /opt/dlproject/envs/score  # the server's path (D-173)
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Disk space at start
+        run: df -h /
+
+      # The torch 2.9.1 + CUDA wheels (~4.3 GB) and the env (~7 GB) need room; the runner's
+      # preinstalled Android SDK, .NET and GHC are not used by this job.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h /
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: false  # a ~4 GB cache would cost more than it saves
+
+      - name: Local folders as on the server (/opt/dlproject)
+        run: |
+          sudo mkdir -p /opt/dlproject
+          sudo chown "$(id -u):$(id -g)" /opt/dlproject
+
+      - name: Build envs/score from the lock
+        run: uv sync --locked --project score
+
+      - name: Versions and the RadEval pin
+        run: |
+          uv run --locked --project score python - <<'EOF'
+          import json, sys, torch, yaml
+          from importlib.metadata import version as V, distribution as D
+          print(sys.version.split()[0], torch.__version__, torch.version.cuda,
+                V("transformers"), V("tokenizers"), V("radeval"))
+          commit = json.loads(D("radeval").read_text("direct_url.json"))["vcs_info"]["commit_id"]
+          cfg = yaml.safe_load(open("configs/base.yaml", encoding="utf-8"))
+          want = cfg["scoring"]["radeval"]["commit"]["value"]
+          print("radeval commit", commit)
+          sys.exit(0 if commit == want else f"RadEval {commit} != scoring.radeval.commit {want}")
+          EOF
+
+      - name: import radeval (fetches NLTK punkt_tab)
+        env:
+          NLTK_DATA: /opt/dlproject/staging/scorers-v1/nltk
+        run: |
+          mkdir -p "$NLTK_DATA"
+          uv run --locked --project score python -c "import radeval; print('import radeval OK')"
+
+      - name: Core scoring tests inside envs/score
+        run: uv run --locked --project score pytest -p no:cacheprovider -m "not radeval" tests/score
+
+      - name: Scorer warm-up on CPU (manual dispatch with warmup=true only)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.warmup }}
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_HUB_CACHE: /opt/dlproject/staging/scorers-v1/hf
+          NLTK_DATA: /opt/dlproject/staging/scorers-v1/nltk
+          STANZA_RESOURCES_DIR: /opt/dlproject/cache/stanza
+          XDG_CACHE_HOME: /opt/dlproject/cache/xdg
+        run: >-
+          uv run --locked --project score python score/warmup.py --repo "$GITHUB_WORKSPACE"
+          --staging /opt/dlproject/staging/scorers-v1 --report "$RUNNER_TEMP/warmup_report.json"
+
+      - name: Disk space at end
+        if: always()
+        run: df -h /
