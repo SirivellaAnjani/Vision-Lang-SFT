@@ -9,6 +9,7 @@ from conftest import leaf, minimal_arm, minimal_base
 from vlsft.config import MissingValueError, load_config
 from vlsft.seeds import USE_INDEX, SeedError
 from vlsft.stats import params
+from vlsft.stats.errors import StatsError
 
 N = 120
 TOK = np.random.default_rng(3).integers(5, 30, N)
@@ -39,6 +40,8 @@ def _base():
         "no_learning_epoch": leaf(1),
         "step_down_flag": leaf("rising_ma"),
         "step_down_max": leaf(2),
+        # Ask 2 (D-201-D-205): the rules the code implements
+        **{k.split(".")[1]: leaf(v) for k, v in params.IMPLEMENTED_GAP_RULES.items()},
     }
     base["ceiling_hit"] = {
         "resamples": leaf(2000),
@@ -147,3 +150,13 @@ def test_shadow_wrapper_waits_on_p2_and_g7(cfg):
             group_ids=np.arange(N),
             case_ids=np.arange(N),
         )
+
+
+def test_gap_rules_must_be_the_implemented_ones(cfg, write_cfg):
+    """Ask 2: a gap key naming another rule than the code applies refuses (D-201-D-205)."""
+    params.check_gap_rules(cfg)
+    base = _base()
+    base["lrcheck"]["single_survivor"] = leaf("take_and_extend")
+    other = load_config(*write_cfg(base, minimal_arm()), stage="pilot", pilot=True)
+    with pytest.raises(StatsError, match="implements"):
+        params.check_gap_rules(other)

@@ -159,7 +159,9 @@ FLAG_KW = {
     "window_after_warmup": True,
     "clip_share": 0.5,
     "spike_sd": 3.2,
-    "spike_window": 20,
+    "spike_window": 50,
+    "spike_min_deviations": 2,
+    "spike_max_gap": 9,
 }
 
 
@@ -202,19 +204,88 @@ def test_strict_rise_ignores_flat_logged_losses() -> None:
 
 def test_nan_clip_and_spike_flags() -> None:
     losses = [2.0 + 0.01 * ((i * 7) % 3) for i in range(60)]
-    losses[50] = 9.0  # a spike
+    losses[50] = 9.0  # one deviation: printed, but not a spike event (D-207)
     norms = [2.0] * 40 + [0.5] * 20  # 40/60 clipped
-    flags, d = p7.flags_from_log(_recs(losses, norms), warmup_steps=5, max_grad_norm=1.0, **FLAG_KW)
-    assert {"clip_gt_50", "spike"} <= flags and "nan_inf" not in flags
-    assert d["spike_steps"] == [51] and d["clipped_share"] == pytest.approx(40 / 60)
+    kw = {**FLAG_KW, "spike_window": 20}
+    flags, d = p7.flags_from_log(_recs(losses, norms), warmup_steps=5, max_grad_norm=1.0, **kw)
+    assert "clip_gt_50" in flags and "spike" not in flags and "nan_inf" not in flags
+    assert d["spike_deviation_steps"] == [51] and d["n_spike_events"] == 0
+    assert d["clipped_share"] == pytest.approx(40 / 60)
+    losses[55] = 9.5  # a second deviation 5 steps later: one spike event at its first step
+    flags, d = p7.flags_from_log(_recs(losses, norms), warmup_steps=5, max_grad_norm=1.0, **kw)
+    assert "spike" in flags and d["spike_event_steps"] == [51]
     losses[10] = float("nan")
-    flags, d = p7.flags_from_log(_recs(losses), warmup_steps=5, max_grad_norm=1.0, **FLAG_KW)
+    flags, d = p7.flags_from_log(_recs(losses), warmup_steps=5, max_grad_norm=1.0, **kw)
     assert "nan_inf" in flags and d["nan_inf_steps"] == [11]
+
+
+def test_spike_cluster_rule() -> None:
+    """D-207: deviations at most 9 steps apart chain; a cluster needs 2; 10 apart don't chain."""
+    rng = np.random.default_rng(3)
+    base = list(2.0 + 0.05 * rng.standard_normal(200))
+    for k in (120, 130):  # 10 steps apart: two lone deviations, no event
+        base[k] = 4.0
+    ev, devs = p7.spike_events(
+        _recs(base), warmup_steps=0, spike_sd=3.2, spike_window=50, min_deviations=2, max_gap=9
+    )
+    assert ev == [] and {121, 131} <= set(devs)
+    base[131] = 4.0  # step 132 chains with 131 (1 apart); 121 stays alone (10 apart)
+    ev, _ = p7.spike_events(
+        _recs(base), warmup_steps=0, spike_sd=3.2, spike_window=50, min_deviations=2, max_gap=9
+    )
+    assert ev == [131]
+
+
+def _old_rising(recs, *, warmup_steps, ma_window, strict, window_after_warmup):
+    """The pre-D-206 code (two np.convolve averages), kept as the test oracle."""
+    keep = [r for r in recs if r["step"] > warmup_steps] if window_after_warmup else list(recs)
+    loss = np.array([float(r["loss"]) for r in keep], dtype=float)
+    steps = [r["step"] for r in keep]
+    best_run, run_len = 0, 0
+    if loss.size >= ma_window + 1:
+        ma = np.convolve(loss, np.ones(ma_window) / ma_window, mode="valid")
+        for k in range(1, ma.size):
+            step = steps[k + ma_window - 1]
+            up = ma[k] > ma[k - 1] if strict else ma[k] >= ma[k - 1]
+            run_len = run_len + 1 if (up and step > warmup_steps) else 0
+            best_run = max(best_run, run_len)
+    return best_run
+
+
+def test_tie_fix_matches_the_old_rule_off_ties() -> None:
+    """D-206: same answer as the convolve rule on data without ties, both window settings."""
+    rng = np.random.default_rng(11)
+    for _ in range(30):
+        walk = np.cumsum(rng.standard_normal(300) * 0.01) + 2.0  # no exact ties
+        recs = _recs([float(x) for x in walk])
+        for strict in (True, False):
+            for after in (True, False):
+                kw = {"warmup_steps": 25, "ma_window": 20, "strict": strict}
+                new, _ = p7.rising_run(recs, window_after_warmup=after, **kw)
+                assert new == _old_rising(recs, window_after_warmup=after, **kw)
+
+
+def test_tie_fix_is_exact_on_ties() -> None:
+    """D-206: an exact tie of logged (rounded) losses is never a strict rise."""
+    up = [round(2.0 + 0.0001 * i, 4) for i in range(60)]
+    tie = [*up[:40], up[20], *up[41:]]  # step 41 equals the loss 20 steps before it
+    tie[40] = tie[20]
+    strict, _ = p7.rising_run(
+        _recs(tie), warmup_steps=0, ma_window=20, strict=True, window_after_warmup=True
+    )
+    loose, _ = p7.rising_run(
+        _recs(tie), warmup_steps=0, ma_window=20, strict=False, window_after_warmup=True
+    )
+    assert strict < loose
+    _, d = p7.flags_from_log(_recs(tie), warmup_steps=0, max_grad_norm=1.0, **FLAG_KW)
+    assert set(d["rising_ma_readings"]) == {
+        f"strict={a},after_warmup={b}" for a in (True, False) for b in (True, False)
+    }
 
 
 def test_flag_settings_come_from_the_config() -> None:
     s = p7.flag_settings(load_cfg("Bt"))
-    assert s == FLAG_KW  # D-067 values; the three readings are candidate keys
+    assert s == FLAG_KW  # D-067 values with the D-206 / D-207 readings
 
 
 # ----- the analysis job -----
@@ -235,7 +306,8 @@ def test_clear_winner_is_chosen_with_groups_and_sources(tmp_path: Path) -> None:
     assert res["lowest_val_loss_lr"] == 2.0e-4  # D-087's seed-8000 LR
     assert res["resample_unit"] == "duplicate_group" and res["n_groups"] == 6
     assert res["best"]["0.0002"]["epoch"] == 1.5
-    assert res["final"] is False and any("seed_gap_definition" in k for k in res["open_keys"])
+    assert res["final"] is False and res["seed_leg"]["state"] == "none"  # no seed leg yet
+    assert all(v != "fail" for r in res["per_lr"] for v in r["fault_checks"].values())
     sources = (folder / "SOURCES").read_text("utf-8").split()
     assert len(sources) == 6 and all(s.startswith("pilot-") for s in sources)
     assert runs.read_status(folder) == runs.DONE
@@ -255,17 +327,58 @@ def test_all_tied_keeps_the_default(tmp_path: Path) -> None:
     assert any("no seed gap" in n for n in res["notes"])
 
 
-def test_vetoed_default_surfaces_as_needs_decision(tmp_path: Path) -> None:
+def test_no_learning_default_between_learning_values_stops(tmp_path: Path) -> None:
+    """D-201: 1e-4 fails 'no learning' while 5e-5 and 2e-4 learn -> stop, exit 4."""
     flat = curve(1.5, 1.4, 1.35, 1.3)
     setup_three(tmp_path, {5.0e-5: flat, 1.0e-4: curve(2.1, 2.05, 2.0, 1.9), 2.0e-4: flat})
     folder, res = run_job(tmp_path)
-    assert res["outcome"] == "needs_decision"
-    nd = res["needs_decision"]
-    assert nd["key"] == "lrcheck.vetoed_default" and nd["config_status"] == "open"
-    assert nd["config_value"] == "???"
-    assert runs.read_status(folder) == runs.DONE  # the job ran; the rule needs an answer
-    assert "chosen_lr" not in res
+    assert res["outcome"] == "stop" and res["stop"]["lr"] == 1.0e-4
+    assert runs.read_status(folder) == runs.DONE  # the job ran; the rule stopped
+    assert "chosen_lr" not in res and p7.EXIT["stop"] == 4
     assert res["per_lr"][1]["best_loss"] == pytest.approx(1.9, abs=0.05)
+
+
+def test_no_learning_rerun_reproduced_becomes_a_veto(tmp_path: Path) -> None:
+    """D-201 exit 3: the first run is named; the re-run failed again -> lowest val loss."""
+    flat = curve(1.5, 1.4, 1.35, 1.3)
+    setup_three(tmp_path, {5.0e-5: flat, 1.0e-4: curve(2.1, 2.05, 2.0, 1.9), 2.0e-4: flat})
+    first = next(
+        f.name
+        for f in (tmp_path / "runs").iterdir()
+        if "-lr1e-4-" in f.name and "-train-" in f.name
+    )
+    t = make_train(tmp_path, 1.0e-4, n=7)
+    make_nll(tmp_path, t, curve(2.1, 2.05, 2.0, 1.9), rng=random.Random(3))
+    _, res = run_job(tmp_path, nolearn_rerun=[first])
+    assert res["outcome"] == "decided" and res["reason"] == "g1_argmin"
+    assert res["chosen_lr"] == 5.0e-5 and any("reproduced" in n for n in res["notes"])
+    with pytest.raises(p7.P7Error, match="did not fail"):
+        run_job(
+            tmp_path,
+            nolearn_rerun=[
+                next(
+                    f.name
+                    for f in (tmp_path / "runs").iterdir()
+                    if "-lr5e-5-" in f.name and "-train-" in f.name
+                )
+            ],
+        )
+
+
+def test_fault_check_failure_is_a_bug(tmp_path: Path) -> None:
+    """D-201: an adapter that never moved gives exactly the step-0 val loss -> fault, exit 3."""
+    setup_three(
+        tmp_path,
+        {
+            5.0e-5: curve(2.0, 2.0, 2.0, 2.0),  # identical to the base at every checkpoint
+            1.0e-4: curve(1.7, 1.5, 1.45, 1.4),
+            2.0e-4: curve(1.3, 1.0, 0.9, 0.95),
+        },
+    )
+    _, res = run_job(tmp_path)
+    assert res["outcome"] == "bug" and "weights_moved" in res["bug"]
+    assert res["per_lr"][0]["fault_checks"]["weights_moved"] == "fail"
+    assert res["per_lr"][0]["fault_checks"]["train_loss_fell_epoch1"] == "not checked"
 
 
 def test_every_lr_vetoed_is_a_bug(tmp_path: Path) -> None:
@@ -294,12 +407,86 @@ def test_nan_run_is_vetoed_from_its_training_log(tmp_path: Path) -> None:
     assert res["per_lr"][2]["flags"] == ["nan_inf"]
 
 
-def test_seed_gap_waits_for_g5(tmp_path: Path) -> None:
-    c = curve(1.5, 1.4, 1.35, 1.3)
-    setup_three(tmp_path, dict.fromkeys(GRID, c))
+def _seed8000(root: Path, lr: float, c: dict[int, float], n: int, **kw: Any) -> Path:
+    t = make_train(root, lr, n=n, seed=8000, **kw)
+    make_nll(root, t, c, rng=random.Random(n))
+    return t
+
+
+WIN = {
+    5.0e-5: curve(1.9, 1.8, 1.75, 1.7),
+    1.0e-4: curve(1.7, 1.5, 1.45, 1.4),
+    2.0e-4: curve(1.3, 1.0, 0.9, 0.95),
+}
+
+
+def test_seed_leg_gap_makes_the_result_final(tmp_path: Path) -> None:
+    """D-205/D-208: the gap at the lowest-val-loss LR; FINAL needs the seed leg."""
+    setup_three(tmp_path, WIN)
+    _seed8000(tmp_path, 2.0e-4, curve(1.3, 1.02, 0.92, 0.97), n=5)
     _, res = run_job(tmp_path, with_seed_gap=True)
-    assert res["outcome"] == "needs_decision"
-    assert res["needs_decision"]["key"] == "lrcheck.seed_gap_definition"
+    leg = res["seed_leg"]
+    assert leg["state"] == "gap" and leg["seed_gap"] == pytest.approx(0.02, abs=1e-6)
+    assert res["outcome"] == "decided" and res["chosen_lr"] == 2.0e-4
+    assert res["final"] is (not res["open_keys"])
+    assert res["comparisons"]["0.0001 vs 0.0002"]["seed_gap"] == pytest.approx(0.02, abs=1e-6)
+
+
+def test_seed_leg_missing_run_names_it(tmp_path: Path) -> None:
+    setup_three(tmp_path, WIN)
+    _, res = run_job(tmp_path, with_seed_gap=True)
+    assert res["outcome"] == "needs_run" and res["needs_run"]["lr"] == 2.0e-4
+    assert p7.EXIT["needs_run"] == 5 and res["final"] is False
+
+
+def test_seed8000_nan_vetoes_that_lr_and_asks_for_one_repeat(tmp_path: Path) -> None:
+    """D-205: a NaN seed-8000 run takes its LR out; the repeat runs at the next lowest LR; a
+    second failure leaves case noise only."""
+    setup_three(tmp_path, WIN)
+    nan = [2.0 - 0.1 * i for i in range(8)]
+    nan[2] = float("nan")
+    _seed8000(tmp_path, 2.0e-4, WIN[2.0e-4], n=5, losses=nan)
+    first, res = run_job(tmp_path, with_seed_gap=True)
+    assert res["outcome"] == "needs_run" and res["needs_run"]["lr"] == 1.0e-4
+    first.rename(first.with_name(first.name + "-first"))  # two jobs in one second share an ID
+    _seed8000(tmp_path, 1.0e-4, WIN[1.0e-4], n=6, losses=list(nan))
+    _, res = run_job(tmp_path, with_seed_gap=True)
+    leg = res["seed_leg"]
+    assert leg["state"] == "case_noise_fallback" and leg["seed_gap"] is None
+    assert leg["extra_vetoes"] == {"0.0002": "nan_inf_seed8000", "0.0001": "nan_inf_seed8000"}
+    assert res["outcome"] == "decided" and res["chosen_lr"] == 5.0e-5  # lone original survivor
+    assert any("second seed-8000 failure" in n for n in leg["notes"])
+
+
+def test_no_learning_stop_comes_before_the_seed_leg(tmp_path: Path) -> None:
+    """Review F3 / D-201: the seed-9000 bug signature stops before any seed-8000 run is asked."""
+    flat = curve(1.5, 1.4, 1.35, 1.3)
+    setup_three(tmp_path, {5.0e-5: flat, 1.0e-4: curve(2.1, 2.05, 2.0, 1.9), 2.0e-4: flat})
+    _, res = run_job(tmp_path, with_seed_gap=True)
+    assert res["outcome"] == "stop" and res["stop"]["lr"] == 1.0e-4
+
+
+def test_seed8000_failure_at_the_edge_value_vetoes_it(tmp_path: Path) -> None:
+    """Review F1 / D-205: a NaN seed-8000 run at the extension value takes that value out (no
+    repeat); the original-grid choice stands."""
+    setup_three(tmp_path, WIN)
+    t = make_train(tmp_path, 4.0e-4, n=4)
+    make_nll(tmp_path, t, curve(1.0, 0.7, 0.6, 0.65), rng=random.Random(4))
+    _seed8000(tmp_path, 2.0e-4, curve(1.3, 1.02, 0.92, 0.97), n=5)
+    nan = [2.0 - 0.1 * i for i in range(8)]
+    nan[2] = float("nan")
+    _seed8000(tmp_path, 4.0e-4, curve(1.0, 0.7, 0.6, 0.65), n=6, losses=nan)
+    _, res = run_job(tmp_path, with_seed_gap=True, edge_labels={4.0e-4: "this_check"})
+    assert res["seed_leg"]["extra_vetoes"] == {"0.0004": "nan_inf_seed8000"}
+    assert res["outcome"] == "decided" and res["chosen_lr"] == 2.0e-4
+    assert res["extend_edge"] is None  # 4e-4 already ran
+
+
+def test_seed8000_no_learning_stops(tmp_path: Path) -> None:
+    setup_three(tmp_path, WIN)
+    _seed8000(tmp_path, 2.0e-4, curve(2.1, 2.05, 2.0, 1.9), n=5)
+    _, res = run_job(tmp_path, with_seed_gap=True)
+    assert res["outcome"] == "stop" and res["stop"]["lr"] == 2.0e-4
 
 
 def test_refuses_a_missing_grid_lr(tmp_path: Path) -> None:
@@ -383,17 +570,26 @@ def test_case_order_does_not_depend_on_row_order(tmp_path: Path) -> None:
     assert table[0]["best_epoch"] == 2.0
 
 
-def test_edge_values_need_edge_from() -> None:
+def test_edge_values_need_provenance_labels() -> None:
+    """D-208: every extra value says where it came from."""
     edges = {"above": 4.0e-4, "below": 2.5e-5}
-    assert p7.check_grid(GRID, GRID, edges, None) is False
-    with pytest.raises(p7.P7Error, match="--edge-from"):
-        p7.check_grid([*GRID, 4.0e-4], GRID, edges, None)
-    assert p7.check_grid([*GRID, 4.0e-4], GRID, edges, "this_arm") is True
-    assert p7.check_grid([*GRID, 4.0e-4], GRID, edges, "other_arm") is False
+    assert p7.check_grid(GRID, GRID, edges, {}) is False
+    with pytest.raises(p7.P7Error, match="--edge VALUE"):
+        p7.check_grid([*GRID, 4.0e-4], GRID, edges, {})
+    assert p7.check_grid([*GRID, 4.0e-4], GRID, edges, {4.0e-4: "this_check"}) is True
+    assert p7.check_grid([*GRID, 4.0e-4], GRID, edges, {4.0e-4: "other_schedule"}) is False
+    five = [2.5e-5, *GRID, 4.0e-4]
+    labels = {4.0e-4: "this_check", 2.5e-5: "other_arm"}
+    assert p7.check_grid(five, GRID, edges, labels) is True
+    with pytest.raises(p7.P7Error, match="unknown --edge label"):
+        p7.check_grid([*GRID, 4.0e-4], GRID, edges, {4.0e-4: "this_arm"})
     with pytest.raises(p7.P7Error, match="neither"):
-        p7.check_grid([*GRID, 3.0e-4], GRID, edges, "this_arm")
-    with pytest.raises(p7.P7Error, match="no edge value"):
-        p7.check_grid(GRID, GRID, edges, "this_arm")
+        p7.check_grid([*GRID, 3.0e-4], GRID, edges, {3.0e-4: "this_check"})
+    with pytest.raises(p7.P7Error, match="no such edge value"):
+        p7.check_grid(GRID, GRID, edges, {4.0e-4: "this_check"})
+    assert p7.parse_edges(["4e-4:this_check", "2.5e-5:other_arm"]) == labels
+    with pytest.raises(p7.P7Error, match="VALUE:LABEL"):
+        p7.parse_edges(["4e-4"])
 
 
 def test_cli_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -409,7 +605,7 @@ def test_cli_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     flat = curve(1.5, 1.4, 1.35, 1.3)
     setup_three(tmp_path, {5.0e-5: flat, 1.0e-4: curve(2.1, 2.05, 2.0, 1.9), 2.0e-4: flat})
     argv = ["--arm", "Bt", "--server-root", str(tmp_path)]
-    assert p7.main(argv) == 2  # needs a decision
+    assert p7.main(argv) == 4  # D-201 stop
     assert p7.main([*argv, "--sched", "constant"]) == 1  # no runs: stopped, clear message
 
 

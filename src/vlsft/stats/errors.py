@@ -26,6 +26,16 @@ class LRCheckBug(StatsError):
     """Every LR value was vetoed: stop the check as a bug (D-067; guide §4 item 3)."""
 
 
+class LRCheckStop(StatsError):
+    """D-201: a "no learning" veto with learning LRs on both sides is a bug signature. The check
+    stops with pre-written exits (fault checks; fix and re-run once; or re-run the vetoed run
+    once and pass ``no_learning_reproduced`` if it fails again)."""
+
+    def __init__(self, lr: float, message: str) -> None:
+        super().__init__(message)
+        self.lr = lr
+
+
 def require_generator(rng: Any) -> np.random.Generator:
     """Randomness enters only as a Generator from ``vlsft.seeds.stream`` (D-158)."""
     if not isinstance(rng, np.random.Generator):
