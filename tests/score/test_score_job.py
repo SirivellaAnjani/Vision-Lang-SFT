@@ -227,3 +227,21 @@ def test_only_done_inputs_are_read(tmp_path: Path) -> None:  # S4 F-2
         entry._require_done(tmp_path)
     (tmp_path / "STATUS").write_text("done\n", encoding="utf-8")
     entry._require_done(tmp_path)
+
+
+def test_refcheck_keeps_radgraph_numbers_when_ratescore_cannot_run() -> None:
+    """P2 warm-up 2026-11-27: RaTEScore failed to import; refcheck reports it instead of dying."""
+    entry = _score_entry()
+    scored = ["No effusion.", "", "Normal heart."]
+
+    def broken(_name, _refs, _hyps):
+        raise ValueError("numpy.dtype size changed")
+
+    zero, err = entry.ratescore_zero(scored, broken)
+    assert zero is None and err.startswith("ValueError: numpy.dtype size changed")
+
+    def works(name, refs, hyps):
+        assert name == "ratescore" and refs == hyps == ["No effusion.", "Normal heart."]
+        return [0.0, 0.7]
+
+    assert entry.ratescore_zero(scored, works) == ([True, True, False], None)

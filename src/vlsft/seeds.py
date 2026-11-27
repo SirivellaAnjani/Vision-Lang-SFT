@@ -28,7 +28,8 @@ USE_INDEX: Mapping[str, Mapping[str, int]] = {
         "lr_check": 3,
         "shadow_check": 4,  # D-031 shadow replay (code-lane-2 P2, appended 2026-11-22)
         "sched_readouts": 5,  # D-220 readouts (a)-(d) (track readout-c, appended 2026-11-27)
-        "d023_case_bootstrap": 6,  # D-231 D-023 read (track m6, appended 2026-11-27)
+        "p7_monitor": 6,  # P7 monitor extras + pick stability (bt-monitor-score, 2026-11-27)
+        "d023_case_bootstrap": 7,  # D-231 D-023 read (track m6, appended 2026-11-27)
     },
     "permutation": {"sign_flip_confirmatory": 0, "helped_hurt": 1, "mismatched_family": 2, "n5": 3},
     "positive_control": {"injection": 0, "read_sample": 1},  # D-147; 1: D-212 (the D-200 read)
