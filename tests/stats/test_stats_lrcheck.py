@@ -271,6 +271,34 @@ def test_reproduced_no_learning_veto_picks_lowest_loss_tie_lower():
         _choose(runs, no_learning_reproduced=[2e-4])
 
 
+def test_reproduced_veto_on_a_longer_grid_takes_the_lowest_loss_not_the_default():
+    """D-201 exit 3, literal: 2e-4 reproduced no-learning on a 4-value grid, nothing clearly
+    better -> the lowest-val-loss survivor, not the default."""
+    runs = [
+        _run(5e-5, 1.0, seed=1),
+        _run(1e-4, 1.0, seed=1),
+        _run(2e-4, 1.0, seed=1, epoch1=6.0),
+        _run(4e-4, 1.0, seed=2),
+    ]
+    with pytest.raises(LRCheckStop):
+        _choose(runs)
+    d = _choose(runs, no_learning_reproduced=[2e-4])
+    assert d.original_choice[1] == "g1_argmin"
+    assert d.original_choice[0] == min((5e-5, 1e-4), key=lambda lr: (d.best[lr][1], lr))
+
+
+def test_reproduced_veto_keeps_a_clear_winner_as_rule6():
+    """D-201 exit 3: a clear winner is the lowest val loss too; it stays a rule 6 choice (edge
+    rule and rule T unchanged)."""
+    runs = [
+        _run(5e-5, 1.2, seed=1),
+        _run(1e-4, 1.0, seed=1, epoch1=6.0),
+        _run(2e-4, 0.6, seed=1),
+    ]
+    d = _choose(runs, no_learning_reproduced=[1e-4])
+    assert (d.chosen_lr, d.reason, d.extend_edge) == (2e-4, "rule6_winner", 4e-4)
+
+
 def test_single_survivor_is_taken_and_never_extended():
     """D-202 (G2) / I-LR9."""
     runs = [

@@ -261,11 +261,11 @@ def choose_lr(
             f"{what} ({o_choice:g}); LR rests on vetoes only (limitation, D-202): "
             + ", ".join(f"{lr:g} {why}" for lr, why in sorted(vetoed.items()))
         )
+    elif winners := best_of(pool):  # a clear winner is also the lowest val loss (D-201 exit 3)
+        o_choice, o_reason = winners[0], "rule6_winner"
     elif reproduced:  # D-201 exit 3: "fails again -> lowest-val-loss survivor"
         o_choice, o_reason = _argmin_tie_lower(best, pool), "g1_argmin"
         notes.append(f"LR chosen by D-201's reproduced-veto exit: lowest val loss ({o_choice:g})")
-    elif winners := best_of(pool):
-        o_choice, o_reason = winners[0], "rule6_winner"
     elif float(default_lr) not in vetoed:
         o_choice, o_reason = float(default_lr), "default"
     else:  # D-201 (G1): the default is vetoed and nothing is clearly better

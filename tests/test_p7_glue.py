@@ -482,6 +482,23 @@ def test_seed8000_failure_at_the_edge_value_vetoes_it(tmp_path: Path) -> None:
     assert res["extend_edge"] is None  # 4e-4 already ran
 
 
+def test_seed8000_at_the_edge_value_is_required_and_no_learning_there_stops(
+    tmp_path: Path,
+) -> None:
+    """D-087/D-205: the edge value is the lowest-loss LR -> its seed-8000 run is required; a
+    no-learning failure there (seed 9000 learned) stops (D-201)."""
+    setup_three(tmp_path, WIN)
+    t = make_train(tmp_path, 4.0e-4, n=4)
+    make_nll(tmp_path, t, curve(1.0, 0.7, 0.6, 0.65), rng=random.Random(4))
+    _seed8000(tmp_path, 2.0e-4, curve(1.3, 1.02, 0.92, 0.97), n=5)
+    first, res = run_job(tmp_path, with_seed_gap=True, edge_labels={4.0e-4: "this_check"})
+    assert res["outcome"] == "needs_run" and res["needs_run"]["lr"] == 4.0e-4
+    first.rename(first.with_name(first.name + "-first"))
+    _seed8000(tmp_path, 4.0e-4, curve(2.1, 2.05, 2.0, 1.9), n=6)
+    _, res = run_job(tmp_path, with_seed_gap=True, edge_labels={4.0e-4: "this_check"})
+    assert res["outcome"] == "stop" and res["stop"]["lr"] == 4.0e-4
+
+
 def test_seed8000_no_learning_stops(tmp_path: Path) -> None:
     setup_three(tmp_path, WIN)
     _seed8000(tmp_path, 2.0e-4, curve(2.1, 2.05, 2.0, 1.9), n=5)
