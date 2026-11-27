@@ -63,26 +63,38 @@ def checkpoint_name(best_epoch: float, steps_per_epoch: int, saved: Sequence[str
     return name
 
 
+TRAINED_CONDITIONS = {"A1": ("real", "no_image"), "Bt": ("no_image",)}
+
+
 def pick_models(
-    cfg: Config, root: Path, p7_id: str, exclude: Sequence[str] = ()
+    cfg: Config,
+    root: Path,
+    p7_id: str,
+    exclude: Sequence[str] = (),
+    *,
+    arm: str = "A1",
+    seeds: Sequence[int] | None = None,
 ) -> list[dict[str, Any]]:
+    """The arm's chosen-LR runs per seed at their own lowest-val-loss checkpoint (D-141 item 4).
+    A1: seeds 9000 and 8000, with and without the image (D-145 type (i)). Bt: seed 9000 in its
+    trained condition, for its D-113 gate only (D-145: P8 needs no Bt scores)."""
     from vlsft import model as M
     from vlsft.p7 import build_runs, find_runs, flag_settings, groups_of
 
     res = json.loads((root / "analysis" / p7_id / "p7_result.json").read_text("utf-8"))
-    if res.get("arm") != "A1" or res.get("outcome") != "decided":
+    if res.get("arm") != arm or res.get("outcome") != "decided":
         raise P8Error(
-            f"{p7_id}: P8 needs the image arm's decided P7 (got {res.get('arm')}, "
+            f"{p7_id}: P8 needs the {arm} arm's decided P7 (got {res.get('arm')}, "
             f"{res.get('outcome')})"
         )
     lr = float(res["chosen_lr"])
     split = groups_of(M.frozen_split(cfg, root))
     v_uids = [u for u, (s, _) in split.items() if s == "V"]
     out = []
-    for seed in sorted(cfg.get("seeds.pilot"), reverse=True):  # 9000, 8000
+    for seed in seeds or sorted(cfg.get("seeds.pilot"), reverse=True):  # 9000, 8000
         pairs, _ = find_runs(
             root / "runs",
-            arm="A1",
+            arm=arm,
             sched=res["sched"],
             seed=seed,
             phase=res["phase"],
@@ -97,6 +109,8 @@ def pick_models(
         ckpt = checkpoint_name(table[0]["best_epoch"], int(p.meta["steps_per_epoch"]), saved)
         out.append(
             {
+                "arm": arm,
+                "conditions": TRAINED_CONDITIONS[arm],
                 "seed": seed,
                 "train_run": p.train.name,
                 "best_epoch": table[0]["best_epoch"],
@@ -104,6 +118,11 @@ def pick_models(
             }
         )
     return out
+
+
+def _parent(root: Path, gen_id: str) -> str:
+    meta = json.loads((root / "runs" / gen_id / "run_meta.json").read_text("utf-8"))
+    return str(meta.get("parent_run"))
 
 
 def run_step(cmd: list[str], what: str, *, env: Mapping[str, str] | None = None) -> Path:
@@ -125,7 +144,7 @@ def gen_cmds(models: Sequence[Mapping[str, Any]], root: Path) -> list[tuple[int,
     py = sys.executable
     cmds = []
     for m in models:
-        for cond in ("real", "no_image"):
+        for cond in m.get("conditions", ("real", "no_image")):
             cmd = [
                 py,
                 "-m",
@@ -139,7 +158,7 @@ def gen_cmds(models: Sequence[Mapping[str, Any]], root: Path) -> list[tuple[int,
                 "--condition",
                 cond,
             ]
-            cmds.append((m["seed"], cmd, f"gen s{m['seed']} {cond}"))
+            cmds.append((m["seed"], cmd, f"gen {m.get('arm', 'A1')} s{m['seed']} {cond}"))
     return cmds
 
 
@@ -168,7 +187,12 @@ def report(rec: Mapping[str, Any]) -> str:
             f"- seed {m['seed']}: `{m['train_run']}` at `{m['checkpoint']}` "
             f"(best epoch {m['best_epoch']:g})"
         )
-    for k in ("gens", "gates", "score"):
+    for m in rec.get("bt_models", []):
+        lines.append(
+            f"- Bt (gate only) seed {m['seed']}: `{m['train_run']}` at `{m['checkpoint']}` "
+            f"(best epoch {m['best_epoch']:g})"
+        )
+    for k in ("gens", "bt_gens", "gates", "score"):
         if k in rec:
             v = rec[k]
             lines.append(
@@ -181,6 +205,13 @@ def report(rec: Mapping[str, Any]) -> str:
             f"**D-113 gates:** empty {'0 (pass)' if g['empty_pass'] else 'FAILED (hard)'}; S4 "
             f"{'FIRES: pause go/no-go for a bug hunt (D-068)' if g['s4_fires'] else 'quiet'}; "
             f"cap-hit {'above 1%: inspect each hit' if g['cap_inspect'] else 'within 1%'}",
+            "",
+            f"Gated arms: {', '.join(g.get('gated_arms', [])) or 'none'}"
+            + (
+                ""
+                if "Bt" in g.get("gated_arms", [])
+                else "; Bt's gate NOT read (no --bt-p7): it reads 'not evaluated' in the P9 table"
+            ),
             "",
             "Split: 60/10/30, fixed by D-196 (no S-1 at P8).",
         ]
@@ -200,7 +231,7 @@ def p8_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
     aid = runs.build_analysis_id(phase="pilot", what="p8")
     folder = runs.create_job_folder(root / "analysis", aid)
     handler = manifest.setup_job_logging(folder)
-    rec: dict[str, Any] = {"p7": a.p7}
+    rec: dict[str, Any] = {"p7": a.p7, "bt_p7": a.bt_p7}
     code = 1
     try:
         manifest.write_manifest(
@@ -214,8 +245,18 @@ def p8_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
         )
         py = sys.executable
         rec["models"] = pick_models(cfg, root, a.p7, a.exclude)
-        rec["gens"] = run_gens(gen_cmds(rec["models"], root), a.gpus)
-        gates = run_step([py, "-m", "vlsft.p9gates", "--gen", *rec["gens"]], "D-113 gates")
+        if a.bt_p7:  # D-113 under A1+Bt: Bt's gate at seed 9000 in its trained condition
+            rec["bt_models"] = pick_models(cfg, root, a.bt_p7, a.exclude, arm="Bt", seeds=[9000])
+        n_a1 = 2 * len(rec["models"])
+        gens = run_gens(gen_cmds(rec["models"] + rec.get("bt_models", []), root), a.gpus)
+        a1_names = {m["train_run"] for m in rec["models"]}
+        rec["gens"] = [g for g in gens if _parent(root, g) in a1_names]
+        rec["bt_gens"] = [g for g in gens if g not in rec["gens"]]
+        if len(rec["gens"]) != n_a1:
+            raise P8Error(f"expected {n_a1} A1 passes, got {len(rec['gens'])}")
+        gates = run_step(
+            [py, "-m", "vlsft.p9gates", "--gen", *rec["gens"], *rec["bt_gens"]], "D-113 gates"
+        )
         rec["gates"] = gates.name
         rec["gates_result"] = json.loads((gates / "gates.json").read_text("utf-8"))
         env = {**os.environ, "UV_PROJECT_ENVIRONMENT": SCORE_ENV, "PYTHONDONTWRITEBYTECODE": "1"}
@@ -243,7 +284,17 @@ def p8_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
             raise P8Error(f"scoring failed (exit {rc})")
         rec["score"] = Path(Path(tmp).read_text("utf-8").strip()).name
         Path(tmp).unlink(missing_ok=True)
-        runs.write_sources(folder, [*rec["gens"], rec["gates"], rec["score"], a.p7])
+        runs.write_sources(
+            folder,
+            [
+                *rec["gens"],
+                *rec["bt_gens"],
+                rec["gates"],
+                rec["score"],
+                a.p7,
+                *([a.bt_p7] if a.bt_p7 else []),
+            ],
+        )
         code = 0
     except Exception as e:
         rec["error"] = f"{type(e).__name__}: {e}"
@@ -259,7 +310,7 @@ def p8_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
         handler.close()
     if code == 0 and not a.no_push:
         push = REPO / "scripts" / "push_results.sh"
-        for rid in [*rec["gens"], rec["gates"], rec["score"], aid]:
+        for rid in [*rec["gens"], *rec["bt_gens"], rec["gates"], rec["score"], aid]:
             if subprocess.run(["bash", str(push), rid]).returncode:
                 say(f"push of {rid} failed: push it alone with bash scripts/push_results.sh {rid}")
     print(report(rec), flush=True)
@@ -269,6 +320,9 @@ def p8_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m vlsft.p8", description=__doc__.splitlines()[0])
     p.add_argument("--p7", required=True, help="the image arm's P7 analysis ID (chosen LR)")
+    p.add_argument(
+        "--bt-p7", default=None, help="Bt's P7 analysis ID: adds Bt's D-113 gate pass (A1+Bt)"
+    )
     p.add_argument("--gpus", nargs="+", default=["0"], help="GPU indices; two = one seed each")
     p.add_argument("--no-push", action="store_true")
     p.add_argument("--exclude", nargs="*", default=[], help="training run IDs to leave out")
