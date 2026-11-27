@@ -5,11 +5,10 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 
 ## Arm A1
 
-25 value(s) not final.
+24 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
-| `analysis.positive_control_lexicon` | '???' | **missing** | before P2's swap check (vlsft.refpool) | user | D-147: the lexicon (incl. IU generic normal phrases) and eligibility string rules, fixed before P2's swap check; research in track tau-lexicon (research/d147_lexicon_choice.md); a versioned configs/ data file once decided |
 | `data.cohort.require` | ['findings', 'impression', 'img_frontal'] | candidate | P0 | user | register #5 (single candidate, pinned D-094); research/01_dataset.md §3 |
 | `data.views` | 'frontal_only' | candidate | P0 | user | register #6 (pinned D-094); TA Q10 |
 | `generation.max_new_tokens` | 128 | candidate | P1 | user | guide §3 row 18 (>99% of impressions); D-093 cap-hit rule |
@@ -37,11 +36,10 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 
 ## Arm Bt
 
-25 value(s) not final.
+24 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
-| `analysis.positive_control_lexicon` | '???' | **missing** | before P2's swap check (vlsft.refpool) | user | D-147: the lexicon (incl. IU generic normal phrases) and eligibility string rules, fixed before P2's swap check; research in track tau-lexicon (research/d147_lexicon_choice.md); a versioned configs/ data file once decided |
 | `data.cohort.require` | ['findings', 'impression', 'img_frontal'] | candidate | P0 | user | register #5 (single candidate, pinned D-094); research/01_dataset.md §3 |
 | `data.views` | 'frontal_only' | candidate | P0 | user | register #6 (pinned D-094); TA Q10 |
 | `generation.max_new_tokens` | 128 | candidate | P1 | user | guide §3 row 18 (>99% of impressions); D-093 cap-hit rule |
