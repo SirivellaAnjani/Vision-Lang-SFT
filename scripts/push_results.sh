@@ -44,6 +44,10 @@ ALLOW_EXACT=(
   # M5 scoring (track p2-scoring): numbers and settings only; judge texts, pair caches and
   # RadGraph annotations (they hold report text) stay on the server.
   refcheck.json results_header.json guards.json corpus.json
+  # P7 monitor job (track bt-monitor-score): scores, copy numbers, reference hashes (not text),
+  # model outputs only; references.jsonl itself is never copied.
+  monitor_scores.csv score_header.json reference_sha256.csv monitor_copy.csv reference_copy.csv
+  copy_header.json p7_monitor.json p7_monitor_report.md
 )
 ALLOW_GLOBS=('scores*.jsonl' '*_summary.txt' 'p*_result.json')
 # Never pushed, whatever the lists above say: report text, images or per-case dataset tables
