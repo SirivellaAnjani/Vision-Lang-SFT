@@ -104,6 +104,23 @@ def veto_of(run: LRRun, no_learning_epoch: float) -> str | None:
     return None
 
 
+def no_learning_stop(
+    vetoed: Mapping[float, str], survivors: Collection[float], reproduced: Collection[float] = ()
+) -> None:
+    """D-201: a "no learning" veto with learning survivors on both sides is a bug signature;
+    raise ``LRCheckStop`` (checked before rule 6 and before the seed leg)."""
+    for lr, why in sorted(vetoed.items()):
+        if why != "no_learning" or lr in reproduced:
+            continue
+        if any(s < lr for s in survivors) and any(s > lr for s in survivors):
+            raise LRCheckStop(
+                lr,
+                f"lr {lr:g} failed 'no learning' while LRs below and above it learned (D-201): "
+                "run the fault checks; fault found -> fix and re-run the affected runs once; "
+                "no fault -> re-run this LR once and pass --nolearn-rerun",
+            )
+
+
 def _argmin_tie_lower(best: Mapping[float, tuple[float, float]], pool: Collection[float]) -> float:
     return min(pool, key=lambda lr: (best[lr][1], lr))
 
@@ -166,16 +183,7 @@ def choose_lr(
 
     # --- D-201: a no-learning veto with learning survivors on both sides stops the check, before
     # rule 6 (a winner elsewhere must not hide the bug signature)
-    for lr, why in sorted(vetoed.items()):
-        if why != "no_learning" or lr in reproduced:
-            continue
-        if any(s < lr for s in survivors) and any(s > lr for s in survivors):
-            raise LRCheckStop(
-                lr,
-                f"lr {lr:g} failed 'no learning' while LRs below and above it learned (D-201): "
-                "run the fault checks; fault found -> fix and re-run the affected runs once; "
-                "no fault -> re-run this LR once and pass --nolearn-rerun",
-            )
+    no_learning_stop(vetoed, survivors, reproduced)
     for lr in sorted(reproduced):
         notes.append(f"non-monotone no-learning veto at {lr:g} reproduced; no fault found (D-201)")
 
@@ -253,6 +261,9 @@ def choose_lr(
             f"{what} ({o_choice:g}); LR rests on vetoes only (limitation, D-202): "
             + ", ".join(f"{lr:g} {why}" for lr, why in sorted(vetoed.items()))
         )
+    elif reproduced:  # D-201 exit 3: "fails again -> lowest-val-loss survivor"
+        o_choice, o_reason = _argmin_tie_lower(best, pool), "g1_argmin"
+        notes.append(f"LR chosen by D-201's reproduced-veto exit: lowest val loss ({o_choice:g})")
     elif winners := best_of(pool):
         o_choice, o_reason = winners[0], "rule6_winner"
     elif float(default_lr) not in vetoed:

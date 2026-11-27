@@ -44,7 +44,7 @@ import numpy as np
 from vlsft import manifest, runs
 from vlsft.config import Config, MissingValueError
 from vlsft.stats.errors import LRCheckBug, LRCheckStop, NeedsDecision, StatsError
-from vlsft.stats.lrcheck import LRRun, veto_of
+from vlsft.stats.lrcheck import LRRun, no_learning_stop, veto_of
 
 REPO = Path(__file__).resolve().parents[2]
 log = logging.getLogger("p7")
@@ -60,7 +60,9 @@ EXIT = {"decided": 0, "needs_decision": 2, "bug": 3, "stop": 4, "needs_run": 5}
 EDGE_LABELS = ("this_check", "other_schedule", "other_arm")  # D-208 provenance of an extra value
 EDGE_RULE = "r1_both_bt_schedules_frozen_verdict_wait_final_seedleg"  # D-208, what this code does
 FIRST_STEPS = 20  # D-201 fault check "training loss fell": first logged steps vs last of epoch 1
-STEP0_RTOL = 1e-4  # D-201 fault check "same step-0 loss" across LRs (set before any P7 data)
+STEP0_RTOL = (
+    1e-3  # D-201 "same step-0 loss" across LRs: a fault moves it by >1%; set before any P7 data
+)
 
 
 class P7Error(RuntimeError):
@@ -621,14 +623,29 @@ def seed_leg(
     gap_ext = None
     l_all = lowest_val_loss_lr(lr_runs9, no_learning_epoch, extra_vetoes=extra)
     if l_all is not None and l_all not in orig:
-        if l_all not in runs8:
-            raise NeedsRun(l_all, "the edge value is now the lowest-val-loss LR (D-087)")
-        used.append(l_all)
-        v8 = veto_of(runs8[l_all], no_learning_epoch)
-        if v8 is None:
-            gap_ext = abs(_best(by9[l_all]) - _best(runs8[l_all]))
-        else:  # no repeat for the extra run: the original gap stands (D-205)
-            notes.append(f"seed 8000 at edge value {l_all:g} vetoed ({v8}); original gap kept")
+        if l_all not in runs8:  # D-205: extension pairs use the newer gap only "if it ran"
+            notes.append(
+                f"D-087's extra seed-8000 run at edge value {l_all:g} not found: extension pairs "
+                "use the original gap"
+            )
+        else:
+            used.append(l_all)
+            v8 = veto_of(runs8[l_all], no_learning_epoch)
+            if v8 is None:
+                gap_ext = abs(_best(by9[l_all]) - _best(runs8[l_all]))
+            elif v8 == "no_learning" and l_all not in reproduced:
+                raise LRCheckStop(
+                    l_all,
+                    f"seed 8000 at edge value {l_all:g} failed 'no learning' where seed 9000 "
+                    "learned (D-205 -> D-201): run the fault checks; fix and re-run, or re-run it "
+                    "once and pass --nolearn-rerun",
+                )
+            else:  # vetoed like any seed-8000 failure, but no repeat; the original gap stands
+                extra[l_all] = "nan_inf_seed8000" if v8 == "nan_inf" else "no_learning_seed8000"
+                notes.append(
+                    f"seed 8000 at edge value {l_all:g} vetoed ({v8}): {l_all:g} is out; no "
+                    "repeat for the extra run; extension pairs use the original gap (D-205)"
+                )
     notes.append(
         "only the lowest-val-loss LR got a second seed (D-087); the seed gap rests on one pair"
     )
@@ -909,6 +926,16 @@ def p7_job(
                 + " (fix it, re-run the affected runs once; the same fault again -> ask the user)",
             }
         leg = None
+        if outcome is None:  # D-201: the bug signature on seed 9000 stops before the seed leg
+            v9 = {float(r.lr): veto_of(r, no_learning_epoch) for r in lr_runs}
+            try:
+                no_learning_stop(
+                    {lr: v for lr, v in v9.items() if v is not None},
+                    [lr for lr, v in v9.items() if v is None],
+                    reproduced9,
+                )
+            except LRCheckStop as e:
+                outcome = {"outcome": "stop", "stop": {"lr": e.lr, "message": str(e)}}
         if outcome is None and with_seed_gap:
             repro8 = []
             for (s, lr), _rid in firsts.items():

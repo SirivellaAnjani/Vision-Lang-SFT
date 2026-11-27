@@ -5,7 +5,7 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 
 ## Arm A1
 
-26 value(s) not final.
+25 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
@@ -14,7 +14,6 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `data.views` | 'frontal_only' | candidate | P0 | user | register #6 (pinned D-094); TA Q10 |
 | `generation.max_new_tokens` | 128 | candidate | P1 | user | guide §3 row 18 (>99% of impressions); D-093 cap-hit rule |
 | `lora.bias` | 'none' | candidate | P3 | user | guide §3 row 19 (framework default, stated); plan l.913-935 asserts it |
-| `lrcheck.edge_propagation` | 'r1_both_bt_schedules_frozen_verdict_wait_final_seedleg' | candidate | P7 | user | D-208 (Ask 2 A10); candidate until the code commit that implements it |
 | `optim.lr` | 0.0001 | candidate | P3 | P7 | D-057 default; P7 (the LR check) chooses it per arm; --lr overrides it per run |
 | `optim.max_grad_norm` | 1.0 | candidate | P3 | user | guide §3 row 12 (framework default, stated); one global norm over LoRA + merger |
 | `optim.name` | 'adamw_torch_fused' | candidate | P3 | user | D-074 says set optim explicitly; this is transformers 4.57.6's default at torch >= 2.8 (D-074 consequences) |
@@ -38,7 +37,7 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 
 ## Arm Bt
 
-26 value(s) not final.
+25 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
@@ -47,7 +46,6 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `data.views` | 'frontal_only' | candidate | P0 | user | register #6 (pinned D-094); TA Q10 |
 | `generation.max_new_tokens` | 128 | candidate | P1 | user | guide §3 row 18 (>99% of impressions); D-093 cap-hit rule |
 | `lora.bias` | 'none' | candidate | P3 | user | guide §3 row 19 (framework default, stated); plan l.913-935 asserts it |
-| `lrcheck.edge_propagation` | 'r1_both_bt_schedules_frozen_verdict_wait_final_seedleg' | candidate | P7 | user | D-208 (Ask 2 A10); candidate until the code commit that implements it |
 | `optim.lr` | 0.0001 | candidate | P3 | P7 | D-057 default; P7 (the LR check) chooses it per arm; --lr overrides it per run |
 | `optim.max_grad_norm` | 1.0 | candidate | P3 | user | guide §3 row 12 (framework default, stated); one global norm over LoRA + merger |
 | `optim.name` | 'adamw_torch_fused' | candidate | P3 | user | D-074 says set optim explicitly; this is transformers 4.57.6's default at torch >= 2.8 (D-074 consequences) |

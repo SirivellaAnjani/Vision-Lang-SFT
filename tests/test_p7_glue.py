@@ -458,6 +458,30 @@ def test_seed8000_nan_vetoes_that_lr_and_asks_for_one_repeat(tmp_path: Path) -> 
     assert any("second seed-8000 failure" in n for n in leg["notes"])
 
 
+def test_no_learning_stop_comes_before_the_seed_leg(tmp_path: Path) -> None:
+    """Review F3 / D-201: the seed-9000 bug signature stops before any seed-8000 run is asked."""
+    flat = curve(1.5, 1.4, 1.35, 1.3)
+    setup_three(tmp_path, {5.0e-5: flat, 1.0e-4: curve(2.1, 2.05, 2.0, 1.9), 2.0e-4: flat})
+    _, res = run_job(tmp_path, with_seed_gap=True)
+    assert res["outcome"] == "stop" and res["stop"]["lr"] == 1.0e-4
+
+
+def test_seed8000_failure_at_the_edge_value_vetoes_it(tmp_path: Path) -> None:
+    """Review F1 / D-205: a NaN seed-8000 run at the extension value takes that value out (no
+    repeat); the original-grid choice stands."""
+    setup_three(tmp_path, WIN)
+    t = make_train(tmp_path, 4.0e-4, n=4)
+    make_nll(tmp_path, t, curve(1.0, 0.7, 0.6, 0.65), rng=random.Random(4))
+    _seed8000(tmp_path, 2.0e-4, curve(1.3, 1.02, 0.92, 0.97), n=5)
+    nan = [2.0 - 0.1 * i for i in range(8)]
+    nan[2] = float("nan")
+    _seed8000(tmp_path, 4.0e-4, curve(1.0, 0.7, 0.6, 0.65), n=6, losses=nan)
+    _, res = run_job(tmp_path, with_seed_gap=True, edge_labels={4.0e-4: "this_check"})
+    assert res["seed_leg"]["extra_vetoes"] == {"0.0004": "nan_inf_seed8000"}
+    assert res["outcome"] == "decided" and res["chosen_lr"] == 2.0e-4
+    assert res["extend_edge"] is None  # 4e-4 already ran
+
+
 def test_seed8000_no_learning_stops(tmp_path: Path) -> None:
     setup_three(tmp_path, WIN)
     _seed8000(tmp_path, 2.0e-4, curve(2.1, 2.05, 2.0, 1.9), n=5)

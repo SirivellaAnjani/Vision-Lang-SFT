@@ -168,7 +168,7 @@ lrcheck:
   step_down_no_unflagged_lower: {value: original_if_rule6_choice_else_lowest_reached, status: decided, decision: D-204, source: "D-204 (Ask 2 A4, rule T)", proposed_by: ours, decides: user, needed_by: P7}
   step_down_extended_grid: {value: skip_vetoed_cap2_then_g4a, status: decided, decision: D-204, source: "D-204 (Ask 2 A6)", proposed_by: ours, decides: user, needed_by: P7}
   seed_gap_definition: {value: d087_best_vs_best_frozen_pairs_s8000_veto_once, status: decided, decision: D-205, source: "D-205 (Ask 2 A7); computed by vlsft.p7 --with-seed-gap", proposed_by: ours, decides: user, needed_by: P7}
-  edge_propagation: {value: r1_both_bt_schedules_frozen_verdict_wait_final_seedleg, status: candidate, source: "D-208 (Ask 2 A10); candidate until the code commit that implements it", proposed_by: ours, decides: user, needed_by: P7}
+  edge_propagation: {value: r1_both_bt_schedules_frozen_verdict_wait_final_seedleg, status: decided, decision: D-208, source: "D-208 (Ask 2 A10); vlsft.p7 --edge VALUE:LABEL, edge rule held until FINAL with the seed leg", proposed_by: ours, decides: user, needed_by: P7}
 
 split_rule:
   multiplier: {value: 3.41, status: decided, decision: D-114, source: "D-114 item 6; reported only after D-153 item 4", proposed_by: ours, decides: user, needed_by: P8}
