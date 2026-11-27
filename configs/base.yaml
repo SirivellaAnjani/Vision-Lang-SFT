@@ -32,7 +32,7 @@ optim:
   name: {value: adamw_torch_fused, status: candidate, source: "D-074 says set optim explicitly; this is transformers 4.57.6's default at torch >= 2.8 (D-074 consequences)", proposed_by: Claude, decides: user, needed_by: P3}
   lr: {value: 1.0e-4, status: candidate, source: "D-057 default; P7 (the LR check) chooses it per arm; --lr overrides it per run", proposed_by: ours, decides: P7, needed_by: P3}
   weight_decay: {value: 0.0, status: decided, decision: D-042, source: "D-042 D2; set in every optimizer group (AdamW group default 1e-2)", proposed_by: ours, decides: user, needed_by: P3}
-  max_grad_norm: {value: 1.0, status: candidate, source: "guide §3 row 12 (framework default, stated); one global norm over LoRA + merger", proposed_by: ours, decides: user, needed_by: P3}
+  max_grad_norm: {value: 1.0, status: decided, decision: D-213, source: "D-213 item 1: 1.0, one global norm over all trainable parameters (LoRA + merger), for A1's LR check, Bt re-checks and the main runs (register #36); guide §3 row 12", proposed_by: ours, decides: user, needed_by: P3}
 
 sched:
   type: {value: cosine, status: decided, decision: D-032, source: "D-032: cosine primary; constant_with_warmup in the pre-registered schedule test", proposed_by: ours, decides: user, needed_by: P3}
@@ -130,6 +130,7 @@ seeds:
   power_grid: {value: 7006, status: decided, decision: D-158, source: "D-158; D-153", proposed_by: Claude, decides: user, needed_by: P8}
   n5_control: {value: 7007, status: decided, decision: D-158, source: "D-158; plan v5 N5 note", proposed_by: Claude, decides: user, needed_by: N5 analysis}
   batchcheck: {value: 7008, status: decided, decision: D-174, source: "D-174 §4.3 (b); M5 spec §3.9 (P-M5-1)", proposed_by: Claude, decides: user, needed_by: P2 (M5 batchcheck)}
+  reading_set: {value: 7009, status: decided, decision: D-165, source: "D-165 (R v2.1, synthesis R1-R7): R7 asks for a new auxiliary stream on D-158's one-stream-per-use pattern, its number a coding detail (research/reading_set_choice.md l.424); 7009 chosen by track config-catchup (rule 19)", proposed_by: Claude, decides: user, needed_by: the D-165 reading-set draws}
 
 monitor:
   n_cases: {value: 64, status: decided, decision: D-113, source: "D-113: stratified normal/abnormal, proportional (about 42/22)", proposed_by: ours, decides: user, needed_by: P3}
@@ -200,8 +201,8 @@ analysis:
     primary: {value: {rougeL_f1: 0.01, radgraph_partial: 0.01, green_sig_count: 0.05}, status: decided, decision: D-146, source: "D-146", proposed_by: ours, decides: user, needed_by: before P2's swap check}
     strict_tier: {value: {rougeL_f1: 0.0025, radgraph_partial: 0.0025, green_sig_count: 0.02}, status: decided, decision: D-146, source: "D-146: reported with equal prominence", proposed_by: ours, decides: user, needed_by: before P2's swap check}
     grid: {value: {rougeL_f1: [0.0025, 0.005, 0.01, 0.02], radgraph_partial: [0.0025, 0.005, 0.01, 0.02], green_sig_count: [0.02, 0.05, 0.10]}, status: decided, decision: D-146, source: "D-146; research/p8_contrast_and_margins_choice.md YAML", proposed_by: ours, decides: user, needed_by: final analysis}
-    secondary_reference: {value: {green_score: 0.02, green_total_count: 0.05, radgraph_simple: 0.01, radgraph_complete: 0.01, radgraph_entity_f1: 0.01, radgraph_relation_f1: 0.01}, status: decided, decision: D-146, source: "D-146; research/p8_contrast_and_margins_choice.md YAML", proposed_by: ours, decides: user, needed_by: final analysis}
-  positive_control: {value: {rate: 0.10, mix: [laterality_swap, false_positive, false_negative], fill_order: [false_positive, false_negative, laterality_swap], rule: lower_bound_of_holm_step_interval_ge_delta}, status: decided, decision: D-147, source: "D-147 (rate = 2 x delta_count)", proposed_by: ours, decides: user, needed_by: before P2's swap check}
+    secondary_reference: {value: {green_score: 0.02, green_total_count: 0.05, radgraph_simple: 0.01, radgraph_complete: 0.01, radgraph_relation_f1: 0.01}, status: decided, decision: D-146, source: "D-146; research/p8_contrast_and_margins_choice.md YAML; D-172 R4(a) removed radgraph_entity_f1 (entity F1 is radgraph_simple, reported once; no separate entity-F1 column)", proposed_by: ours, decides: user, needed_by: final analysis}
+  positive_control: {value: {rate: 0.10, mix: [laterality_swap, false_positive, false_negative], fill_order: [false_positive, false_negative, laterality_swap, false_positive_generic], rule: lower_bound_of_holm_step_interval_ge_delta}, status: decided, decision: D-147, source: "D-147 (rate = 2 x delta_count); D-198 fill order: false_positive = the specific tier first, then FN, laterality, and the generic normal-statement tier last (positive_control.TYPES)", proposed_by: ours, decides: user, needed_by: before P2's swap check}
   positive_control_lexicon: {value: {path: configs/pc_lexicon-v1.yaml, sha256: 24a86edfda2331fa4a426ff3bba68426d9d3bd613249f1a809694480fecce035}, status: decided, decision: D-212, source: "D-197 (lexicon + string rules), D-212 (v2.2 fixes); research/d147_lexicon_choice.md §5 binding, research/tables/pc_lexicon-v1.draft.yaml v2.2 copied unchanged; SHA-256 pinned (§5 item 16)", proposed_by: ours, decides: user, needed_by: before P2's swap check}
 
 # M2 stats core (track code-lane-2 proposal P3; M2 spec v1.2 §3, approved as D-163).
@@ -259,7 +260,7 @@ split:
   fallback: {value: least_max_normalised_deviation, status: decided, decision: D-089, source: "D-089 item 4", proposed_by: ours, decides: user, needed_by: P0}
   recipe: {value: uid_order_int8_y_int64_groups_sgkf_shuffle_rs_s_default_rng_s_permutation, status: decided, decision: D-174, source: "D-174 §4.12", proposed_by: ours, decides: user, needed_by: P0}
   sklearn_min_version: {value: "1.8.0", status: decided, decision: D-099, source: "D-099 (parsed version)", proposed_by: ours, decides: user, needed_by: P0}
-  final_scheme: {value: "???", status: pending, source: "D-114: P8 chooses 70_10_20 or 60_10_30; nothing reads it before", proposed_by: ours, decides: user, needed_by: P8 freeze}
+  final_scheme: {value: "60_10_30", status: decided, decision: D-196, source: "D-196 item 2: S-1 not applied; T10 -> test; train R (1,911) / validation V (320) / test T20 + T10 (962); the 70/10/20 branch is ablation A20", proposed_by: ours, decides: user, needed_by: P8 freeze}
 processor:
   max_pixels: {value: 401408, status: decided, decision: D-083, source: "D-083 (512*28*28)", proposed_by: ours, decides: user, needed_by: P1}
   min_pixels: {value: 3136, status: decided, decision: D-083, source: "D-083", proposed_by: ours, decides: user, needed_by: P1}

@@ -11,10 +11,14 @@ the first failure, and writes one report ``analysis/<ID>/p2_summary.txt`` plus
 2. **Offline check** (T-RE-5): with the network off (a dead local proxy), RadEval imports and
    every must-have scorer plus GREEN loads from the scorer folders, which stay unchanged.
    Reported, not a stop: the scoring jobs run offline anyway (``HF_HUB_OFFLINE=1``).
-3. **Scoring chain:** one ``gen`` job per generation run, in the order given, each reading every
+3. **Reference check** (``score.py refcheck``; M5 spec §3.8): D-080 item 6's zero-entity shares
+   for RadGraph-XL and RaTEScore, D-146's k per reference, the strip counts. It gives the
+   analysis plan's G-31 its numbers (the user, 2026-11-27: "Yes, add refcheck"). Reported, not
+   a stop: it reads references only and feeds no scoring job.
+4. **Scoring chain:** one ``gen`` job per generation run, in the order given, each reading every
    earlier job's pair cache (``--cache-from``; spec §3.5), all on one card (``parallel_cards``
    false). A failed job stops the chain.
-4. **Report:** GREEN seconds per judged pair, judged pairs per case, each job's wall time and
+5. **Report:** GREEN seconds per judged pair, judged pairs per case, each job's wall time and
    fixed overhead, peak GPU memory, GREEN section statuses, rows per job.
 
     python -m vlsft.p2 --select pilot-gen-A1-s9000-base-p1- pilot-gen-Bt-s9000-lr2e-4-m --gpu 0
@@ -103,6 +107,23 @@ def score_env(root: Path, gpu: str) -> dict[str, str]:
 
 
 UV_SCORE = ["uv", "run", "--locked", "--project", str(REPO / "score")]
+
+
+def refcheck_cmd(out_file: Path, gpu: str) -> list[str]:
+    """The references-only job (spec §3.8), on the same card as the scoring chain."""
+    cmd = [*UV_SCORE, "python", str(REPO / "score" / "score.py"), "--stage", "pilot", "--pilot"]
+    return [*cmd, "--device", f"cuda:{gpu}", "--out-file", str(out_file), "refcheck"]
+
+
+REFCHECK_KEYS = (
+    "n",
+    "radgraph_zero_entity_share",
+    "ratescore_zero_share",
+    "no_relation_share",
+    "empty_after_strip",
+    "normalize_changed",
+    "strip_changed",
+)
 
 
 def score_cmd(gen_id: str, cache_from: Sequence[str], out_file: Path, gpu: str) -> list[str]:
@@ -207,6 +228,23 @@ def report(rec: Mapping[str, Any]) -> str:
     lines = ["# P2 report (end-to-end scoring)", ""]
     lines.append(f"- shell tests: {rec.get('shell_tests', 'not run')}")
     lines.append(f"- offline check (T-RE-5): {rec.get('offline_check', 'not run')}")
+    lines.append(f"- reference check: {rec.get('refcheck_status', 'not run')}")
+    ref = rec.get("refcheck")
+    if ref:
+        k = ref.get("partial_units_k", {})
+        lines += [
+            "",
+            "## Reference check (D-080 item 6, D-146; the plan's G-31)",
+            f"- references: {ref.get('n')}; empty after the XXXX strip: "
+            f"{ref.get('empty_after_strip')}",
+            f"- RadGraph-XL zero-entity share: {_f(ref.get('radgraph_zero_entity_share'), 4)}",
+            f"- RaTEScore zero share (self-score 0, read as no entity [inferred]): "
+            f"{_f(ref.get('ratescore_zero_share'), 4)}",
+            f"- no-relation share (R4): {_f(ref.get('no_relation_share'), 4)}",
+            f"- k, RadGraph-XL partial units per reference: min {k.get('min')}, median "
+            f"{k.get('median')}, max {k.get('max')}",
+            '- What counts as a "large" zero-entity share is open (G-31); these are numbers only.',
+        ]
     t = rec.get("totals")
     if t:
         lines += [
@@ -314,6 +352,26 @@ def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
             f"{'passed' if rc == 0 else f'FAILED (exit {rc})'} in {secs:.0f} s "
             "(log: offline_check.log)"
         )
+        if a.skip_refcheck:
+            rec["refcheck_status"] = "skipped (--skip-refcheck)"
+        else:
+            fd, tmp = tempfile.mkstemp(prefix="p2-refcheck-", suffix=".txt")
+            os.close(fd)
+            rc, secs = run_logged(
+                refcheck_cmd(Path(tmp), a.gpu), env, folder / "refcheck.log", REPO
+            )
+            out = Path(tmp).read_text("utf-8").strip()
+            Path(tmp).unlink(missing_ok=True)
+            if rc or not out:
+                rec["refcheck_status"] = f"FAILED (exit {rc}) in {secs:.0f} s (log: refcheck.log)"
+            else:
+                rec["refcheck_run"] = Path(out).name
+                full = json.loads((Path(out) / "refcheck.json").read_text("utf-8"))
+                rec["refcheck"] = {
+                    **{k: full.get(k) for k in REFCHECK_KEYS},
+                    "partial_units_k": full.get("partial_units_k", {}),
+                }
+                rec["refcheck_status"] = f"done in {secs:.0f} s: `{rec['refcheck_run']}`"
         done: list[str] = []
         rec["jobs"] = []
         for gen_id in gen_ids:
@@ -342,7 +400,8 @@ def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
         say(f"P2 STOPPED: {rec['error']}")
     finally:
         rec.setdefault("score_runs", [j["score_run"] for j in rec.get("jobs", [])])
-        runs.write_sources(folder, [*gen_ids, *rec["score_runs"]])
+        extra = [rec["refcheck_run"]] if "refcheck_run" in rec else []
+        runs.write_sources(folder, [*gen_ids, *extra, *rec["score_runs"]])
         (folder / "p2_summary.txt").write_text(report(rec), encoding="utf-8")
         (folder / "p2_result.json").write_text(
             json.dumps(rec, indent=2, default=str) + "\n", "utf-8"
@@ -353,7 +412,8 @@ def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
         handler.close()
     if not a.no_push:
         push = REPO / "scripts" / "push_results.sh"
-        for rid in [*rec["score_runs"], aid]:
+        refc = [rec["refcheck_run"]] if "refcheck_run" in rec else []
+        for rid in [*refc, *rec["score_runs"], aid]:
             if subprocess.run(["bash", str(push), rid]).returncode:
                 say(f"push of {rid} failed: push it alone with bash scripts/push_results.sh {rid}")
     print(report(rec), flush=True)
@@ -371,6 +431,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--gpu", default="0", help="the one card every scoring process uses")
     p.add_argument("--skip-tests", action="store_true", help="skip the shell tests (re-runs)")
+    p.add_argument("--skip-refcheck", action="store_true", help="skip the reference check")
     p.add_argument("--no-push", action="store_true")
     p.add_argument("--server-root", type=Path, default=None)
     a = p.parse_args(argv)

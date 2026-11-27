@@ -41,6 +41,9 @@ ALLOW_EXACT=(
   p7_curves.csv ssdjudge_result.json
   # D-220 schedule readouts (track readout-c): loss numbers, intervals and fixed wording only.
   readouts.json readouts.txt image_effect.csv
+  # M5 scoring (track p2-scoring): numbers and settings only; judge texts, pair caches and
+  # RadGraph annotations (they hold report text) stay on the server.
+  refcheck.json results_header.json guards.json corpus.json
   # P7 monitor job (track bt-monitor-score): scores, copy numbers, reference hashes (not text),
   # model outputs only; references.jsonl itself is never copied.
   monitor_scores.csv score_header.json reference_sha256.csv monitor_copy.csv reference_copy.csv

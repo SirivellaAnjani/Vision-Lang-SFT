@@ -65,14 +65,38 @@ def test_donors_and_copy(cfg) -> None:
     assert cfg.get("copy.calibration_targets") == copy_measures.CALIBRATION_TARGETS
 
 
-def test_open_keys_are_missing_not_guessed(cfg) -> None:
-    from vlsft.config import MissingValueError
+def test_medoid_method_and_final_scheme(cfg) -> None:
     from vlsft.data import medoid
 
     assert cfg.get("medoid.method") == medoid.METHOD  # D-185
-    for key in ("split.final_scheme",):
-        with pytest.raises(MissingValueError):
-            cfg.get(key)
+    # D-196 item 2: S-1 is not applied; T10 joins the test set (was ??? until 2026-11-27).
+    assert cfg.get("split.final_scheme") == "60_10_30"
+
+
+def test_positive_control_fill_order_matches_the_code(cfg) -> None:
+    """D-198: FP (specific) -> FN -> laterality -> generic; the code's pass order is TYPES."""
+    from vlsft import positive_control
+
+    token = {
+        "false_positive": "fp1",
+        "false_negative": "fn",
+        "laterality_swap": "lat",
+        "false_positive_generic": "fp2",
+    }
+    order = cfg.get("analysis.positive_control")["fill_order"]
+    assert tuple(token[t] for t in order) == positive_control.TYPES
+
+
+def test_secondary_margins_have_no_separate_entity_f1(cfg) -> None:
+    """D-172 R4(a): entity F1 is radgraph_simple, reported once."""
+    margins = cfg.get("analysis.margins.secondary_reference")
+    assert "radgraph_entity_f1" not in margins
+    assert "radgraph_simple" in margins
+
+
+def test_max_grad_norm_is_d213(cfg) -> None:
+    leaf = cfg.leaf("optim.max_grad_norm")
+    assert (leaf.value, leaf.status, leaf.decision) == (1.0, "decided", "D-213")
 
 
 def test_check_m1_config_passes_and_records_every_key(cfg) -> None:
