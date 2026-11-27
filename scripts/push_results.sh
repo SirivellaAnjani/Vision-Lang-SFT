@@ -39,6 +39,8 @@ ALLOW_EXACT=(
   medoid_rank_summary.json
   # P7 glue (track p7-glue): per-LR loss curves and the same-seed judge; numbers only.
   p7_curves.csv ssdjudge_result.json
+  # D-220 schedule readouts (track readout-c): loss numbers, intervals and fixed wording only.
+  readouts.json readouts.txt image_effect.csv
 )
 ALLOW_GLOBS=('scores*.jsonl' '*_summary.txt' 'p*_result.json')
 # Never pushed, whatever the lists above say: report text, images or per-case dataset tables
