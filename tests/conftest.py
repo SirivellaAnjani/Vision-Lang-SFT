@@ -47,6 +47,7 @@ def minimal_base() -> dict[str, Any]:
             "power_grid": leaf(7006),
             "n5_control": leaf(7007),
             "batchcheck": leaf(7008),
+            "reading_set": leaf(7009),
         },
         "thresholds": {"p4_max": leaf(0.5, "candidate")},
         "plain": 3,

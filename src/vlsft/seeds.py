@@ -34,6 +34,9 @@ USE_INDEX: Mapping[str, Mapping[str, int]] = {
     "power_grid": {"simulation": 0},  # D-153
     "n5_control": {"draw": 0},  # plan v5 N5 note
     "batchcheck": {"shuffle": 0},  # M5's batch check (D-174 §4.3 (b); M5 spec §3.9)
+    # D-165 R7 (track config-catchup, appended 2026-11-27); a G-15 second-coder use is
+    # appended here only if the user accepts G-15.
+    "reading_set": {"draws": 0},
 }
 AUX_PURPOSES = tuple(USE_INDEX)
 SPLIT_REDRAW_ATTEMPTS = 10  # D-089 item 4: re-draws with split+1, split+2, ... up to 10 attempts
