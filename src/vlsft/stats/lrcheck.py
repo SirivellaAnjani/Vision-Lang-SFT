@@ -180,6 +180,14 @@ def choose_lr(
     survivors = [lr for lr in grid if lr not in vetoed]
     if not survivors:
         raise LRCheckBug(f"every LR value was vetoed: {vetoed}")
+    if one_sided := sorted(
+        lr
+        for lr in reproduced
+        if not (any(s < lr for s in survivors) and any(s > lr for s in survivors))
+    ):  # review m1: the re-run exit belongs to the D-201 stop only
+        raise StatsError(
+            f"no_learning_reproduced names LR(s) {one_sided} that never hit D-201's stop"
+        )
 
     # --- D-201: a no-learning veto with learning survivors on both sides stops the check, before
     # rule 6 (a winner elsewhere must not hide the bug signature)

@@ -269,6 +269,9 @@ def test_reproduced_no_learning_veto_picks_lowest_loss_tie_lower():
     assert any("reproduced" in n for n in d.notes)
     with pytest.raises(StatsError, match="without a no-learning veto"):
         _choose(runs, no_learning_reproduced=[2e-4])
+    edge = [_run(5e-5, 1.0, seed=1, epoch1=6.0), _run(1e-4, 1.0, seed=1), _run(2e-4, 1.0, seed=1)]
+    with pytest.raises(StatsError, match="never hit D-201's stop"):
+        _choose(edge, no_learning_reproduced=[5e-5])  # a plain edge veto: no re-run exit
 
 
 def test_reproduced_veto_on_a_longer_grid_takes_the_lowest_loss_not_the_default():
