@@ -311,17 +311,20 @@ def d023_job(
             keep, d, f_m = delta_matrix(cells, m, v_ids, seeds)
             n_unr = n_test * (1 - f_m)
             n = round_half_up(n_unr)
-            # D-209's reading carried over: a metric with < 3 complete cases or a constant Delta
-            # is "degenerate, undetermined"; the other primaries are still read (check F4).
-            level = float(d023["seed_bound_level"])
-            point: dict[str, Any] = {}
+            # Missing scores are an input failure, never a label (re-check N1): stop the read.
             if len(keep) < 3:
-                why = f"{len(keep)} complete V cases"
-            elif float(np.ptp(d)) == 0.0:
+                raise D023Error(f"{m}: {len(keep)} complete V cases (scores missing); not read")
+            # D-209's reading carried over: a constant Delta (or SD_case 0) is "degenerate,
+            # undetermined"; the other primaries are still read (check F4). "Zero" means below
+            # 1e-12 of the score scale (at least 1), so float noise counts too (re-check N3).
+            level = float(d023["seed_bound_level"])
+            tiny = 1e-12 * max(float(np.max(np.abs(d))), 1.0)  # float noise on the score scale
+            point: dict[str, Any] = {}
+            if float(np.ptp(d)) <= tiny:
                 why = "Delta is constant over every complete case and seed"
             else:
                 point = five_seed_point(d, level) if mode == "final" else two_seed_point(d, level)
-                why = "" if point["sd_case"] > 0 else "SD_case is 0 on V"
+                why = "" if point["sd_case"] > tiny else "SD_case is 0 on V"
             if why:
                 degenerate[m] = {
                     "degenerate": True,
@@ -434,7 +437,8 @@ def d023_job(
             "draws": draws,
             "n_test": n_test,
             "per_metric": per_metric,
-            "self_check_ok": True,
+            "self_check_ok": bool(checks) and all(c["ok"] for c in checks.values()),
+            "self_check_ran_for": sorted(checks),
             "code_sha256": code,
             "code_frozen": mode == "final",
             "versions": {"numpy": np.__version__, "scipy": scipy.__version__},

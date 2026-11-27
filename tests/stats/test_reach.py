@@ -277,7 +277,17 @@ def _cfg(*, pin: bool | dict = False, max_rate: float | None = None):
     return cfg
 
 
-def _scores(root: Path, seeds: list[int], *, missing: bool = True, constant: str = "") -> list[str]:
+def _scores(
+    root: Path,
+    seeds: list[int],
+    *,
+    missing: bool = True,
+    constant: str = "",
+    jitter: float = 0.0,
+    unscored: str = "",
+) -> list[str]:
+    """Synthetic V scores. ``constant``: that metric's Delta is 0 (+ ``jitter`` float noise);
+    ``unscored``: that metric is missing in every real-image row but two."""
     rng = np.random.default_rng(7)
     case = {m: rng.normal(0, SD[m] * 0.8, len(V)) for m in SD}
     rows = []
@@ -297,6 +307,10 @@ def _scores(root: Path, seeds: list[int], *, missing: bool = True, constant: str
                 for m in SD:
                     noise = rng.normal(0, SD[m] * 0.6 * math.sqrt(5))
                     row[m] = 0.5 + (case[m][i] + noise if cond == "real" and m != constant else 0.0)
+                    if m == constant and cond == "real":
+                        row[m] += jitter * rng.standard_normal()
+                    if m == unscored and cond == "real" and i >= 2:
+                        row[m] = None
                 rows.append(row)
     if missing:
         rows[0]["green_sig_count"] = None  # a GREEN parse failure: missing, never 0 (D-080)
@@ -397,6 +411,24 @@ def test_a_degenerate_primary_is_undetermined_and_the_others_are_read(tmp_path: 
     assert r["degenerate"] and r["label"] == "undetermined (degenerate)"
     assert "M" in res["per_metric"]["rougeL_f1"]
     assert "UNDETERMINED" in (folder / "d023_summary.txt").read_text("utf-8")
+    assert res["self_check_ran_for"] == ["green_sig_count", "rougeL_f1"] and res["self_check_ok"]
+
+
+def test_float_noise_counts_as_degenerate_in_final_mode(tmp_path: Path) -> None:
+    # re-check N3/N7: D-209's scale-relative zero, in the binding mode
+    _scores(tmp_path, [1000, 2000, 3000, 4000, 5000], constant="rougeL_f1", jitter=1e-16)
+    _, res = _run(tmp_path, _cfg(pin=True), "final")
+    assert res["per_metric"]["rougeL_f1"]["degenerate"]
+    assert res["binding"] and not res["per_metric"]["radgraph_partial"].get("degenerate")
+
+
+def test_missing_scores_stop_the_read(tmp_path: Path) -> None:
+    # re-check N1: missing scores are an input failure, never a label
+    _scores(tmp_path, [9000, 8000], unscored="green_sig_count")
+    with pytest.raises(d023_read.D023Error, match="scores missing"):
+        _run(tmp_path, _cfg(), "p8")
+    (folder,) = list((tmp_path / "analysis").iterdir())
+    assert runs.read_status(folder).startswith("failed: D023Error")
 
 
 def test_weighted_five_seed_equals_explicit_resamples() -> None:

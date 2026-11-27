@@ -225,8 +225,13 @@ def w_shifted(g: np.ndarray, L: np.ndarray, c: float) -> np.ndarray:
 
 
 def pass_rate(g: np.ndarray, L: np.ndarray, x: float, c: float = 0.0) -> float:
-    """Direct pass rate at x = delta / SD_case under a true effect c * delta (any c)."""
-    return float(np.mean(np.abs(g + c * x) + L <= x))
+    """Direct pass rate at x = delta / SD_case under a true effect c * delta (any c).
+
+    Evaluated as |g / x + c| + L / x <= 1, which is the same condition but stays exact in
+    floating point when x is huge (a near-zero SD_case)."""
+    if not x > 0:
+        raise StatsError("x = delta / SD_case must be > 0")
+    return float(np.mean(np.abs(g / x + c) + L / x <= 1.0))
 
 
 def rho_index(rho_grid: np.ndarray, rho: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
