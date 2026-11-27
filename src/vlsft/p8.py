@@ -1,4 +1,4 @@
-"""P8 as one job (CLAUDE.md rule 12): generate on V -> D-113 gates -> score -> rule S-1 -> report.
+"""P8 as one job (CLAUDE.md rule 12): generate on V -> D-113 gates -> score -> report.
 
 Each stage is still its own job and folder (rule 27); this driver only chains them, stops at the
 first failure, and writes one report ``analysis/<ID>/p8_report.md`` (pushed with
@@ -10,11 +10,15 @@ alone with its own command (printed in the report).
    job), asserted to exist as ``checkpoint-<step>``.
 2. **Four V passes** (``vlsft.generate``): each seed with its image (``real``) and without
    (``no_image``), D-145 type (i). With two GPUs, one seed per GPU in parallel.
-3. **Gates** (``vlsft.p9gates``) before scoring (D-114 item 2; D-113).
-4. **Scoring** (``score/score.py gen``) in ``envs/score``.
-5. **S-1** (``vlsft.s1``) with the D-153 table (``--grid``) and D-154 predictions (``--refpool``).
+3. **Gates** (``vlsft.p9gates``), read before scoring (D-113, D-114 item 2). An empty-output
+   failure stops P8 (hard gate, D-093); an S4 fire is reported and pauses go/no-go for a bug hunt
+   at P9 (D-068), but scoring still runs.
+4. **Scoring** (``score/score.py gen``) in ``envs/score``: the V spread for D-023's pilot read.
 
-    python -m vlsft.p8 --p7 <A1 P7 ID> --grid <s1_grid ID> --refpool <refpool ID> --gpus 0 1
+**D-196 (2026-11-26):** P8 no longer chooses the split (60/10/30 is fixed), so rule S-1 is not a
+stage here. ``vlsft.s1`` stays for ablation A20 (report-only) and runs alone on P8's folders.
+
+    python -m vlsft.p8 --p7 <A1 P7 ID> --gpus 0 1
 """
 
 from __future__ import annotations
@@ -164,30 +168,28 @@ def report(rec: Mapping[str, Any]) -> str:
             f"- seed {m['seed']}: `{m['train_run']}` at `{m['checkpoint']}` "
             f"(best epoch {m['best_epoch']:g})"
         )
-    for k in ("gens", "gates", "score", "s1"):
+    for k in ("gens", "gates", "score"):
         if k in rec:
             v = rec[k]
             lines.append(
                 f"- {k}: " + ", ".join(f"`{x}`" for x in (v if isinstance(v, list) else [v]))
             )
-    if "s1_result" in rec:
-        r = rec["s1_result"]
-        lines += ["", f"**Split by rule S-1: {r['split']}** (final: {r['final']})", ""]
-        lines.append("| primary | counts (D-154) | P10 power n70 | P10 power n60 | K n70/n60 |")
-        lines.append("|---|---|---|---|---|")
-        for m, x in r["per_metric"].items():
-            lines.append(
-                f"| {m} | {r['counted'][m]} | {x['n70']['M']['power_p10']:.3f} | "
-                f"{x['n60']['M']['power_p10']:.3f} | {x['n70']['K']['reachable']}/"
-                f"{x['n60']['K']['reachable']} |"
-            )
+    if "gates_result" in rec:
+        g = rec["gates_result"]
+        lines += [
+            "",
+            f"**D-113 gates:** empty {'0 (pass)' if g['empty_pass'] else 'FAILED (hard)'}; S4 "
+            f"{'FIRES: pause go/no-go for a bug hunt (D-068)' if g['s4_fires'] else 'quiet'}; "
+            f"cap-hit {'above 1%: inspect each hit' if g['cap_inspect'] else 'within 1%'}",
+            "",
+            "Split: 60/10/30, fixed by D-196 (no S-1 at P8).",
+        ]
     if "error" in rec:
         lines += ["", f"**STOPPED:** {rec['error']}"]
-        done = [k for k in ("gens", "gates", "score", "s1") if k in rec]
+        done = [k for k in ("gens", "gates", "score") if k in rec]
         lines.append(
             f"Stages finished before the stop: {done or 'none'}. Re-run only the failed stage "
-            "with its own command (e.g. `python -m vlsft.s1 --score <id> --gates <id> "
-            "--grid <id> --refpool <id> --s4-bug-hunt-done` after an S4 bug hunt); "
+            "with its own command (e.g. `score/score.py ... gen --runs <gen IDs>` in envs/score); "
             "a finished stage is never re-run (rule 27)."
         )
     return "\n".join(lines) + "\n"
@@ -198,7 +200,7 @@ def p8_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
     aid = runs.build_analysis_id(phase="pilot", what="p8")
     folder = runs.create_job_folder(root / "analysis", aid)
     handler = manifest.setup_job_logging(folder)
-    rec: dict[str, Any] = {"p7": a.p7, "grid": a.grid, "refpool": a.refpool}
+    rec: dict[str, Any] = {"p7": a.p7}
     code = 1
     try:
         manifest.write_manifest(
@@ -215,6 +217,7 @@ def p8_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
         rec["gens"] = run_gens(gen_cmds(rec["models"], root), a.gpus)
         gates = run_step([py, "-m", "vlsft.p9gates", "--gen", *rec["gens"]], "D-113 gates")
         rec["gates"] = gates.name
+        rec["gates_result"] = json.loads((gates / "gates.json").read_text("utf-8"))
         env = {**os.environ, "UV_PROJECT_ENVIRONMENT": SCORE_ENV, "PYTHONDONTWRITEBYTECODE": "1"}
         score_cmd = [
             "uv",
@@ -240,25 +243,7 @@ def p8_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
             raise P8Error(f"scoring failed (exit {rc})")
         rec["score"] = Path(Path(tmp).read_text("utf-8").strip()).name
         Path(tmp).unlink(missing_ok=True)
-        s1_cmd = [
-            py,
-            "-m",
-            "vlsft.s1",
-            "--score",
-            rec["score"],
-            "--gates",
-            rec["gates"],
-            "--grid",
-            a.grid,
-            "--refpool",
-            a.refpool,
-        ]
-        if a.s4_bug_hunt_done:
-            s1_cmd.append("--s4-bug-hunt-done")
-        s1_folder = run_step(s1_cmd, "rule S-1")
-        rec["s1"] = s1_folder.name
-        rec["s1_result"] = json.loads((s1_folder / "s1_result.json").read_text("utf-8"))
-        runs.write_sources(folder, [*rec["gens"], rec["gates"], rec["score"], rec["s1"], a.p7])
+        runs.write_sources(folder, [*rec["gens"], rec["gates"], rec["score"], a.p7])
         code = 0
     except Exception as e:
         rec["error"] = f"{type(e).__name__}: {e}"
@@ -274,7 +259,7 @@ def p8_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
         handler.close()
     if code == 0 and not a.no_push:
         push = REPO / "scripts" / "push_results.sh"
-        for rid in [*rec["gens"], rec["gates"], rec["score"], rec["s1"], aid]:
+        for rid in [*rec["gens"], rec["gates"], rec["score"], aid]:
             if subprocess.run(["bash", str(push), rid]).returncode:
                 say(f"push of {rid} failed: push it alone with bash scripts/push_results.sh {rid}")
     print(report(rec), flush=True)
@@ -284,10 +269,7 @@ def p8_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m vlsft.p8", description=__doc__.splitlines()[0])
     p.add_argument("--p7", required=True, help="the image arm's P7 analysis ID (chosen LR)")
-    p.add_argument("--grid", required=True, help="vlsft.s1_grid analysis ID (built before V)")
-    p.add_argument("--refpool", required=True, help="vlsft.refpool analysis ID (D-154)")
     p.add_argument("--gpus", nargs="+", default=["0"], help="GPU indices; two = one seed each")
-    p.add_argument("--s4-bug-hunt-done", action="store_true")
     p.add_argument("--no-push", action="store_true")
     p.add_argument("--exclude", nargs="*", default=[], help="training run IDs to leave out")
     p.add_argument("--server-root", type=Path, default=None)

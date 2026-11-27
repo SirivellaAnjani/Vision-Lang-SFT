@@ -35,25 +35,24 @@ def test_four_v_passes_two_seeds_two_conditions() -> None:
     assert "checkpoint-60" in cmds[2][1]
 
 
-def test_report_shows_the_split_and_a_stop() -> None:
+def test_report_shows_the_gates_and_the_fixed_split_and_a_stop() -> None:
     rec = {
         "p7": "p7x",
         "models": [
             {"seed": 9000, "train_run": "t9", "checkpoint": "checkpoint-120", "best_epoch": 1.0}
         ],
         "gens": ["g1", "g2"],
-        "s1_result": {
-            "split": "70/10/20",
-            "final": False,
-            "counted": {"rougeL_f1": True},
-            "per_metric": {
-                "rougeL_f1": {
-                    "n70": {"M": {"power_p10": 0.9}, "K": {"reachable": True}},
-                    "n60": {"M": {"power_p10": 0.95}, "K": {"reachable": True}},
-                }
-            },
-        },
+        "gates_result": {"empty_pass": True, "s4_fires": True, "cap_inspect": False},
     }
     text = p8.report(rec)
-    assert "Split by rule S-1: 70/10/20" in text and "`g1`, `g2`" in text
+    assert "60/10/30, fixed by D-196" in text and "`g1`, `g2`" in text
+    assert "S4 FIRES" in text and "rule S-1" not in text.replace("no S-1", "")
     assert "STOPPED" in p8.report({"p7": "x", "error": "P8Error: boom"})
+
+
+def test_cli_no_longer_takes_s1_inputs() -> None:
+    import contextlib
+    import io
+
+    with pytest.raises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+        p8.main(["--p7", "x", "--grid", "g"])
