@@ -1,0 +1,79 @@
+# D-147 positive-control lexicon v2.2 (track `tau-lexicon`). v2.1 accepted 2026-11-26 (D-197); v2.2 = fixes from the
+# 2026-11-26 re-checks, accepted 2026-11-26 (D-212). Frozen by its SHA-256 pin before P2's swap check.
+# 11 of CheXpert's 12 pathology observations, phrases as in the pinned files (no additions; prefix matching gives
+# plurals); per-observation unmention lists; narrow generic pattern; post-negation markers; no severity words in
+# false-negative clauses; "middle lobe" has no counterpart.
+# Content of code `configs/pc_lexicon-v1.yaml` (m6 commits it).
+# Sources: CheXpert labeler @ 44ddeb3 (phrases/mention, phrases/unmention, patterns/*), NegEx v1.2 @ d136b97
+# (negex_triggers.txt), our 01_dataset.md l.155-169 (IU generic phrases) and 09_method_error_analysis.md l.343-357 (sides).
+# Patterns are case-insensitive Python regexes. The code adds a leading \b to every pattern (finding phrases are prefix
+# matches, as in CheXpert, so plurals follow) and a trailing \b to cue lists.
+version: 1
+
+# CheXpert pathology observations, minus Enlarged Cardiomediastinum (attribute-style: polarity comes from
+# "normal/enlarged/stable" wording, not "no"). Left out of the kept observations' phrase lists: the attribute-style
+# heart mentions (the heart, heart size, cardiac size/shadow/contour/silhouette) and the edema phrases CheXpert reads
+# as uncertain unless negated (vascular congestion, pulmonary congestion, indistinctness, vascular prominence),
+# plus "infection"/"infectious" (too broad). Everything else is verbatim, stems kept as stems.
+findings:
+  atelectasis: ['atelecta\w*', 'collapse']
+  cardiomegaly: ['cardiomegaly', 'cardiac enlargement', 'enlarged heart']
+  consolidation: ['consolidat\w*']
+  edema: ['edema', 'heart failure', 'chf']
+  fracture: ['fracture']
+  lung_lesion: ['mass', 'nodular densit(?:y|ies)', 'nodular opacit(?:y|ies)', 'nodular opacification', 'nodule', 'lump', 'cavitary lesion', 'carcinoma', 'neoplasm', 'tumor']
+  lung_opacity: ['opaci\w*', 'decreased translucency', 'increased density', 'airspace disease', 'air-space disease', 'air space disease', 'infiltrate', 'infiltration', 'interstitial marking', 'interstitial pattern', 'interstitial lung', 'reticular pattern', 'reticular marking', 'reticulation', 'parenchymal scarring', 'peribronchial thickening', 'wall thickening', 'scar']
+  pleural_effusion: ['pleural fluid', 'effusion']
+  pleural_other: ['pleural thickening', 'fibrosis', 'fibrothorax', 'pleural scar', 'pleural parenchymal scar', 'pleuro-parenchymal scar', 'pleuro-pericardial scar']
+  pneumonia: ['pneumonia', 'infectious process']
+  pneumothorax: ['pneumothorax', 'pneumothoraces']
+
+# Per observation, as in CheXpert phrases/unmention: a match overlapping one of these is not that observation.
+unmention:
+  lung_lesion: ['calcified nodul\w*', 'massive', 'massengale', 'mass effect']   # 'mass effect' added in v2.2 (not a lesion)
+  lung_opacity: ['pleural scar\w*']
+  pleural_effusion: ['pericardial effusions?']
+
+# Generic normal statements (IU boilerplate, 01_dataset.md l.155-169), matched against a whole clause.
+# Only chest-wide wording: "acute/active" + up to 3 words from `middle`, then a noun. "osseous/bony" etc. are not included.
+generic_normal:
+  pattern: '(?:there (?:is|are) )?(?:no|negative for)\s+(?:(?:radiographic|definite)\s+)?(?:evidence of\s+)?(?:acute|active)(?:\s+(?:{middle})){0,3}\s+(?:abnormalit(?:y|ies)|disease|process|findings?|pathology|changes?)(?:\s+(?:identified|demonstrated|seen))?'
+  middle: ['or', 'and', 'acute', 'active', 'cardiopulmonary', 'cardiac', 'pulmonary', 'intrathoracic', 'thoracic', 'chest', 'lung', 'radiographic']
+  delete: ['no', 'negative for']        # "No acute cardiopulmonary abnormality" -> "Acute cardiopulmonary abnormality"
+
+# Cues that may open a false-positive site (clause-initial). `delete` = token(s) removed by the edit.
+negation_cues:
+  - {cue: 'there (?:is|are) no', delete: 'no'}
+  - {cue: 'no', delete: 'no'}
+  - {cue: 'negative for', delete: 'negative for'}
+# Pre-finding markers that make a mention negated (for the agreement test; never open an edit site).
+negation_markers: ['no', 'not', 'without', 'negative for', 'free of', 'clear of', 'absence of', 'rather than', 'resolved', 'resolution of', 'removed', 'removal of', 'no longer', 'unremarkable for']
+# Post-finding markers (CheXpert "XXX has resolved / is no longer seen / absent"; NegEx POST) that make it negated.
+post_negation_markers: ['(?:is|are|was|were|has been|have been) (?:not|no longer)', 'absent', 'resolved', 'has resolved', 'have resolved', 'cleared', 'not (?:seen|identified|visualized|present|evident|demonstrated|apparent)']
+
+# A clause with any of these is never a site (CheXpert pre/post-negation uncertainty; NegEx PREP/POSP).
+# Rule-out wording is excluded because the sources disagree (CheXpert: negated; NegEx: possible / negated).
+uncertainty_cues: ['cannot (?:be )?exclude\w*', 'not (?:entirely )?excluded', 'cannot rule out', 'rule out', 'ruled out', 'r/o', 'no new', 'may', 'might', 'could', 'would', 'can', 'possibl\w*', 'possibility', 'probabl\w*', 'presumabl\w*', 'questionabl\w*', 'suspect\w*', 'suspicious', 'worrisome', 'likely', 'unlikely', 'question of', 'concern\w*', 'consider\w*', 'favor\w*', 'suggest\w*', 'represent\w*', 'reflect\w*', 'consistent with', 'compatible with', 'differential', 'versus', 'vs', 'and/or', 'correlat\w*', 'borderline', 'evaluated', 'not well visualized', 'obscured', 'not clearly seen', 'not appreciated', 'stable', 'unchanged', 'similar']
+pseudo_negations: ['no change', 'no interval change', 'no significant (?:interval )?change', 'no definite change', 'no increase', 'no suspicious change', 'not necessarily', 'not only']
+terminators: ['but', 'however', 'nevertheless', 'yet', 'though', 'although', 'still', 'aside from', 'except', 'apart from', 'secondary to']
+# Change-over-time wording: never a false-negative or laterality site.
+change_words: ['resolv\w*', 'resolution', 'clearing', 'cleared', 'improv\w*', 'decreas\w*', 'increas\w*', 'interval', 'previous\w*', 'prior', 'no longer', 'removed', 'new', 'healed', 'old', 'chronic']
+# Chronic/incidental wording: a clause with any of these is never a specific site (FP1, FN, laterality),
+# so every specific edit concerns a current finding (Opus meaning check m3).
+chronic_terms: ['scar\w*', 'calcif\w*', 'granulom\w*', 'fibros\w*', 'fibrotic', 'healed', 'old', 'chronic']
+# Severity words (v2.2): a false-negative clause may contain none of them anywhere ("No pneumothorax is large" is ambiguous).
+severity_words: ['small', 'tiny', 'trace', 'minimal', 'mild', 'moderate', 'large', 'marked', 'severe', 'significant', 'massive']
+# Words allowed before the finding at the start of a false-negative clause. No severity words
+# (small, mild, large, ...): "No mild cardiomegaly" can read as "not mild" (Fable check F9).
+fn_modifiers: ['left', 'right', 'upper', 'middle', 'lower', 'lobe', 'basilar', 'basal', 'apical', 'base', 'pleural', 'focal', 'patchy', 'subsegmental', 'linear', 'plate-like', 'streaky', 'lingular', 'retrocardiac', 'perihilar', 'lung', 'pulmonary', 'interstitial', 'airspace']
+
+laterality:
+  left: ['left', 'LUL', 'LLL']
+  right: ['right', 'RUL', 'RLL']
+  no_counterpart: ['RML', 'lingula\w*', 'middle lobe']        # case excluded
+  bilateral: ['bilateral\w*', 'bibasilar', 'bibasal', 'both', 'bilat']   # case excluded
+  skip: ['decubitus', 'heart border', 'atri\w+', 'ventric\w+', 'hemidiaphragm', 'shoulder', 'humer\w*', 'clavicle', 'breast', 'axilla\w*', 'neck', 'chest wall', 'upper extremity', 'abdom\w*', 'bowel', '(?:over|in) the (?:superior |left |right )?heart', 'greater than', 'rightward', 'right-sided', 'left-sided']
+
+rules: |
+  Binding text: research/d147_lexicon_choice.md section 5 (v2). The reference implementation is
+  research/tables/d147_pc_rules.py; where they differ, section 5 wins and the code is a bug.
