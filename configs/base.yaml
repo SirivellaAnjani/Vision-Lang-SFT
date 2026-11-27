@@ -155,17 +155,20 @@ lrcheck:
   flags:
     ma_window: {value: 20, status: decided, decision: D-067, source: "D-067: the 20-step moving average of the training loss", proposed_by: ours, decides: user, needed_by: P7}
     ma_rise_run: {value: 20, status: decided, decision: D-067, source: "D-067: rising for 20 logged steps in a row, after warm-up", proposed_by: ours, decides: user, needed_by: P7}
-    ma_rise_strict: {value: true, status: candidate, source: "D-067 says 'rising'; strictly greater than the previous average is our reading (the Trainer logs loss rounded, so ties occur). Can move the LR through D-098", proposed_by: Claude, decides: user, needed_by: P7}
-    ma_window_after_warmup: {value: true, status: candidate, source: "D-067 'after warm-up': our reading is that the averaging window holds post-warm-up steps only (false: windows may reach into warm-up, rises still counted only after it). Can move the LR through D-098", proposed_by: Claude, decides: user, needed_by: P7}
+    ma_rise_strict: {value: true, status: decided, decision: D-206, source: "D-206 (Ask 2 A8): a tie is not a rise; compared exactly as loss[i] > loss[i - ma_window] (tie fix)", proposed_by: Claude, decides: user, needed_by: P7}
+    ma_window_after_warmup: {value: true, status: decided, decision: D-206, source: "D-206 (Ask 2 A8): the averaging window holds post-warm-up steps only", proposed_by: Claude, decides: user, needed_by: P7}
     clip_share: {value: 0.5, status: decided, decision: D-067, source: "D-067: more than 50% of logged steps with pre-clip grad norm above optim.max_grad_norm (Tuning Playbook); report-only", proposed_by: ours, decides: user, needed_by: P7}
     spike_sd: {value: 3.2, status: decided, decision: D-067, source: "D-067; Wortsman et al. 2023 App. D (arXiv 2304.13013): loss above running mean + 3.2 running SD; report-only", proposed_by: ours, decides: user, needed_by: P7}
-    spike_window: {value: 20, status: candidate, source: "Wortsman's running window is unknown (research/pilot_instability_and_collapse_thresholds.md l.199); 20 post-warm-up steps, matching ma_window, is our choice; report-only, never moves the LR", proposed_by: Claude, decides: user, needed_by: P7}
-  vetoed_default: {value: "???", status: open, source: "research/m2_lrcheck_gaps_choice.md G1 (second ask before P7)", proposed_by: ours, decides: user, needed_by: P7}
-  single_survivor: {value: "???", status: open, source: "research/m2_lrcheck_gaps_choice.md G2", proposed_by: ours, decides: user, needed_by: P7}
-  edge_value_loses: {value: "???", status: open, source: "research/m2_lrcheck_gaps_choice.md G3", proposed_by: ours, decides: user, needed_by: P7}
-  step_down_no_unflagged_lower: {value: "???", status: open, source: "research/m2_lrcheck_gaps_choice.md G4a", proposed_by: ours, decides: user, needed_by: P7}
-  step_down_extended_grid: {value: "???", status: open, source: "research/m2_lrcheck_gaps_choice.md G4b", proposed_by: ours, decides: user, needed_by: P7}
-  seed_gap_definition: {value: "???", status: open, source: "research/m2_lrcheck_gaps_choice.md G5", proposed_by: ours, decides: user, needed_by: P7}
+    spike_window: {value: 50, status: decided, decision: D-207, source: "D-207 (Ask 2 A9): running mean/SD over the previous 50 post-warm-up losses; report-only", proposed_by: Claude, decides: user, needed_by: P7}
+    spike_min_deviations: {value: 2, status: decided, decision: D-207, source: "D-207: a spike event needs >= 2 deviations (Wortsman et al. 2023 App. D 'multiple deviations in an interval of 10'); report-only", proposed_by: Claude, decides: user, needed_by: P7}
+    spike_max_gap: {value: 9, status: decided, decision: D-207, source: "D-207: deviations at most 9 steps apart chain into one cluster (both inside a 10-step interval)", proposed_by: Claude, decides: user, needed_by: P7}
+  vetoed_default: {value: nan_next_lower_nolearn_both_sides_stop_else_argmin_tie_lower, status: decided, decision: D-201, source: "D-201 (Ask 2 A1; research/ask2_lr_rules_report.md)", proposed_by: ours, decides: user, needed_by: P7}
+  single_survivor: {value: take_no_extend, status: decided, decision: D-202, source: "D-202 (Ask 2 A2)", proposed_by: ours, decides: user, needed_by: P7}
+  edge_value_loses: {value: keep_original_grid_choice, status: decided, decision: D-203, source: "D-203 (Ask 2 A3)", proposed_by: ours, decides: user, needed_by: P7}
+  step_down_no_unflagged_lower: {value: original_if_rule6_choice_else_lowest_reached, status: decided, decision: D-204, source: "D-204 (Ask 2 A4, rule T)", proposed_by: ours, decides: user, needed_by: P7}
+  step_down_extended_grid: {value: skip_vetoed_cap2_then_g4a, status: decided, decision: D-204, source: "D-204 (Ask 2 A6)", proposed_by: ours, decides: user, needed_by: P7}
+  seed_gap_definition: {value: d087_best_vs_best_frozen_pairs_s8000_veto_once, status: decided, decision: D-205, source: "D-205 (Ask 2 A7); computed by vlsft.p7 --with-seed-gap", proposed_by: ours, decides: user, needed_by: P7}
+  edge_propagation: {value: r1_both_bt_schedules_frozen_verdict_wait_final_seedleg, status: candidate, source: "D-208 (Ask 2 A10); candidate until the code commit that implements it", proposed_by: ours, decides: user, needed_by: P7}
 
 split_rule:
   multiplier: {value: 3.41, status: decided, decision: D-114, source: "D-114 item 6; reported only after D-153 item 4", proposed_by: ours, decides: user, needed_by: P8}
@@ -221,11 +224,11 @@ ceiling_hit:
 shadow:
   patience: {value: [1, 2, 4], status: decided, decision: D-031, source: "D-031", proposed_by: ours, decides: user, needed_by: P7}
   threshold: {value: 0.0, status: decided, decision: D-031, source: "D-031", proposed_by: ours, decides: user, needed_by: P7}
-  monitor_metrics: {value: "???", status: open, source: "G7; research/early_stopping_text_arm.md §6.4 names ROUGE-L, copy and template rates", proposed_by: ours, decides: user, needed_by: P7}
-  monitor_resamples: {value: "???", status: open, source: "G7", proposed_by: ours, decides: user, needed_by: P7}
-  loss_gap_resamples: {value: "???", status: open, source: "G7", proposed_by: ours, decides: user, needed_by: P7}
-  ci_level: {value: "???", status: open, source: "G7", proposed_by: ours, decides: user, needed_by: P7}
-  monitor_resample_unit: {value: "???", status: open, source: "G7", proposed_by: ours, decides: user, needed_by: P7}
+  monitor_metrics: {value: [rougeL_f1, copy_rate, template_rate], status: decided, decision: D-210, source: "D-210 (Ask 2 B2); research/early_stopping_text_arm.md §6.4", proposed_by: ours, decides: user, needed_by: P7}
+  monitor_resamples: {value: 10000, status: decided, decision: D-210, source: "D-210 (Ask 2 B2) (D-038 count)", proposed_by: ours, decides: user, needed_by: P7}
+  loss_gap_resamples: {value: 2000, status: decided, decision: D-210, source: "D-210 (Ask 2 B2) (guide §4 item 5)", proposed_by: ours, decides: user, needed_by: P7}
+  ci_level: {value: 0.95, status: decided, decision: D-210, source: "D-210 (Ask 2 B2) (D-038)", proposed_by: ours, decides: user, needed_by: P7}
+  monitor_resample_unit: {value: duplicate_group, status: decided, decision: D-210, source: "D-210 (Ask 2 B2) (extends D-100 to this validation check)", proposed_by: ours, decides: user, needed_by: P7}
 
 tracking:
   report_to: {value: [wandb], status: decided, decision: D-060, source: "D-060; considerations B1 (set explicitly)", proposed_by: ours, decides: user, needed_by: P3}

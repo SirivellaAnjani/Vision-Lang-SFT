@@ -36,6 +36,27 @@ def _units(unit: str, group_ids: Any, case_ids: Any) -> tuple[Any, Any]:
     raise StatsError(f"unknown resample unit {unit!r}; allowed {UNITS}")
 
 
+# Ask 2 (D-201-D-205): the rule each gap key names is the one `choose_lr` implements. Any other
+# value refuses, so a config can never claim a rule the code does not apply.
+IMPLEMENTED_GAP_RULES = {
+    "lrcheck.vetoed_default": "nan_next_lower_nolearn_both_sides_stop_else_argmin_tie_lower",
+    "lrcheck.single_survivor": "take_no_extend",
+    "lrcheck.edge_value_loses": "keep_original_grid_choice",
+    "lrcheck.step_down_no_unflagged_lower": "original_if_rule6_choice_else_lowest_reached",
+    "lrcheck.step_down_extended_grid": "skip_vetoed_cap2_then_g4a",
+    "lrcheck.seed_gap_definition": "d087_best_vs_best_frozen_pairs_s8000_veto_once",
+}
+
+
+def check_gap_rules(cfg: Config) -> None:
+    """Read every Ask 2 gap key (a ``???`` raises ``MissingValueError``) and refuse a value the
+    code doesn't implement."""
+    for key, implemented in IMPLEMENTED_GAP_RULES.items():
+        value = cfg.get(key)
+        if value != implemented:
+            raise StatsError(f"{key} = {value!r}, but the code implements {implemented!r}")
+
+
 def lr_check(
     cfg: Config,
     runs: Sequence[LRRun],
@@ -44,8 +65,13 @@ def lr_check(
     extended_by_this_arm: bool,
     group_ids: Any,
     case_ids: Any,
+    seed_gap_extension: float | None = None,
+    extra_vetoes: Mapping[float, str] | None = None,
+    no_learning_reproduced: Sequence[float] = (),
 ) -> LRDecision:
-    """Guide §4 rule with D-067, D-087, D-098, D-163 (stream ``bootstrap/lr_check``)."""
+    """Guide §4 rule with D-067, D-087, D-098, D-163 and Ask 2 D-201-D-205 (stream
+    ``bootstrap/lr_check``)."""
+    check_gap_rules(cfg)
     decider, report = _units(cfg.get("lrcheck.resample_unit"), group_ids, case_ids)
     return choose_lr(
         runs,
@@ -62,6 +88,9 @@ def lr_check(
         step_down_flag=cfg.get("lrcheck.step_down_flag"),
         step_down_max=cfg.get("lrcheck.step_down_max"),
         extended_by_this_arm=extended_by_this_arm,
+        seed_gap_extension=seed_gap_extension,
+        extra_vetoes=extra_vetoes,
+        no_learning_reproduced=no_learning_reproduced,
     )
 
 

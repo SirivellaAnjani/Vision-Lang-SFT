@@ -5,7 +5,7 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 
 ## Arm A1
 
-39 value(s) not final.
+26 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
@@ -14,15 +14,7 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `data.views` | 'frontal_only' | candidate | P0 | user | register #6 (pinned D-094); TA Q10 |
 | `generation.max_new_tokens` | 128 | candidate | P1 | user | guide §3 row 18 (>99% of impressions); D-093 cap-hit rule |
 | `lora.bias` | 'none' | candidate | P3 | user | guide §3 row 19 (framework default, stated); plan l.913-935 asserts it |
-| `lrcheck.edge_value_loses` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G3 |
-| `lrcheck.flags.ma_rise_strict` | True | candidate | P7 | user | D-067 says 'rising'; strictly greater than the previous average is our reading (the Trainer logs loss rounded, so ties occur). Can move the LR through D-098 |
-| `lrcheck.flags.ma_window_after_warmup` | True | candidate | P7 | user | D-067 'after warm-up': our reading is that the averaging window holds post-warm-up steps only (false: windows may reach into warm-up, rises still counted only after it). Can move the LR through D-098 |
-| `lrcheck.flags.spike_window` | 20 | candidate | P7 | user | Wortsman's running window is unknown (research/pilot_instability_and_collapse_thresholds.md l.199); 20 post-warm-up steps, matching ma_window, is our choice; report-only, never moves the LR |
-| `lrcheck.seed_gap_definition` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G5 |
-| `lrcheck.single_survivor` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G2 |
-| `lrcheck.step_down_extended_grid` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G4b |
-| `lrcheck.step_down_no_unflagged_lower` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G4a |
-| `lrcheck.vetoed_default` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G1 (second ask before P7) |
+| `lrcheck.edge_propagation` | 'r1_both_bt_schedules_frozen_verdict_wait_final_seedleg' | candidate | P7 | user | D-208 (Ask 2 A10); candidate until the code commit that implements it |
 | `optim.lr` | 0.0001 | candidate | P3 | P7 | D-057 default; P7 (the LR check) chooses it per arm; --lr overrides it per run |
 | `optim.max_grad_norm` | 1.0 | candidate | P3 | user | guide §3 row 12 (framework default, stated); one global norm over LoRA + merger |
 | `optim.name` | 'adamw_torch_fused' | candidate | P3 | user | D-074 says set optim explicitly; this is transformers 4.57.6's default at torch >= 2.8 (D-074 consequences) |
@@ -34,11 +26,6 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `scoring.models.scorers_dir` | 'models/scorers-v1' | candidate | scorer warm-up | Claude (rule 19) | M5 spec §2.4; P-M5-3 (lands with D-173's tree change) |
 | `scoring.parallel_cards` | False | candidate | main-run scoring | Claude (rule 19) | M5 spec §3.5: true only if the §3.9 cross-card pass shows identical judge text on every pair |
 | `scoring.too_short.as_missing` | False | candidate | after P2 | user | D-080 item 4: true if P2 shows an empty hypothesis gets 0 significant errors |
-| `shadow.ci_level` | '???' | **missing** | P7 | user | G7 |
-| `shadow.loss_gap_resamples` | '???' | **missing** | P7 | user | G7 |
-| `shadow.monitor_metrics` | '???' | **missing** | P7 | user | G7; research/early_stopping_text_arm.md §6.4 names ROUGE-L, copy and template rates |
-| `shadow.monitor_resample_unit` | '???' | **missing** | P7 | user | G7 |
-| `shadow.monitor_resamples` | '???' | **missing** | P7 | user | G7 |
 | `split.final_scheme` | '???' | **missing** | P8 freeze | user | D-114: P8 chooses 70_10_20 or 60_10_30; nothing reads it before |
 | `split.fold_map` | {'T20': [0, 1], 'T10': [2], 'V': [3], 'R': [4, 5, 6, 7, 8, 9]} | candidate | P0 | user | register #8 (candidate [Claude]); 10 folds, then the seeded permutation |
 | `split.n_folds` | 10 | candidate | P0 | user | register #8 (candidate [Claude]) |
@@ -51,7 +38,7 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 
 ## Arm Bt
 
-39 value(s) not final.
+26 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
@@ -60,15 +47,7 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `data.views` | 'frontal_only' | candidate | P0 | user | register #6 (pinned D-094); TA Q10 |
 | `generation.max_new_tokens` | 128 | candidate | P1 | user | guide §3 row 18 (>99% of impressions); D-093 cap-hit rule |
 | `lora.bias` | 'none' | candidate | P3 | user | guide §3 row 19 (framework default, stated); plan l.913-935 asserts it |
-| `lrcheck.edge_value_loses` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G3 |
-| `lrcheck.flags.ma_rise_strict` | True | candidate | P7 | user | D-067 says 'rising'; strictly greater than the previous average is our reading (the Trainer logs loss rounded, so ties occur). Can move the LR through D-098 |
-| `lrcheck.flags.ma_window_after_warmup` | True | candidate | P7 | user | D-067 'after warm-up': our reading is that the averaging window holds post-warm-up steps only (false: windows may reach into warm-up, rises still counted only after it). Can move the LR through D-098 |
-| `lrcheck.flags.spike_window` | 20 | candidate | P7 | user | Wortsman's running window is unknown (research/pilot_instability_and_collapse_thresholds.md l.199); 20 post-warm-up steps, matching ma_window, is our choice; report-only, never moves the LR |
-| `lrcheck.seed_gap_definition` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G5 |
-| `lrcheck.single_survivor` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G2 |
-| `lrcheck.step_down_extended_grid` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G4b |
-| `lrcheck.step_down_no_unflagged_lower` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G4a |
-| `lrcheck.vetoed_default` | '???' | **missing** | P7 | user | research/m2_lrcheck_gaps_choice.md G1 (second ask before P7) |
+| `lrcheck.edge_propagation` | 'r1_both_bt_schedules_frozen_verdict_wait_final_seedleg' | candidate | P7 | user | D-208 (Ask 2 A10); candidate until the code commit that implements it |
 | `optim.lr` | 0.0001 | candidate | P3 | P7 | D-057 default; P7 (the LR check) chooses it per arm; --lr overrides it per run |
 | `optim.max_grad_norm` | 1.0 | candidate | P3 | user | guide §3 row 12 (framework default, stated); one global norm over LoRA + merger |
 | `optim.name` | 'adamw_torch_fused' | candidate | P3 | user | D-074 says set optim explicitly; this is transformers 4.57.6's default at torch >= 2.8 (D-074 consequences) |
@@ -80,11 +59,6 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `scoring.models.scorers_dir` | 'models/scorers-v1' | candidate | scorer warm-up | Claude (rule 19) | M5 spec §2.4; P-M5-3 (lands with D-173's tree change) |
 | `scoring.parallel_cards` | False | candidate | main-run scoring | Claude (rule 19) | M5 spec §3.5: true only if the §3.9 cross-card pass shows identical judge text on every pair |
 | `scoring.too_short.as_missing` | False | candidate | after P2 | user | D-080 item 4: true if P2 shows an empty hypothesis gets 0 significant errors |
-| `shadow.ci_level` | '???' | **missing** | P7 | user | G7 |
-| `shadow.loss_gap_resamples` | '???' | **missing** | P7 | user | G7 |
-| `shadow.monitor_metrics` | '???' | **missing** | P7 | user | G7; research/early_stopping_text_arm.md §6.4 names ROUGE-L, copy and template rates |
-| `shadow.monitor_resample_unit` | '???' | **missing** | P7 | user | G7 |
-| `shadow.monitor_resamples` | '???' | **missing** | P7 | user | G7 |
 | `split.final_scheme` | '???' | **missing** | P8 freeze | user | D-114: P8 chooses 70_10_20 or 60_10_30; nothing reads it before |
 | `split.fold_map` | {'T20': [0, 1], 'T10': [2], 'V': [3], 'R': [4, 5, 6, 7, 8, 9]} | candidate | P0 | user | register #8 (candidate [Claude]); 10 folds, then the seeded permutation |
 | `split.n_folds` | 10 | candidate | P0 | user | register #8 (candidate [Claude]) |

@@ -121,14 +121,13 @@ def test_edge_extension_lost_but_original_still_clearly_best():
     assert any("edge extension lost" in n for n in d.notes)
 
 
-def test_chain_ending_flagged_raises_the_g4a_key():
-    """F-6: the specific key, not either."""
+def test_chain_ending_flagged_keeps_the_default_by_rule_t():
+    """F-6 superseded by D-204: a chain ending flagged with nothing lower keeps the default."""
     lrs = (2.5e-5, 5e-5, 1e-4, 2e-4, 4e-4)
     flagged = {2.5e-5, 5e-5, 1e-4}
     runs = [_run(lr, 1.0, flags=("rising_ma",) if lr in flagged else ()) for lr in lrs]
-    with pytest.raises(NeedsDecision) as e:
-        _choose(runs)
-    assert e.value.key == "lrcheck.step_down_no_unflagged_lower"
+    d = _choose(runs)
+    assert (d.chosen_lr, d.reason) == (1e-4, "default")
 
 
 def test_nan_curve_vetoed_as_nan_inf():

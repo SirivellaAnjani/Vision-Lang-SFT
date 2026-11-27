@@ -1,11 +1,12 @@
-"""M2 LR-check comparison rule (spec §2.7; guide §4; D-057, D-067, D-087, D-098, D-163)."""
+"""M2 LR-check comparison rule (spec §2.7; guide §4; D-057, D-067, D-087, D-098, D-163; Ask 2
+D-201-D-205)."""
 
 from __future__ import annotations
 
 import numpy as np
 import pytest
 
-from vlsft.stats.errors import LRCheckBug, NeedsDecision
+from vlsft.stats.errors import LRCheckBug, LRCheckStop, StatsError
 from vlsft.stats.lrcheck import LRRun, choose_lr
 
 GRID = (5e-5, 1e-4, 2e-4)
@@ -161,64 +162,125 @@ def test_flagged_default_no_lower_value_kept():
     assert any("flagged LR kept" in n for n in d.notes)
 
 
-def test_flagged_chain_ending_flagged_needs_decision():
-    """G4a: after a step, the chain ends on a flagged value with no lower value."""
+def test_flagged_default_chain_ending_flagged_keeps_default():
+    """D-204 rule (T): stepped from the default to a flagged 5e-5 with nothing lower -> the
+    default (a guide rule 6 choice) is kept."""
     runs = [
         _run(5e-5, 1.0, seed=1, flags=("rising_ma",)),
         _run(1e-4, 1.0, seed=1, flags=("rising_ma",)),
         _run(2e-4, 1.0, seed=1),
     ]
-    with pytest.raises(NeedsDecision) as e:
-        _choose(runs)
-    assert e.value.key == "lrcheck.step_down_no_unflagged_lower"
-
-
-def test_extended_grid_two_step_cap_needs_decision():
-    """G4b on a 5-value grid (extension run in every arm): two flagged steps, cap reached."""
-    lrs = (2.5e-5, 5e-5, 1e-4, 2e-4, 4e-4)
-    flags = {5e-5: ("rising_ma",), 1e-4: ("rising_ma",)}
-    runs = [_run(lr, 1.0, seed=1, flags=flags.get(lr, ())) for lr in lrs]
-    runs[0] = _run(2.5e-5, 1.0, seed=1, flags=("rising_ma",))
-    with pytest.raises(NeedsDecision) as e:
-        _choose(runs)
-    assert e.value.key in {
-        "lrcheck.step_down_no_unflagged_lower",
-        "lrcheck.step_down_extended_grid",
-    }
-
-
-def test_flagged_default_two_steps_on_extended_grid():
-    """Spec §4.3 caveat: two step-downs are possible on an extended grid."""
-    lrs = (2.5e-5, 5e-5, 1e-4, 2e-4, 4e-4)
-    flags = {5e-5: ("rising_ma",), 1e-4: ("rising_ma",)}
-    runs = [_run(lr, 1.0, seed=1, flags=flags.get(lr, ())) for lr in lrs]
     d = _choose(runs)
-    assert d.chosen_lr == 2.5e-5
-    assert len(d.step_downs) == 2
+    assert d.chosen_lr == 1e-4 and d.reason == "default"
+    assert any("rule T" in n and "rule 6 choice" in n for n in d.notes)
 
 
-def test_vetoed_default_without_winner_needs_decision():
-    """G1."""
+def test_extended_grid_every_lower_value_flagged_keeps_default():
+    """D-204 on a 5-value grid: two flagged steps reach a flagged bottom -> back to the default."""
+    lrs = (2.5e-5, 5e-5, 1e-4, 2e-4, 4e-4)
+    flagged = {2.5e-5, 5e-5, 1e-4}
+    runs = [_run(lr, 1.0, seed=1, flags=("rising_ma",) if lr in flagged else ()) for lr in lrs]
+    d = _choose(runs)
+    assert d.chosen_lr == 1e-4 and d.reason == "default"
+
+
+def test_cap_hit_with_an_unflagged_value_below_uses_rule_t():
+    """D-204 (G4b): the cap ends on a flagged value while an unflagged one lies lower -> rule (T)
+    (a default goes back to the default)."""
+    lrs = (2.5e-5, 5e-5, 1e-4, 2e-4, 4e-4)
+    flagged = {5e-5, 1e-4}
+    runs = [_run(lr, 1.0, seed=1, flags=("rising_ma",) if lr in flagged else ()) for lr in lrs]
+    d = _choose(runs, step_down_max=1)
+    assert (d.chosen_lr, d.reason) == (1e-4, "default")
+    assert d.step_downs == [(1e-4, 5e-5)] and any("rule T" in n for n in d.notes)
+
+
+def test_gap_pick_steps_to_the_lowest_flagged_value():
+    """D-204 rule (T): a G1 pick (no rule 6 backing) moves to the lowest flagged value reached."""
+    lrs = (2.5e-5, 5e-5, 1e-4, 2e-4)
+    runs = [
+        _run(2.5e-5, 1.0, seed=1, flags=("rising_ma",)),
+        _run(5e-5, 1.0, seed=1, flags=("rising_ma",)),
+        _run(1e-4, 1.0, seed=1, flags=("nan_inf",)),
+        _run(2e-4, 1.0, seed=1),
+    ]
+    assert [r.lr for r in runs] == list(lrs)
+    d = _choose(runs)
+    assert d.original_choice == (5e-5, "g1_next_lower")
+    assert d.chosen_lr == 2.5e-5 and d.reason == "step_down"
+    assert any("gap-rule pick" in n for n in d.notes)
+
+
+def test_kept_clear_winner_with_a_flagged_value_below_stays():
+    """D-204 rule (T): a clear winner (5e-5, kept after its own extension) is not moved to an
+    equally flagged 2.5e-5."""
+    runs = [
+        _run(2.5e-5, 0.8, seed=1, flags=("rising_ma",)),
+        _run(5e-5, 0.8, seed=1, flags=("rising_ma",)),
+        _run(1e-4, 1.1, seed=1),
+        _run(2e-4, 1.2, seed=1),
+    ]
+    d = _choose(runs, extended_by_this_arm=True)
+    assert d.original_choice == (5e-5, "rule6_winner")
+    assert d.chosen_lr == 5e-5 and d.reason == "rule6_winner"
+    assert d.extend_edge is None  # 2.5e-5 already ran
+
+
+def test_vetoed_default_nan_takes_the_next_lower_value():
+    """D-201: NaN/inf veto of 1e-4, nothing clearly better -> 5e-5, never an edge extension."""
     runs = [
         _run(5e-5, 1.0, seed=1),
         _run(1e-4, 1.0, seed=1, flags=("nan_inf",)),
         _run(2e-4, 1.0, seed=1),
     ]
-    with pytest.raises(NeedsDecision) as e:
+    d = _choose(runs)
+    assert (d.chosen_lr, d.reason, d.extend_edge) == (5e-5, "g1_next_lower", None)
+    assert any("G1 rule" in n for n in d.notes)
+
+
+def test_seed8000_veto_counts_as_nan_for_g1():
+    """D-205: a seed-8000 NaN veto passed in as an extra veto takes 1e-4 out like a NaN."""
+    d = _choose(_same(), extra_vetoes={1e-4: "nan_inf_seed8000"})
+    assert d.vetoed == {1e-4: "nan_inf_seed8000"}
+    assert (d.chosen_lr, d.reason) == (5e-5, "g1_next_lower")
+
+
+def test_no_learning_between_learning_values_stops_even_with_a_winner():
+    """D-201: the bug signature stops the check before rule 6, whatever else won."""
+    runs = [
+        _run(5e-5, 1.2, seed=1),
+        _run(1e-4, 1.0, seed=1, epoch1=6.0),
+        _run(2e-4, 0.6, seed=1),
+    ]
+    with pytest.raises(LRCheckStop) as e:
         _choose(runs)
-    assert e.value.key == "lrcheck.vetoed_default"
+    assert e.value.lr == 1e-4
 
 
-def test_single_survivor_needs_decision_and_never_extends():
-    """G2 / I-LR9: no extend_edge without a comparison."""
+def test_reproduced_no_learning_veto_picks_lowest_loss_tie_lower():
+    """D-201 exit 3: the re-run failed again, no fault found -> lowest val loss (tie -> lower)."""
+    runs = [
+        _run(5e-5, 1.0, seed=1),
+        _run(1e-4, 1.0, seed=1, epoch1=6.0),
+        _run(2e-4, 1.0, seed=1),
+    ]
+    d = _choose(runs, no_learning_reproduced=[1e-4])
+    assert (d.chosen_lr, d.reason) == (5e-5, "g1_argmin")
+    assert any("reproduced" in n for n in d.notes)
+    with pytest.raises(StatsError, match="without a no-learning veto"):
+        _choose(runs, no_learning_reproduced=[2e-4])
+
+
+def test_single_survivor_is_taken_and_never_extended():
+    """D-202 (G2) / I-LR9."""
     runs = [
         _run(5e-5, 1.0, seed=1, flags=("nan_inf",)),
         _run(1e-4, 1.0, seed=1, flags=("nan_inf",)),
         _run(2e-4, 1.0, seed=1),
     ]
-    with pytest.raises(NeedsDecision) as e:
-        _choose(runs)
-    assert e.value.key == "lrcheck.single_survivor"
+    d = _choose(runs)
+    assert (d.chosen_lr, d.reason, d.extend_edge) == (2e-4, "single_survivor", None)
+    assert any("one feasible value" in n for n in d.notes)
 
 
 def test_edge_value_wins_again_is_a_limitation():
@@ -233,24 +295,73 @@ def test_edge_value_wins_again_is_a_limitation():
     assert any("limitation" in n for n in d.notes)
 
 
-def test_edge_value_loses_needs_decision():
-    """G3: this arm's edge win was extended and no value is clearly best now."""
+def test_own_edge_value_loses_keeps_the_original_winner():
+    """D-203 (G3): this arm's edge win was extended and nothing is clearly best now."""
     runs = [
         _run(5e-5, 1.2, seed=1),
         _run(1e-4, 1.1, seed=1),
         _run(2e-4, 1.0, seed=1),
         _run(4e-4, 1.0, seed=1),
     ]
-    with pytest.raises(NeedsDecision) as e:
-        _choose(runs, extended_by_this_arm=True)
-    assert e.value.key == "lrcheck.edge_value_loses"
+    d = _choose(runs, extended_by_this_arm=True)
+    assert (d.chosen_lr, d.reason, d.extend_edge) == (2e-4, "rule6_winner", None)
+    assert any("D-203" in n for n in d.notes)
 
 
-def test_extended_by_other_arm_falls_back_to_default():
-    """Literal guide §4 item 6 when the extension came from the other arm."""
+def test_borrowed_extension_keeps_the_original_grid_choice():
+    """D-203: an arm extended by another arm keeps its own original-grid choice."""
     runs = [_run(lr, 1.0, seed=1) for lr in (5e-5, 1e-4, 2e-4, 4e-4)]
     d = _choose(runs, extended_by_this_arm=False)
-    assert d.chosen_lr == 1e-4 and d.extend_edge is None
+    assert (d.chosen_lr, d.reason, d.extend_edge) == (1e-4, "default", None)
+
+
+def test_borrowed_extension_keeps_a_g1_pick():
+    """D-203 vs the rejected literal rule: the original-grid choice is the G1 pick, not 1e-4's
+    fallback (which is vetoed)."""
+    runs = [
+        _run(5e-5, 1.0, seed=1),
+        _run(1e-4, 1.0, seed=1, flags=("nan_inf",)),
+        _run(2e-4, 1.0, seed=1),
+        _run(4e-4, 1.0, seed=1),
+    ]
+    d = _choose(runs, extended_by_this_arm=False)
+    assert (d.chosen_lr, d.reason) == (5e-5, "g1_next_lower")
+
+
+def test_borrowed_down_extension_still_triggers_the_up_edge():
+    """Guide item 7: an arm holding another arm's 2.5e-5 whose own clear win is 2e-4 (judged on
+    the original grid) still adds 4e-4."""
+    runs = [
+        _run(2.5e-5, 0.7, seed=1),
+        _run(5e-5, 1.3, seed=1),
+        _run(1e-4, 1.2, seed=1),
+        _run(2e-4, 0.7, seed=1),
+    ]
+    d = _choose(runs, extended_by_this_arm=False)
+    assert (d.chosen_lr, d.reason, d.extend_edge) == (2e-4, "rule6_winner", 4e-4)
+
+
+def test_original_pair_intervals_are_frozen_when_an_extension_joins():
+    """D-205: one draw (B x clusters) for every pair, so original pairs don't move."""
+    three = [_run(5e-5, 1.2, seed=1), _run(1e-4, 1.1, seed=2), _run(2e-4, 1.0, seed=3)]
+    four = [*three, _run(4e-4, 0.95, seed=4)]
+    a = _choose(three, rng=np.random.default_rng(7))
+    b = _choose(four, rng=np.random.default_rng(7), extended_by_this_arm=True)
+    for k, v in a.comparisons.items():
+        assert b.comparisons[k] == v
+
+
+def test_extension_pairs_use_the_newer_seed_gap():
+    """D-205: original pairs keep the original gap; pairs with an extension value use the newer."""
+    runs = [
+        _run(5e-5, 1.3, seed=1),
+        _run(1e-4, 1.2, seed=1),
+        _run(2e-4, 1.0, seed=1),
+        _run(4e-4, 0.7, seed=1),
+    ]
+    d = _choose(runs, seed_gap=0.05, seed_gap_extension=0.5, extended_by_this_arm=True)
+    assert d.pair_gaps[(1e-4, 2e-4)] == 0.05 and d.pair_gaps[(2e-4, 4e-4)] == 0.5
+    assert d.chosen_lr == 2e-4  # 4e-4 no longer beats 2e-4 by more than the newer gap
 
 
 def test_report_only_unit_is_computed():
