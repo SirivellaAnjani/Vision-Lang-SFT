@@ -348,6 +348,12 @@ def test_final_mode_reads_binding_labels(tmp_path: Path) -> None:
     assert res["versions"]["numpy"] == np.__version__ and res["code_frozen"]
     reps = np.load(folder / "d023_replicates.npz")
     assert reps["rougeL_f1__sd_case"].shape == (10_000,)
+    # every file the job writes travels to the results repo (scripts/push_results.sh allow-list)
+    from test_prepare_data import _would_push
+
+    names = sorted(p.name for p in folder.iterdir())
+    assert {"d023_result.json", "self_check.json", "d023_summary.txt"} <= set(names)
+    assert [n for n in names if not _would_push(n)] == []
 
 
 def test_p8_mode_is_report_only_and_needs_no_freeze(tmp_path: Path) -> None:
@@ -370,4 +376,10 @@ def test_a_failed_self_check_stops_before_any_label(tmp_path: Path) -> None:
 def test_the_config_pin_matches_the_frozen_files() -> None:
     # D-231 item 8: a change to any frozen file must come with a new pin (and a dated note).
     pin = load_cfg("A1").entries["split_rule.d023.code_sha256"].value
-    assert dict(pin) == d023_read.code_sha256()
+    now = d023_read.code_sha256()
+    bad = sorted(k for k in set(pin) | set(now) if pin.get(k) != now.get(k))
+    assert not bad, (
+        f"{bad} changed after the D-231 freeze. Only track m6 may change these, before the final "
+        "models' V scores are read: re-pin split_rule.d023.code_sha256 and add a dated note "
+        "(planning/memory/short_term/tracks/m6.md). Otherwise revert the change."
+    )

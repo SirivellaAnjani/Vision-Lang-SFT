@@ -27,6 +27,8 @@ from __future__ import annotations
 import argparse
 import functools
 import hashlib
+import importlib
+import inspect
 import json
 import logging
 import math
@@ -43,6 +45,7 @@ from vlsft.config import Config
 from vlsft.seeds import stream
 from vlsft.stats.errors import StatsError
 from vlsft.stats.reach import (
+    SE_PCT,
     five_seed_point,
     five_seed_weighted,
     metric_read,
@@ -70,8 +73,15 @@ FROZEN_FILES = (
     "src/vlsft/d023_read.py",
     "src/vlsft/stats/reach.py",
     "src/vlsft/stats/s1power.py",
-    "src/vlsft/stats/s1rule.py",
-    "src/vlsft/stats/resample.py",
+)
+# Shared modules: only the functions this read uses are pinned, so an unrelated edit elsewhere in
+# the module doesn't trip the freeze.
+FROZEN_FUNCTIONS = (
+    "vlsft.stats.s1rule:seed_pair",
+    "vlsft.stats.s1rule:weighted_sd_rho",
+    "vlsft.stats.s1rule:case_weights",
+    "vlsft.stats.s1rule:group_weights",
+    "vlsft.stats.resample:draw_indices",
 )
 # Open keys that don't touch this read: the u grid is ablation A20's (D-231).
 NOT_READ = ("split_rule.power_grid.sd_case",)
@@ -86,11 +96,16 @@ def _sha(path: Path) -> str:
 
 
 def code_sha256(repo: Path = REPO) -> dict[str, str]:
-    """SHA-256 of each frozen file, line endings normalised to LF."""
-    return {
+    """SHA-256 of each frozen file and frozen function's source, line endings normalised to LF."""
+    out = {
         rel: hashlib.sha256((repo / rel).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
         for rel in FROZEN_FILES
     }
+    for ref in FROZEN_FUNCTIONS:
+        mod, name = ref.split(":")
+        src = inspect.getsource(getattr(importlib.import_module(mod), name))
+        out[ref] = hashlib.sha256(src.replace("\r\n", "\n").encode("utf-8")).hexdigest()
+    return out
 
 
 def check_freeze(cfg: Config, repo: Path = REPO) -> dict[str, str]:
@@ -175,6 +190,8 @@ def d023_job(
         raise D023Error(f"mode {mode!r}; known {MODES}")
     if cfg.get("split_rule.reachability") != REACHABILITY:
         raise D023Error("split_rule.reachability changed; the code implements D-231's P10 >= 0.80")
+    if float(cfg.get("split_rule.se_percentile")) != SE_PCT:
+        raise D023Error("split_rule.se_percentile changed; the code implements K's P90 (D-114)")
     code = check_freeze(cfg, repo) if mode == "final" else code_sha256(repo)
     d023 = {
         k: cfg.get(f"split_rule.d023.{k}")
@@ -346,6 +363,7 @@ def d023_job(
             "decision": "D-231",
             "seeds": seeds,
             "alpha_step": alpha,
+            "k_multiplier": multiplier,
             "draws": draws,
             "n_test": n_test,
             "per_metric": per_metric,
@@ -364,7 +382,9 @@ def d023_job(
         (folder / "d023_result.json").write_text(
             json.dumps(result, indent=2, default=float) + "\n", "utf-8"
         )
-        print(box(result), flush=True)
+        text = box(result)
+        (folder / "d023_summary.txt").write_text(text + "\n", "utf-8")
+        print(text, flush=True)
         runs.set_status(folder, runs.DONE)
     except BaseException as e:
         runs.set_status(folder, f"failed: {type(e).__name__}: {e}".splitlines()[0][:300])
@@ -378,6 +398,7 @@ def d023_job(
 
 def box(result: Mapping[str, Any]) -> str:
     tag = "BINDING" if result["binding"] else "REPORT-ONLY (P8, never decides)"
+    k = result["k_multiplier"]
     lines = [f"D-023 read {result['analysis_id']}: {tag}"]
     for m, r in result["per_metric"].items():
         pt = r["point"]
@@ -387,7 +408,7 @@ def box(result: Mapping[str, Any]) -> str:
             f"M {'REACHABLE' if r['M']['reachable'] else 'not reachable'} "
             f"(P10 power {r['M']['power_p10']:.3f}); "
             f"K {'REACHABLE' if r['K']['reachable'] else 'not reachable'} "
-            f"(3.41 x P90 SE {3.41 * r['K']['se_p90']:.4f} vs delta {r['delta']})"
+            f"({k} x P90 SE {k * r['K']['se_p90']:.4f} vs delta {r['delta']})"
         )
         se = r["report_only"]["seed_effect"]
         lines.append(

@@ -41,6 +41,8 @@ ALLOW_EXACT=(
   p7_curves.csv ssdjudge_result.json
   # D-220 schedule readouts (track readout-c): loss numbers, intervals and fixed wording only.
   readouts.json readouts.txt image_effect.csv
+  # D-231 D-023 read (track m6): labels, power numbers and bootstrap replicates only.
+  d023_result.json self_check.json d023_replicates.npz
 )
 ALLOW_GLOBS=('scores*.jsonl' '*_summary.txt' 'p*_result.json')
 # Never pushed, whatever the lists above say: report text, images or per-case dataset tables
