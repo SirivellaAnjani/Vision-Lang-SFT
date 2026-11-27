@@ -5,7 +5,7 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 
 ## Arm A1
 
-23 value(s) not final.
+21 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
@@ -27,15 +27,13 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `split.final_scheme` | '???' | **missing** | P8 freeze | user | D-114: P8 chooses 70_10_20 or 60_10_30; nothing reads it before |
 | `split.fold_map` | {'T20': [0, 1], 'T10': [2], 'V': [3], 'R': [4, 5, 6, 7, 8, 9]} | candidate | P0 | user | register #8 (candidate [Claude]); 10 folds, then the seeded permutation |
 | `split.n_folds` | 10 | candidate | P0 | user | register #8 (candidate [Claude]) |
-| `split_rule.power_grid.resid_share` | '???' | **missing** | P8 (before V is scored) | user | same as sd_case |
-| `split_rule.power_grid.sd_case` | '???' | **missing** | P8 (before V is scored) | user | D-153 item 5 freezes the grid; no file recommends values (research/s1_flags_choice.md l.199). Research before P8 |
-| `split_rule.power_grid_draws` | 100000 | candidate | P8 (before V is scored) | user | research/d153_power_grid_values_choice.md §4 (100k: MCSE 0.0013 at power 0.8, about 20 s per n); inside D-153's >= 10,000; not yet accepted |
+| `split_rule.power_grid.sd_case` | '???' | **missing** | ablation A20 only | user | UNUSED by the D-023 read since D-231 (exact lookup in spread at the realised n, no u grid); needed only if ablation A20 builds the D-153 u grid (vlsft.s1_grid). D-153 item 5 |
 | `train.grad_accum` | 1 | candidate | P6 | user | guide §3 row 7; at 1 the Trainer's GA loss scaling is moot (build note TL;DR 10) |
 | `train.per_device_batch` | 16 | candidate | P6 | user | guide §3 row 7 (effective 16, same split every arm); S-run S4: A1 batch 16 fits one A100 (28.15 GiB); D-092: #38 set from the image arm's P6 memory |
 
 ## Arm Bt
 
-23 value(s) not final.
+21 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
@@ -57,8 +55,6 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `split.final_scheme` | '???' | **missing** | P8 freeze | user | D-114: P8 chooses 70_10_20 or 60_10_30; nothing reads it before |
 | `split.fold_map` | {'T20': [0, 1], 'T10': [2], 'V': [3], 'R': [4, 5, 6, 7, 8, 9]} | candidate | P0 | user | register #8 (candidate [Claude]); 10 folds, then the seeded permutation |
 | `split.n_folds` | 10 | candidate | P0 | user | register #8 (candidate [Claude]) |
-| `split_rule.power_grid.resid_share` | '???' | **missing** | P8 (before V is scored) | user | same as sd_case |
-| `split_rule.power_grid.sd_case` | '???' | **missing** | P8 (before V is scored) | user | D-153 item 5 freezes the grid; no file recommends values (research/s1_flags_choice.md l.199). Research before P8 |
-| `split_rule.power_grid_draws` | 100000 | candidate | P8 (before V is scored) | user | research/d153_power_grid_values_choice.md §4 (100k: MCSE 0.0013 at power 0.8, about 20 s per n); inside D-153's >= 10,000; not yet accepted |
+| `split_rule.power_grid.sd_case` | '???' | **missing** | ablation A20 only | user | UNUSED by the D-023 read since D-231 (exact lookup in spread at the realised n, no u grid); needed only if ablation A20 builds the D-153 u grid (vlsft.s1_grid). D-153 item 5 |
 | `train.grad_accum` | 1 | candidate | P6 | user | guide §3 row 7; at 1 the Trainer's GA loss scaling is moot (build note TL;DR 10) |
 | `train.per_device_batch` | 16 | candidate | P6 | user | guide §3 row 7 (effective 16, same split every arm); S-run S4: A1 batch 16 fits one A100 (28.15 GiB); D-092: #38 set from the image arm's P6 memory |

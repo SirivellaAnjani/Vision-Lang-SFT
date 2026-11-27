@@ -28,10 +28,11 @@ USE_INDEX: Mapping[str, Mapping[str, int]] = {
         "lr_check": 3,
         "shadow_check": 4,  # D-031 shadow replay (code-lane-2 P2, appended 2026-11-22)
         "sched_readouts": 5,  # D-220 readouts (a)-(d) (track readout-c, appended 2026-11-27)
+        "d023_case_bootstrap": 6,  # D-231 D-023 read (track m6, appended 2026-11-27)
     },
     "permutation": {"sign_flip_confirmatory": 0, "helped_hurt": 1, "mismatched_family": 2, "n5": 3},
     "positive_control": {"injection": 0, "read_sample": 1},  # D-147; 1: D-212 (the D-200 read)
-    "power_grid": {"simulation": 0},  # D-153
+    "power_grid": {"simulation": 0, "d023_label": 1, "d023_seed_shift": 2},  # D-153; 1-2: D-231
     "n5_control": {"draw": 0},  # plan v5 N5 note
     "batchcheck": {"shuffle": 0},  # M5's batch check (D-174 §4.3 (b); M5 spec §3.9)
 }
