@@ -122,10 +122,15 @@ def test_pair_columns_flags() -> None:
     assert cols["rg_ref_has_relations"] is False
     assert cols["rg_neither_has_relations"] is True
     assert cols["rg_either_zero_entities"] is False
+    assert cols["rg_ref_zero_entities"] is False
     cols = rg.relation_columns(EMPTY, EFF_LEFT)
     assert cols["rg_either_zero_entities"] is True and cols["rg_ref_has_relations"] is True
+    assert cols["rg_ref_zero_entities"] is False  # D-242: only the reference counts
+    cols = rg.relation_columns(EFF_LEFT, EMPTY)
+    assert cols["rg_ref_zero_entities"] is True
     cols = rg.relation_columns(None, None)  # an empty side: no annotations at all
     assert cols["radgraph_relation_f1"] == 0.0 and cols["rg_either_zero_entities"] is True
+    assert cols["rg_ref_zero_entities"] is None  # not annotated here: unknown, not "zero"
 
 
 def test_conditional_view_keeps_pairs_whose_reference_has_relations() -> None:

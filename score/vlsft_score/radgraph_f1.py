@@ -96,6 +96,10 @@ def relation_columns(hyp: Ann | None, ref: Ann | None) -> dict[str, Any]:
         "rg_ref_has_relations": ref_rel,
         "rg_neither_has_relations": not ref_rel and not hyp_rel,
         "rg_either_zero_entities": not _entities(hyp) or not _entities(ref),
+        # D-242: the reference's own "no RadGraph-XL entity" flag, for the conditional view.
+        # None when RadGraph skipped the pair (an empty side), so the reference wasn't
+        # annotated here; the same case's other rows, or reference_empty, settle it.
+        "rg_ref_zero_entities": None if ref is None else not _entities(ref),
     }
 
 
