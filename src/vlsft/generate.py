@@ -17,12 +17,13 @@ import json
 import logging
 import sys
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from vlsft import manifest, runs, schema
 from vlsft import model as M
+from vlsft import noimg_template as NT
 
 REPO = Path(__file__).resolve().parents[2]
 SPLIT_OF_SLICE = {"R": "R", "V": "V", "T10": "T", "T20": "T"}
@@ -59,6 +60,39 @@ def render(proc: Any, row: Mapping[str, Any]) -> str:
     return proc.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
 
 
+def encode(proc: Any, row: Mapping[str, Any]) -> Any:
+    """The model input of one generation row (CPU tensors)."""
+    return proc(
+        text=[render(proc, row)],
+        images=list(row["images"]) or None,
+        return_tensors="pt",
+        add_special_tokens=False,
+    )
+
+
+def noimg_checker(proc: Any, cases: Sequence[Any]) -> Callable[[Mapping[str, Any], Any], None]:
+    """C-1 (D-240 item 3): a no-image generation input must equal the frozen template with the
+    case's findings, carry no pixels, and equal Bt's input for the same case."""
+    tmpl = NT.load()
+    by_uid = {c.uid: c for c in cases}
+
+    def check(row: Mapping[str, Any], enc: Any) -> None:
+        c = by_uid[int(row["case_id"])]
+        if row["images"] or any(enc.get(k) is not None for k in ("pixel_values", "image_grid_thw")):
+            raise NT.TemplateMismatch(f"case {c.uid}: a no-image input carries an image")
+        bt = encode(proc, M.make_rows([c], "Bt")[0])["input_ids"][0].tolist()
+        NT.check_ids(
+            enc["input_ids"][0].tolist(),
+            findings=c.findings,
+            tok=proc.tokenizer,
+            tmpl=tmpl,
+            bt_ids=bt,
+            case_id=c.uid,
+        )
+
+    return check
+
+
 def generate(
     model: Any,
     proc: Any,
@@ -67,20 +101,19 @@ def generate(
     dec: Mapping[str, Any],
     *,
     amp: bool = False,
+    check: Callable[[Mapping[str, Any], Any], None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Greedy, one case at a time."""
+    """Greedy, one case at a time. ``check(row, enc)`` runs on each input before the model."""
     import torch
 
     eos = model.generation_config.eos_token_id
     eos = {eos} if isinstance(eos, int) else set(eos or [])
     out = []
     for r in rows:
-        enc = proc(
-            text=[render(proc, r)],
-            images=list(r["images"]) or None,
-            return_tensors="pt",
-            add_special_tokens=False,
-        ).to(device)
+        enc = encode(proc, r)
+        if check is not None:
+            check(r, enc)
+        enc = enc.to(device)
         t0 = time.perf_counter()
         with torch.no_grad(), amp_context(device, amp):
             ids = model.generate(**enc, **dec)
@@ -163,6 +196,9 @@ def gen_job(
     folder = runs.create_job_folder(server_root / "runs", run_id)
     handler = manifest.setup_job_logging(folder)
     rows: list[dict[str, Any]] = []
+    noimg = condition == "no_image"
+    if noimg:
+        inputs = {**inputs, **NT.golden_input_hash()}
     try:
         manifest.write_manifest(
             folder,
@@ -177,7 +213,15 @@ def gen_job(
         )
         dec = decoding(cfg)
         amp = bool(cfg.get("generation.autocast_bf16"))
-        outs = generate(model, proc, M.iter_rows(cases, arm, condition), device, dec, amp=amp)
+        check = None
+        if noimg:  # C-1: every input checked before any generation, then again in the loop
+            check = noimg_checker(proc, cases)
+            for r in M.iter_rows(cases, arm, condition):
+                check(r, encode(proc, r))
+            log.info("no-image template check passed on %d inputs (%s)", len(cases), NT.GOLDEN_NAME)
+        outs = generate(
+            model, proc, M.iter_rows(cases, arm, condition), device, dec, amp=amp, check=check
+        )
         rows = generation_rows(
             run_id=run_id,
             parent_run=parent_run,

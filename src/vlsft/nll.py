@@ -25,12 +25,13 @@ import json
 import logging
 import sys
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from vlsft import manifest, runs, schema
 from vlsft import model as M
+from vlsft import noimg_template as NT
 
 REPO = Path(__file__).resolve().parents[2]
 CONDITIONS = ("real", "no_image")  # the F5 input conditions (D-056)
@@ -80,8 +81,10 @@ def per_case_nll(
     device: str,
     *,
     amp: bool = True,
+    check: Callable[[Mapping[str, Any], Mapping[str, Any]], None] | None = None,
 ) -> list[tuple[float, int]]:
-    """(summed NLL in nats, target-token count) per row, in row order, model in eval mode."""
+    """(summed NLL in nats, target-token count) per row, in row order, model in eval mode.
+    ``check(row, batch)`` runs on each collated batch before the model (C-1 for no-image)."""
     import torch
     import torch.nn.functional as F
 
@@ -94,6 +97,8 @@ def per_case_nll(
         for r in rows:
             batch = coll([M.RowDataset([r])[0]])
             check_image_content(batch, len(r["images"]), pad_id)
+            if check is not None:
+                check(r, batch)
             labels = batch.pop("labels").to(device)
             batch = {k: v.to(device) if hasattr(v, "to") else v for k, v in batch.items()}
             with torch.no_grad(), autocast(device, amp):
@@ -106,6 +111,42 @@ def per_case_nll(
     finally:
         model.train(was_training)
     return out
+
+
+def noimg_checker(
+    proc: Any, cases: Sequence[Any]
+) -> Callable[[Mapping[str, Any], Mapping[str, Any]], None]:
+    """C-1 (D-240 item 3) on an F5 batch of one: the prompt part (labels -100; no padding in a
+    batch of one) must equal the frozen template with the case's findings, and the whole batch
+    (ids and labels) must equal Bt's for the same case."""
+    tmpl = NT.load()
+    coll = M.collator(proc)
+    by_uid = {c.uid: c for c in cases}
+
+    def check(row: Mapping[str, Any], batch: Mapping[str, Any]) -> None:
+        c = by_uid[int(row["case_id"])]
+        if row["images"] or any(
+            batch.get(k) is not None for k in ("pixel_values", "image_grid_thw")
+        ):
+            raise NT.TemplateMismatch(f"case {c.uid}: a no-image input carries an image")
+        ids = batch["input_ids"][0].tolist()
+        labels = batch["labels"][0].tolist()
+        n = sum(1 for x in labels if x == -100)
+        if labels[:n] != [-100] * n:
+            raise NT.TemplateMismatch(f"case {c.uid}: masked labels are not one leading block")
+        bt = coll([M.RowDataset(M.make_rows([c], "Bt"))[0]])
+        NT.check_ids(
+            ids[:n],
+            findings=c.findings,
+            tok=proc.tokenizer,
+            tmpl=tmpl,
+            bt_ids=bt["input_ids"][0].tolist()[:n],
+            case_id=c.uid,
+        )
+        if ids != bt["input_ids"][0].tolist() or labels != bt["labels"][0].tolist():
+            raise NT.TemplateMismatch(f"case {c.uid}: the F5 batch differs from Bt's")
+
+    return check
 
 
 def token_loss(pairs: Sequence[tuple[float, int]]) -> float:
@@ -170,6 +211,9 @@ def nll_job(
     )
     folder = runs.create_job_folder(root / "runs", run_id)
     handler = manifest.setup_job_logging(folder)
+    noimg = cond == "no_image"
+    if noimg:
+        inputs = {**inputs, **NT.golden_input_hash()}
     summary: dict[str, Any] = {
         "slice": slice_,
         "n_cases": len(cases),
@@ -191,6 +235,14 @@ def nll_job(
             extra_meta={"input_condition": cond, "arm_own_condition": own},
         )
         proc = M.load_processor(model_dir, cfg)
+        check = None
+        if noimg:  # C-1: every input checked before any model loads, then again per checkpoint
+            check = noimg_checker(proc, cases)
+            coll = M.collator(proc)
+            for r in M.iter_rows(cases, arm, cond):
+                check(r, coll([M.RowDataset([r])[0]]))
+            log.info("no-image template check passed on %d inputs (%s)", len(cases), NT.GOLDEN_NAME)
+            summary["noimg_template"] = NT.GOLDEN_NAME
         ckpts = checkpoints(train_run)
         if steps:
             ckpts = [c for c in ckpts if int(c.name.split("-")[1]) in set(steps)]
@@ -208,7 +260,9 @@ def nll_job(
                     model.eval()
                 else:
                     model, _ = M.load_trained(model_dir, ckpt, cfg, dtype, device)
-                pairs = per_case_nll(model, proc, M.iter_rows(cases, arm, cond), device, amp=amp)
+                pairs = per_case_nll(
+                    model, proc, M.iter_rows(cases, arm, cond), device, amp=amp, check=check
+                )
                 for c, (x, tok) in zip(cases, pairs, strict=True):
                     w.writerow([step, c.uid, repr(x), tok])
                 fh.flush()
