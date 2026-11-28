@@ -242,3 +242,51 @@ def test_f5_inputs_pass_and_a_stray_image_token_stops(proc3b) -> None:
     batch["input_ids"][0, k] = pad
     with pytest.raises(NT.TemplateMismatch, match="vision token"):
         check(row, batch)
+
+
+@pytest.mark.train_env
+def test_a_no_image_generation_job_checks_and_records_the_template(
+    tmp_path, hf_assets, monkeypatch
+):
+    """gen_job end to end (tiny model, Bt's no_image): done + golden in inputs.sha256; a broken
+    golden pin stops the job inside its try, so its STATUS reads failed (never stays running)."""
+    torch = pytest.importorskip("torch")
+    from vlsft import generate as G
+    from vlsft import model as M
+    from vlsft import runs
+    from vlsft.config import override
+    from vlsft.train import load_cfg
+
+    cfg = load_cfg("Bt")
+    override(cfg, "generation.max_new_tokens", 3, "tiny CPU test")
+    model_dir = hf_assets(conftest.TINY)
+    proc = M.load_processor(model_dir, cfg)
+    model = M.load_model(model_dir, torch.float32, "cpu").eval()
+    (tmp_path / "runs").mkdir()
+    stamps = iter(f"20261128-1200{i:02d}" for i in range(10))
+    monkeypatch.setattr(runs, "utc_stamp", lambda _now=None: next(stamps))
+    kw = {
+        "arm": "Bt",
+        "seed": 8000,
+        "phase": "pilot",
+        "model": model,
+        "proc": proc,
+        "cases": cases_of(FINDINGS[:2]),
+        "slice_": "V",
+        "condition": "no_image",
+        "variant": "noimg-c0",
+        "inputs": {"synthetic": "0" * 64},
+        "parent_run": None,
+        "checkpoint": None,
+        "device": "cpu",
+    }
+    folder, rows = G.gen_job(cfg, tmp_path, **kw)
+    assert len(rows) == 2
+    assert (folder / "STATUS").read_text("utf-8").strip() == runs.DONE
+    assert NT.GOLDEN_NAME in (folder / "inputs.sha256").read_text("utf-8")
+
+    monkeypatch.setattr(NT, "GOLDEN_SHA256", "0" * 64)
+    with pytest.raises(NT.TemplateMismatch, match="canonical sha256"):
+        G.gen_job(cfg, tmp_path, **kw)
+    (bad,) = [f for f in (tmp_path / "runs").iterdir() if f != folder]
+    assert (bad / "STATUS").read_text("utf-8").startswith("failed: TemplateMismatch")

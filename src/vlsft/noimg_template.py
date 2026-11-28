@@ -92,8 +92,9 @@ def template_of(golden: Mapping[str, Any]) -> Template:
     )
 
 
-def read_golden(path: Path = GOLDEN_FILE, sha256: str = GOLDEN_SHA256) -> dict[str, Any]:
+def read_golden(path: Path | None = None, sha256: str | None = None) -> dict[str, Any]:
     """The golden file's content, after its hash check (a mismatch stops: a frozen input)."""
+    path, sha256 = path or GOLDEN_FILE, sha256 or GOLDEN_SHA256
     golden = json.loads(Path(path).read_text(encoding="utf-8"))
     got = canonical_sha256(golden)
     if got != sha256:

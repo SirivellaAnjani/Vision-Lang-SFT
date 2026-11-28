@@ -197,9 +197,9 @@ def gen_job(
     handler = manifest.setup_job_logging(folder)
     rows: list[dict[str, Any]] = []
     noimg = condition == "no_image"
-    if noimg:
-        inputs = {**inputs, **NT.golden_input_hash()}
     try:
+        if noimg:  # inside try: a bad golden file still ends in STATUS failed
+            inputs = {**inputs, **NT.golden_input_hash()}
         manifest.write_manifest(
             folder,
             cfg,

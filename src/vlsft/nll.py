@@ -212,8 +212,6 @@ def nll_job(
     folder = runs.create_job_folder(root / "runs", run_id)
     handler = manifest.setup_job_logging(folder)
     noimg = cond == "no_image"
-    if noimg:
-        inputs = {**inputs, **NT.golden_input_hash()}
     summary: dict[str, Any] = {
         "slice": slice_,
         "n_cases": len(cases),
@@ -222,6 +220,8 @@ def nll_job(
         "arm_own_condition": own,
     }
     try:
+        if noimg:  # inside try: a bad golden file still ends in STATUS failed
+            inputs = {**inputs, **NT.golden_input_hash()}
         manifest.write_manifest(
             folder,
             cfg,
