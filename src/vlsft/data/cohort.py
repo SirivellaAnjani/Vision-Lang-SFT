@@ -20,8 +20,8 @@ from vlsft.data.text import is_empty_text, model_input_text
 
 DECODE_ERRORS = (UnidentifiedImageError, OSError, FileNotFoundError)  # D-101
 REQUIRED_MODE = "L"  # 8-bit greyscale; anything else raises (spec C7)
-REQUIRED_FIELDS = ("findings", "impression", "img_frontal")  # register #5 (candidate)
-VIEWS = "frontal_only"  # register #6 (candidate)
+REQUIRED_FIELDS = ("findings", "impression", "img_frontal")  # register #5; decided, D-182
+VIEWS = "frontal_only"  # register #6; decided, D-251
 
 
 class CohortError(RuntimeError):

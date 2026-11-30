@@ -5,12 +5,10 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 
 ## Arm A1
 
-19 value(s) not final.
+15 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
-| `data.cohort.require` | ['findings', 'impression', 'img_frontal'] | candidate | P0 | user | register #5 (single candidate, pinned D-094); research/01_dataset.md §3 |
-| `data.views` | 'frontal_only' | candidate | P0 | user | register #6 (pinned D-094); TA Q10 |
 | `generation.max_new_tokens` | 128 | candidate | P1 | user | guide §3 row 18 (>99% of impressions); D-093 cap-hit rule |
 | `lora.bias` | 'none' | candidate | P3 | user | guide §3 row 19 (framework default, stated); plan l.913-935 asserts it |
 | `optim.lr` | 0.0001 | candidate | P3 | P7 | D-057 default; P7 (the LR check) chooses it per arm; --lr overrides it per run |
@@ -23,20 +21,16 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `scoring.models.scorers_dir` | 'models/scorers-v1' | candidate | scorer warm-up | Claude (rule 19) | M5 spec §2.4; P-M5-3 (lands with D-173's tree change) |
 | `scoring.parallel_cards` | False | candidate | main-run scoring | Claude (rule 19) | M5 spec §3.5: true only if the §3.9 cross-card pass shows identical judge text on every pair |
 | `scoring.too_short.as_missing` | False | candidate | after P2 | user | D-080 item 4: true if P2 shows an empty hypothesis gets 0 significant errors |
-| `split.fold_map` | {'T20': [0, 1], 'T10': [2], 'V': [3], 'R': [4, 5, 6, 7, 8, 9]} | candidate | P0 | user | register #8 (candidate [Claude]); 10 folds, then the seeded permutation |
-| `split.n_folds` | 10 | candidate | P0 | user | register #8 (candidate [Claude]) |
 | `split_rule.power_grid.sd_case` | '???' | **missing** | ablation A20 only | user | UNUSED by the D-023 read since D-231 (exact lookup in spread at the realised n, no u grid); needed only if ablation A20 builds the D-153 u grid (vlsft.s1_grid). D-153 item 5 |
 | `train.grad_accum` | 1 | candidate | P6 | user | guide §3 row 7; at 1 the Trainer's GA loss scaling is moot (build note TL;DR 10) |
 | `train.per_device_batch` | 16 | candidate | P6 | user | guide §3 row 7 (effective 16, same split every arm); S-run S4: A1 batch 16 fits one A100 (28.15 GiB); D-092: #38 set from the image arm's P6 memory |
 
 ## Arm Bt
 
-19 value(s) not final.
+15 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
-| `data.cohort.require` | ['findings', 'impression', 'img_frontal'] | candidate | P0 | user | register #5 (single candidate, pinned D-094); research/01_dataset.md §3 |
-| `data.views` | 'frontal_only' | candidate | P0 | user | register #6 (pinned D-094); TA Q10 |
 | `generation.max_new_tokens` | 128 | candidate | P1 | user | guide §3 row 18 (>99% of impressions); D-093 cap-hit rule |
 | `lora.bias` | 'none' | candidate | P3 | user | guide §3 row 19 (framework default, stated); plan l.913-935 asserts it |
 | `optim.lr` | 0.0001 | candidate | P3 | P7 | D-057 default; P7 (the LR check) chooses it per arm; --lr overrides it per run |
@@ -49,8 +43,6 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 | `scoring.models.scorers_dir` | 'models/scorers-v1' | candidate | scorer warm-up | Claude (rule 19) | M5 spec §2.4; P-M5-3 (lands with D-173's tree change) |
 | `scoring.parallel_cards` | False | candidate | main-run scoring | Claude (rule 19) | M5 spec §3.5: true only if the §3.9 cross-card pass shows identical judge text on every pair |
 | `scoring.too_short.as_missing` | False | candidate | after P2 | user | D-080 item 4: true if P2 shows an empty hypothesis gets 0 significant errors |
-| `split.fold_map` | {'T20': [0, 1], 'T10': [2], 'V': [3], 'R': [4, 5, 6, 7, 8, 9]} | candidate | P0 | user | register #8 (candidate [Claude]); 10 folds, then the seeded permutation |
-| `split.n_folds` | 10 | candidate | P0 | user | register #8 (candidate [Claude]) |
 | `split_rule.power_grid.sd_case` | '???' | **missing** | ablation A20 only | user | UNUSED by the D-023 read since D-231 (exact lookup in spread at the realised n, no u grid); needed only if ablation A20 builds the D-153 u grid (vlsft.s1_grid). D-153 item 5 |
 | `train.grad_accum` | 1 | candidate | P6 | user | guide §3 row 7; at 1 the Trainer's GA loss scaling is moot (build note TL;DR 10) |
 | `train.per_device_batch` | 16 | candidate | P6 | user | guide §3 row 7 (effective 16, same split every arm); S-run S4: A1 batch 16 fits one A100 (28.15 GiB); D-092: #38 set from the image arm's P6 memory |
