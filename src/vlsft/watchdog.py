@@ -47,7 +47,8 @@ class Stall:
     def update(self, cpu: float | None, now: float) -> str:
         if cpu is None:  # no probe on this system: never judged
             return "ok"
-        if self.last_cpu is None or cpu >= self.last_cpu + MIN_PROGRESS_S:
+        # A fall means a child exited (review M2): that is activity, so re-baseline there.
+        if self.last_cpu is None or cpu >= self.last_cpu + MIN_PROGRESS_S or cpu < self.last_cpu:
             self.last_cpu, self.last_change, self.warned = cpu, now, False
             return "ok"
         idle = now - self.last_change
@@ -80,7 +81,11 @@ def _tree(pid: int, proc: Path = Path("/proc")) -> list[int]:
 
 
 def tree_cpu_seconds(pid: int, proc: Path = Path("/proc")) -> float | None:
-    """User + system CPU seconds of ``pid``'s process tree; None without ``/proc``."""
+    """CPU seconds of ``pid``'s process tree, reaped children included; None without ``/proc``.
+
+    Per process: utime + stime (fields 14, 15) + cutime + cstime (16, 17, its waited-for
+    children). A live process counts in its own entry, a reaped one in its parent's.
+    """
     if not proc.is_dir():
         return None
     tick = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
@@ -88,7 +93,7 @@ def tree_cpu_seconds(pid: int, proc: Path = Path("/proc")) -> float | None:
     for p in _tree(pid, proc):
         try:
             fields = (proc / str(p) / "stat").read_text().rsplit(")", 1)[1].split()
-            total += int(fields[11]) + int(fields[12])  # utime, stime (fields 14, 15)
+            total += sum(int(x) for x in fields[11:15])  # utime, stime, cutime, cstime
         except (OSError, IndexError, ValueError):
             continue
     return total / tick
@@ -145,7 +150,9 @@ def run_watched(
 ) -> tuple[int, float]:
     """Run one step with its output on screen and in ``log_file``, under the stall watchdog.
 
-    Returns (exit code, seconds); raises ``StallError`` after stopping a stalled step.
+    Returns (exit code, seconds); raises ``StallError`` after stopping a stalled step. On any
+    other exception (Ctrl-C, a closed window) the step is stopped too, never left running in its
+    own session holding the GPU (review M1).
     """
     say(f"run [{label}]: {' '.join(cmd[:12])}{' ...' if len(cmd) > 12 else ''}")
     start = time.perf_counter()
@@ -171,32 +178,41 @@ def run_watched(
         reader = threading.Thread(target=pump, daemon=True)
         reader.start()
         last_status = start
-        while proc.poll() is None:
-            reader.join(timeout=poll_s)
-            now = time.perf_counter()
-            cpu = cpu_probe(proc.pid)
-            verdict = stall.update(cpu, now)
-            if now - last_status >= status_s:
-                last_status = now
-                shown = "n/a" if cpu is None else f"{cpu:.0f}"
-                say(
-                    f"[{label}] still running: {(now - start) / 60:.0f} min, CPU {shown} s, "
-                    f"no CPU progress for {stall.idle_s(now) / 60:.0f} min"
-                )
-            if verdict == "warn":
-                say(
-                    f"STALL WARNING [{label}]: no CPU progress for {warn_s / 60:.0f} min; "
-                    f"stopped at {kill_s / 60:.0f} min if it stays so.\n{diag(proc.pid)}"
-                )
-            elif verdict == "kill":
-                info = diag(proc.pid)
+        try:
+            while True:
+                try:
+                    rc = proc.wait(timeout=poll_s)  # sleeps; never spins once output ends
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                now = time.perf_counter()
+                cpu = cpu_probe(proc.pid)
+                verdict = stall.update(cpu, now)
+                if now - last_status >= status_s:
+                    last_status = now
+                    shown = "n/a" if cpu is None else f"{cpu:.0f}"
+                    say(
+                        f"[{label}] still running: {(now - start) / 60:.0f} min, CPU {shown} s, "
+                        f"no CPU progress for {stall.idle_s(now) / 60:.0f} min"
+                    )
+                if verdict == "warn":
+                    say(
+                        f"STALL WARNING [{label}]: no CPU progress for {warn_s / 60:.0f} min; "
+                        f"stopped at {kill_s / 60:.0f} min if it stays so.\n{diag(proc.pid)}"
+                    )
+                elif verdict == "kill":
+                    info = diag(proc.pid)
+                    _stop(proc)
+                    proc.wait(timeout=60)
+                    reader.join(timeout=5)
+                    msg = f"[{label}] no CPU progress for {kill_s / 60:.0f} min; stopped.\n{info}"
+                    fh.write(f"\n=== STALLED: {msg}\n")
+                    say(f"STALLED {msg}")
+                    raise StallError(msg)
+        except BaseException:
+            if proc.poll() is None:
                 _stop(proc)
-                proc.wait()
-                reader.join(timeout=5)
-                msg = f"[{label}] no CPU progress for {kill_s / 60:.0f} min; stopped.\n{info}"
-                fh.write(f"\n=== STALLED: {msg}\n")
-                say(f"STALLED {msg}")
-                raise StallError(msg)
+                proc.wait(timeout=60)
+            raise
         reader.join(timeout=30)
-        rc = proc.returncode
     return rc, time.perf_counter() - start

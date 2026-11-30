@@ -119,7 +119,7 @@ def test_chain_passes_every_earlier_score_job_and_reports_timing(tmp_path, monke
     from vlsft.config import load_config
 
     monkeypatch.delenv("VLSFT_CODE_PIN", raising=False)
-    monkeypatch.setattr(p2, "prepare_scorers", lambda root: root / "local-scorers")
+    monkeypatch.setattr(p2, "prepare_scorers", lambda root, *_a: root / "local-scorers")
     runs = tmp_path / "runs"
     (tmp_path / "analysis").mkdir()
     gens = [GEN.format(step, i) for i, step in enumerate([60, 120, 180])]
@@ -178,7 +178,7 @@ def test_failed_shell_tests_stop_before_any_scoring(tmp_path, monkeypatch) -> No
     from vlsft.config import load_config
 
     monkeypatch.delenv("VLSFT_CODE_PIN", raising=False)
-    monkeypatch.setattr(p2, "prepare_scorers", lambda root: root / "local-scorers")
+    monkeypatch.setattr(p2, "prepare_scorers", lambda root, *_a: root / "local-scorers")
     runs = tmp_path / "runs"
     (tmp_path / "analysis").mkdir()
     _gen(runs, GEN.format(60, 1))
@@ -208,7 +208,7 @@ def test_failed_refcheck_is_reported_and_the_chain_still_runs(tmp_path, monkeypa
     from vlsft.config import load_config
 
     monkeypatch.delenv("VLSFT_CODE_PIN", raising=False)
-    monkeypatch.setattr(p2, "prepare_scorers", lambda root: root / "local-scorers")
+    monkeypatch.setattr(p2, "prepare_scorers", lambda root, *_a: root / "local-scorers")
     runs = tmp_path / "runs"
     (tmp_path / "analysis").mkdir()
     _gen(runs, GEN.format(60, 1))
@@ -235,7 +235,8 @@ def test_failed_refcheck_is_reported_and_the_chain_still_runs(tmp_path, monkeypa
 
 
 def test_prepare_scorers_reads_a_verified_local_copy(tmp_path, monkeypatch) -> None:
-    """The first P2 hung on a file lock inside scorers-v1 on NFS: every step reads a local copy."""
+    """The first P2 hung on a file lock inside scorers-v1 on NFS: every step reads a local copy,
+    made and verified in a watched subprocess (review M3)."""
     from vlsft import frozen
 
     canonical = tmp_path / "data" / "models" / "scorers-v1"
@@ -246,14 +247,43 @@ def test_prepare_scorers_reads_a_verified_local_copy(tmp_path, monkeypatch) -> N
     frozen.write_model_sha256(canonical, canonical.parent / "scorers-v1.sha256")
     local_root = tmp_path / "opt" / "models"
     monkeypatch.setenv(frozen.LOCAL_MODELS_ENV, str(local_root))
-    got = p2.prepare_scorers(tmp_path / "data")
+    log = tmp_path / "copy.log"
+    got = p2.prepare_scorers(tmp_path / "data", log, tmp_path)
     assert got == local_root / "scorers-v1" and (got / "hf" / "w.bin").read_bytes() == b"weights"
+    assert "verified copy:" in log.read_text()
     assert not [p for p in local_root.iterdir() if p.name.startswith(".")]  # no partial left
     (got / "hf" / "w.bin").write_bytes(b"tampered")
-    with pytest.raises(frozen.HashMismatchError):
-        p2.prepare_scorers(tmp_path / "data")  # an existing copy is re-verified, not trusted
+    with pytest.raises(p2.P2Error, match="local scorer copy failed"):
+        p2.prepare_scorers(tmp_path / "data", log, tmp_path)  # an existing copy is re-verified
     monkeypatch.setenv(frozen.LOCAL_MODELS_ENV, "off")
-    assert p2.prepare_scorers(tmp_path / "data") == canonical
+    assert p2.prepare_scorers(tmp_path / "data", log, tmp_path) == canonical
+
+
+def test_a_failed_offline_check_stops_p2_before_scoring(tmp_path, monkeypatch) -> None:
+    from vlsft.config import load_config
+
+    monkeypatch.delenv("VLSFT_CODE_PIN", raising=False)
+    monkeypatch.setattr(p2, "prepare_scorers", lambda root, *_a: root / "local-scorers")
+    runs = tmp_path / "runs"
+    (tmp_path / "analysis").mkdir()
+    _gen(runs, GEN.format(60, 1))
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, _env, _log_file, _cwd):
+        calls.append(list(cmd))
+        return (1, 2.0) if "-c" in cmd else (0, 2.0)  # the offline check fails
+
+    monkeypatch.setattr(p2, "run_logged", fake_run)
+    cfg = load_config(
+        p2.REPO / "configs" / "base.yaml",
+        p2.REPO / "configs" / "arms" / "Bt.yaml",
+        stage="pilot",
+        pilot=True,
+    )
+    assert p2.p2_job(cfg, tmp_path, _job_args(select=["pilot-gen-Bt-"])) == 1
+    assert not any("gen" in c or "refcheck" in c for c in calls)
+    folder = next((tmp_path / "analysis").iterdir())
+    assert "offline check failed" in (folder / "STATUS").read_text()
 
 
 def test_a_stalled_scoring_job_folder_is_marked_failed_not_left_running(tmp_path, monkeypatch):
@@ -278,5 +308,42 @@ def test_a_stalled_scoring_job_folder_is_marked_failed_not_left_running(tmp_path
     (done / "STATUS").write_text("done\n")
     note = tmp_path / "a.txt"
     note.write_text(str(done) + "\n")
-    assert p2.mark_stalled(note) is None and runs.read_status(done) == "done"  # never rewritten
-    assert p2.mark_stalled(tmp_path / "missing.txt") is None
+    assert (
+        p2.mark_stopped(note, "x") is None and runs.read_status(done) == "done"
+    )  # never rewritten
+    assert p2.mark_stopped(tmp_path / "missing.txt", "x") is None
+
+
+def test_a_ctrl_c_during_scoring_also_marks_the_folder_failed(tmp_path, monkeypatch) -> None:
+    """Re-check F12: run_watched stops the step on any exception; its folder must not stay
+    `running` either."""
+    from vlsft import runs, watchdog
+
+    job = tmp_path / "runs" / "pilot-score-Bt-s9000-all-20261130-231000-abcdef"
+
+    def interrupted(*_args, env, **_kw):
+        job.mkdir(parents=True)
+        (job / "STATUS").write_text("running\n")
+        Path(env[p2.ANNOUNCE_ENV]).write_text(str(job) + "\n")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(watchdog, "run_watched", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        p2.run_logged(["score.py"], {}, tmp_path / "scoring.log", tmp_path)
+    assert runs.read_status(job) == "failed: stopped: KeyboardInterrupt in the P2 driver"
+    assert job.name in p2.STOPPED_FOLDERS
+
+
+def test_announce_variable_is_the_same_in_driver_and_score_job() -> None:
+    """Re-check F7: two copies of the name, tied together by this test."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "score_job_mod", p2.REPO / "score" / "vlsft_score" / "job.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    import sys
+
+    sys.path.insert(0, str(p2.REPO / "src"))
+    spec.loader.exec_module(mod)
+    assert mod.ANNOUNCE_ENV == p2.ANNOUNCE_ENV

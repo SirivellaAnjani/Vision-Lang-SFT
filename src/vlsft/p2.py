@@ -10,7 +10,8 @@ the first failure, and writes one report ``analysis/<ID>/p2_summary.txt`` plus
    with ``VLSFT_REQUIRE_SCORERS=1``, offline, reading ``models/scorers-v1``. A failure stops P2.
 2. **Offline check** (T-RE-5): with the network off (a dead local proxy), RadEval imports and
    every must-have scorer plus GREEN loads from the scorer folders, which stay unchanged.
-   Reported, not a stop: the scoring jobs run offline anyway (``HF_HUB_OFFLINE=1``).
+   A failure stops P2 before any GREEN time is spent: it also shows the local scorer copy loads
+   offline and stays unchanged (review M4). A stall in any step stops P2 (rule 36).
 3. **Reference check** (``score.py refcheck``; M5 spec §3.8): D-080 item 6's zero-entity shares
    for RadGraph-XL and RaTEScore, D-146's k per reference, the strip counts. It gives the
    analysis plan's G-31 its numbers (the user, 2026-11-27: "Yes, add refcheck"). Reported, not
@@ -87,22 +88,36 @@ def select_runs(runs_dir: Path, prefixes: Sequence[str]) -> list[str]:
     return chosen
 
 
-def prepare_scorers(root: Path) -> Path:
+COPY_SCORERS = (
+    "import sys; from pathlib import Path; from vlsft import frozen; "
+    "c = Path(sys.argv[1]); l = frozen.local_model_copy(c, Path(sys.argv[2])); "
+    "frozen.verify_model(l, c.parent / (c.name + '.sha256')); print('verified copy:', l)"
+)
+
+
+def prepare_scorers(root: Path, log_file: Path, cwd: Path) -> Path:
     """The scorer folder every P2 step reads: a verified local-disk copy (D-173).
 
     RadGraph-XL's loader takes a file lock in its folder, and locks hang on NFS ``/data``: the
-    first P2 (2026-11-30) hung in T-RE-4 for 55 min on ``radgraph-xl/vocabulary/.lock``. M5 spec
-    §2.4's fallback: read a copy on local disk, checked against the canonical ``.sha256``.
+    first P2 (2026-11-30) sat about 55 min in its shell tests, stuck in T-RE-4 on
+    ``radgraph-xl/vocabulary/.lock``. M5 spec §2.4's fallback: read a copy on local disk,
+    checked against the canonical ``.sha256``. The copy and its hash (about 5.5 GB read from
+    NFS) run as a watched subprocess (rule 36; review M3).
     """
     canonical = root / "models" / "scorers-v1"
     local_root = frozen.local_models_root()
     if local_root is None:
         return canonical
-    start = time.perf_counter()
-    local = frozen.local_model_copy(canonical, local_root)
-    frozen.verify_model(local, canonical.parent / f"{canonical.name}.sha256")
-    say(f"scorers: {local} (verified copy of {canonical}, {time.perf_counter() - start:.0f} s)")
-    return local
+    env = {
+        **os.environ,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPATH": os.pathsep.join([str(REPO / "src"), os.environ.get("PYTHONPATH", "")]),
+    }
+    cmd = [sys.executable, "-c", COPY_SCORERS, str(canonical), str(local_root)]
+    rc, _secs = run_logged(cmd, env, log_file, cwd)
+    if rc:
+        raise P2Error(f"the local scorer copy failed (exit {rc}); see {log_file.name}")
+    return local_root / canonical.name
 
 
 def score_env(root: Path, gpu: str, scorers: Path) -> dict[str, str]:
@@ -299,6 +314,8 @@ def report(rec: Mapping[str, Any]) -> str:
             )
     if "error" in rec:
         lines += ["", f"**STOPPED:** {rec['error']}"]
+        if rec.get("stopped_folders"):
+            lines.append(f"Run folders marked failed: {', '.join(rec['stopped_folders'])}")
         lines.append(
             "Score jobs finished before the stop are kept and pushed; a new P2 can read their "
             "caches. Re-run the rest with `--select` for the remaining runs."
@@ -328,7 +345,10 @@ def run_logged(
             say=say,
         )
     except watchdog.StallError:
-        mark_stalled(Path(announce))
+        mark_stopped(Path(announce), "stalled; stopped by the P2 watchdog (CLAUDE.md rule 36)")
+        raise
+    except BaseException as exc:  # Ctrl-C etc.: run_watched stopped the step (re-check F12)
+        mark_stopped(Path(announce), f"stopped: {type(exc).__name__} in the P2 driver")
         raise
     finally:
         Path(announce).unlink(missing_ok=True)
@@ -337,15 +357,19 @@ def run_logged(
 ANNOUNCE_ENV = "VLSFT_JOB_ANNOUNCE"  # score/vlsft_score/job.py writes its run folder here
 
 
-def mark_stalled(announce: Path) -> str | None:
+STOPPED_FOLDERS: list[str] = []  # run folders this driver marked failed (for the report, F4)
+
+
+def mark_stopped(announce: Path, reason: str) -> str | None:
     """Mark the run folder a stopped step announced as failed, if it still says ``running``."""
     text = announce.read_text(encoding="utf-8").strip() if announce.is_file() else ""
     if not text:
         return None
     folder = Path(text)
     if (folder / "STATUS").is_file() and runs.read_status(folder) == runs.RUNNING:
-        runs.set_status(folder, "failed: stalled; stopped by the P2 watchdog (CLAUDE.md rule 36)")
-        say(f"marked {folder.name} failed (stalled)")
+        runs.set_status(folder, f"failed: {reason}")
+        say(f"marked {folder.name} failed ({reason})")
+        STOPPED_FOLDERS.append(folder.name)
         return folder.name
     return None
 
@@ -361,7 +385,7 @@ def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
     rec: dict[str, Any] = {"select": list(a.select), "gen_runs": gen_ids, "gpu": a.gpu}
     code = 1
     try:
-        scorers = prepare_scorers(root)
+        scorers = prepare_scorers(root, folder / "scorers_copy.log", work)
         rec["scorers_read_from"] = str(scorers)
         env = score_env(root, a.gpu, scorers)
         manifest.write_manifest(
@@ -396,6 +420,10 @@ def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
             f"{'passed' if rc == 0 else f'FAILED (exit {rc})'} in {secs:.0f} s "
             "(log: offline_check.log)"
         )
+        if rc:  # review M4: the copy must load offline and stay unchanged before GREEN time
+            raise P2Error(
+                f"offline check failed (exit {rc}); nothing scored; see offline_check.log"
+            )
         if a.skip_refcheck:
             rec["refcheck_status"] = "skipped (--skip-refcheck)"
         else:
@@ -444,6 +472,8 @@ def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
         say(f"P2 STOPPED: {rec['error']}")
     finally:
         rec.setdefault("score_runs", [j["score_run"] for j in rec.get("jobs", [])])
+        if STOPPED_FOLDERS:
+            rec["stopped_folders"] = list(STOPPED_FOLDERS)  # marked failed, not left running
         extra = [rec["refcheck_run"]] if "refcheck_run" in rec else []
         runs.write_sources(folder, [*gen_ids, *extra, *rec["score_runs"]])
         (folder / "p2_summary.txt").write_text(report(rec), encoding="utf-8")

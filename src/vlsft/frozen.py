@@ -13,6 +13,7 @@ import hashlib
 import os
 import re
 import shutil
+import time
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
@@ -144,7 +145,7 @@ def local_model_copy(src: Path, local_root: Path) -> Path:
     if dst.exists():
         return dst
     dst.parent.mkdir(parents=True, exist_ok=True)
-    part = dst.parent / f".{dst.name}.partial-{os.getpid()}"
+    part = dst.parent / f".{dst.name}.partial-{os.getpid()}-{time.time_ns()}"  # never reused
     shutil.copytree(src, part, symlinks=True)
     try:
         part.rename(dst)

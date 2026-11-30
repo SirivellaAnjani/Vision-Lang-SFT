@@ -78,3 +78,41 @@ def test_tree_cpu_seconds_sums_the_process_tree(tmp_path) -> None:
     stat(12, 99, 999, 999)  # not in the tree
     tick = __import__("os").sysconf("SC_CLK_TCK") if hasattr(__import__("os"), "sysconf") else 100
     assert watchdog.tree_cpu_seconds(10, tmp_path) == pytest.approx(500 / tick)
+
+
+def test_a_falling_cpu_total_rebaselines_instead_of_counting_as_a_stall() -> None:
+    """Review M2: a child exiting lowers the live total; that is activity, not a stall."""
+    s = watchdog.Stall(warn_s=10, kill_s=30)
+    s.update(100.0, 0)
+    assert s.update(40.0, 25) == "ok"  # a child exited: re-baselined at 25
+    assert s.update(40.0, 34) == "ok" and s.update(40.0, 35) == "warn"
+
+
+def test_an_interrupt_stops_the_child_instead_of_orphaning_it(tmp_path) -> None:
+    """Review M1: Ctrl-C (any exception) in the watcher stops the step's process."""
+    import os
+    import time
+
+    marker = tmp_path / "alive.txt"
+    code = f"import time; time.sleep(2); open({str(marker)!r}, 'w').write('alive')"
+    calls = {"n": 0}
+
+    def probe(_pid):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise KeyboardInterrupt
+        return 1.0
+
+    with pytest.raises(KeyboardInterrupt):
+        watchdog.run_watched(
+            [sys.executable, "-c", code],
+            env=dict(os.environ),
+            log_file=tmp_path / "s.log",
+            cwd=tmp_path,
+            label="ctrl-c",
+            say=lambda _m: None,
+            poll_s=0.1,
+            cpu_probe=probe,
+        )
+    time.sleep(3)
+    assert not marker.exists()  # the child was stopped before it could write
