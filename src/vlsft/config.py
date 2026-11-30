@@ -9,7 +9,7 @@ a *labelled leaf*: a mapping with the labels below. Coding keys are plain values
 
 Rules:
 - A run without ``pilot=True`` refuses when it reads a key that is not ``spec``/``decided`` (C3 as
-  amended by D-260, 2026-11-30: keys a job never reads, e.g. scoring keys in training, don't block).
+  amended by D-262, 2026-11-30: keys a job never reads, e.g. scoring keys in training, don't block).
 - ``pilot=True`` starts, and the caller prints :func:`pilot_banner` and writes placeholders (C4).
 - A ``???`` value raises when read, even in the pilot (C5, D-158).
 - ``requires_decided`` refuses while a listed key is non-final, even in the pilot (C6, D-094).
@@ -219,7 +219,7 @@ class Config:
     def get(self, key: str) -> Any:
         """The value of ``key``; the read is recorded for D-094's re-run rule (C10).
 
-        Outside the pilot, reading a key that isn't ``spec``/``decided`` refuses (D-260: a
+        Outside the pilot, reading a key that isn't ``spec``/``decided`` refuses (D-262: a
         non-pilot job refuses on every non-final key it *reads*, not on keys it never reads).
         """
         value = self.peek(key)
@@ -227,7 +227,7 @@ class Config:
             leaf = self.leaf(key)
             if leaf is not None and not leaf.is_final:
                 raise NotFinalError(
-                    f"{key} is {leaf.status}, not decided; a non-pilot run can't read it (D-260). "
+                    f"{key} is {leaf.status}, not decided; a non-pilot run can't read it (D-262). "
                     f"Needed by {leaf.needed_by}. Source: {leaf.source}"
                 )
         self.keys_read.add(key)
@@ -313,7 +313,7 @@ def load_config(base_path: Path | str, arm_path: Path | str, *, stage: str, pilo
     cfg = Config(entries=base, pilot=pilot)
     _check_ablation_switches(cfg, stage)
     _check_derived_values(cfg)
-    # Non-pilot: no whole-config refusal here (D-260); Config.get refuses each non-final key
+    # Non-pilot: no whole-config refusal here (D-262); Config.get refuses each non-final key
     # read, and a job checks the keys it reads up front with requires_decided.
     return cfg
 

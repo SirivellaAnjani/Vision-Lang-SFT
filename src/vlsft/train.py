@@ -59,7 +59,7 @@ LOADING_KEYS = (
 )
 SCHEDULES = {"cosine": "cosine", "constant": "constant_with_warmup"}
 # Every config key a training job reads (its keys_read.json on the A1/Bt pilot runs at 2e-4, plus
-# seeds.main). A non-pilot job checks them up front (D-260), so a refusal comes in seconds.
+# seeds.main). A non-pilot job checks them up front (D-262), so a refusal comes in seconds.
 TRAIN_KEYS = (
     "adapter.family",
     "data.source.local_dir",
@@ -506,7 +506,7 @@ def train_job(
             say(
                 f"{cfg.get('run.stage').upper()}-STAGE run (not pilot): every key it reads is "
                 f"decided; {len(cfg.placeholders())} unread non-final key(s) listed in "
-                "placeholders.md (D-260)"
+                "placeholders.md (D-262)"
             )
         has_image = M.arm_has_image(arm)
         train_ds = M.CaseDataset(train_cases, arm)  # rows built per fetch (memory)
@@ -660,7 +660,7 @@ def main(argv: list[str] | None = None) -> int:
     stage = stage_for(a.phase)
     pilot = stage in PILOT_STAGES
     cfg = load_cfg(a.arm, stage, pilot)
-    if not pilot:  # D-260: refuse in seconds, not hours into training
+    if not pilot:  # D-262: refuse in seconds, not hours into training
         requires_decided(cfg, f"{a.phase} training", TRAIN_KEYS)
     if a.lr is not None:
         override(cfg, "optim.lr", a.lr, "--lr")

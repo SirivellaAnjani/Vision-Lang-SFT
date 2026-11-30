@@ -1,4 +1,4 @@
-"""Main-run launch path (track main-run, D-260): queue logic, train CLI at stage main."""
+"""Main-run launch path (track main-run, D-262): queue logic, train CLI at stage main."""
 
 from __future__ import annotations
 

@@ -58,10 +58,10 @@ def test_missing_and_unknown_labels_raise(write_cfg) -> None:
 
 
 def test_non_pilot_refuses_on_reading_a_placeholder_and_names_it(write_cfg) -> None:
-    # D-260: a non-pilot load succeeds; reading a non-final key refuses and names it.
+    # D-262: a non-pilot load succeeds; reading a non-final key refuses and names it.
     cfg = load_config(*write_cfg(minimal_base(), minimal_arm()), stage="main", pilot=False)
     assert cfg.get("seeds.split") == 42  # a decided key reads fine
-    with pytest.raises(NotFinalError, match=r"thresholds\.p4_max is candidate.*D-260"):
+    with pytest.raises(NotFinalError, match=r"thresholds\.p4_max is candidate.*D-262"):
         cfg.get("thresholds.p4_max")
     assert "thresholds.p4_max" not in cfg.keys_read
     with pytest.raises(NotFinalError, match="P7 refuses"):
@@ -174,14 +174,14 @@ def test_repo_configs_load_for_each_arm(arm: str) -> None:
 
 @pytest.mark.parametrize("arm", ["A1", "Bt"])
 def test_repo_config_main_stage_reads_only_decided_training_keys(arm) -> None:
-    # D-260: every key training reads is decided; scoring keys (P2) still refuse when read.
+    # D-262: every key training reads is decided; scoring keys (P2) still refuse when read.
     from vlsft.train import TRAIN_KEYS
 
     cfg = load_config(
         CONFIGS / "base.yaml", CONFIGS / "arms" / f"{arm}.yaml", stage="main", pilot=False
     )
     requires_decided(cfg, "main training", TRAIN_KEYS)
-    assert cfg.get("optim.lr") == 2.0e-4  # P7 FINAL, both arms (D-260)
+    assert cfg.get("optim.lr") == 2.0e-4  # P7 FINAL, both arms (D-262)
     assert (cfg.get("train.per_device_batch"), cfg.get("train.grad_accum")) == (16, 1)
     assert cfg.get("sched.type") == "cosine" and cfg.get("train.epochs") == 5
     assert cfg.get("seeds.main") == [1000, 2000, 3000, 4000, 5000]

@@ -12,7 +12,7 @@ Items are ``ARM:SEED`` or ``A1:SEED:merger=LR`` (D-055's pre-registered sensitiv
     CUDA_VISIBLE_DEVICES=1 python -m vlsft.main_queue Bt:3000 A1:1000:merger=1e-4
 
 ``--check-only`` loads both arms at stage ``main`` and checks every key a training job reads is
-decided (D-260), then exits: the launch line runs it first, CPU only.
+decided (D-262), then exits: the launch line runs it first, CPU only.
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ def parse_item(text: str) -> Item:
 
 
 def check_config(phase: str = "main") -> None:
-    """Both arms load at the phase's stage and every key training reads is decided (D-260)."""
+    """Both arms load at the phase's stage and every key training reads is decided (D-262)."""
     from vlsft.config import requires_decided
     from vlsft.train import TRAIN_KEYS, load_cfg, stage_for
 
