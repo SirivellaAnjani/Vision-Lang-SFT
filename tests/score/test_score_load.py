@@ -173,6 +173,43 @@ def test_read_references_rejects_bad_tables(tmp_path: Path, rows: list[dict]) ->
         load.read_references(refs_file(tmp_path, rows))
 
 
+def test_read_references_reads_m1s_integer_ids(tmp_path: Path) -> None:
+    """The frozen split-v1 file is written by M1 with integer case_id and group_id (D-182);
+    the loader keys it by str(uid), the same key generation rows carry (str(c.uid))."""
+    from vlsft.data.split import references_jsonl_text
+
+    folder = tmp_path / "split-v1"
+    folder.mkdir()
+    rows = [
+        {"case_id": 4, "slice": "V", "impression": "No acute disease.", "group_id": 17},
+        {"case_id": 12, "slice": "R", "impression": "Effusion.", "group_id": 3},
+    ]
+    (folder / load.REFERENCES_FILE).write_text(references_jsonl_text(rows), encoding="utf-8")
+    assert '"case_id": 4' in (folder / load.REFERENCES_FILE).read_text(encoding="utf-8")
+    refs = load.read_references(folder)
+    assert set(refs) == {"4", "12"}
+    assert refs["4"]["case_id"] == "4" and refs["4"]["group_id"] == "17"
+    load.check_references([gen_row(case_id="4", split="V")], refs, None)  # the join finds it
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [{"case_id": True, "slice": "V", "impression": "x", "group_id": 1}],
+        [{"case_id": 4.0, "slice": "V", "impression": "x", "group_id": 1}],
+        [{"case_id": 4, "slice": "V", "impression": 7, "group_id": 1}],
+        [
+            {"case_id": 4, "slice": "V", "impression": "x", "group_id": 1},
+            {"case_id": "4", "slice": "V", "impression": "y", "group_id": 1},
+        ],
+    ],
+    ids=["bool_id", "float_id", "int_impression", "duplicate_after_normalising"],
+)
+def test_read_references_rejects_other_id_types(tmp_path: Path, rows: list[dict]) -> None:
+    with pytest.raises(load.LoadError):
+        load.read_references(refs_file(tmp_path, rows))
+
+
 def test_load_pairs(tmp_path: Path) -> None:
     rows = [
         {"pair_id": "p1", "reference": "Left effusion.", "output": "Right effusion.", "label": "s"},

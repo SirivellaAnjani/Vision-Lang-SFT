@@ -24,7 +24,7 @@ SPE = 4
 CKPTS = tuple(range(2, 21, 2))  # e0.5 ... e5
 EPOCHS = [s / SPE for s in CKPTS]
 V = list(range(101, 113))  # 12 V cases
-GROUP = {u: f"g{(u - 101) // 2}" for u in V}  # 6 duplicate groups of 2
+GROUP = {u: (u - 101) // 2 for u in V}  # 6 duplicate groups of 2, integer IDs as M1 writes them
 MON = ["101", "102", "105", "106", "109", "110"]  # 6 monitor cases, 3 groups
 TOK = 10
 ABN = {105, 106, 111, 112}  # abnormal references; monitor cases 105, 106 (one group)
@@ -66,9 +66,17 @@ def fake_rouge(ref: str, hyp: str) -> float:
 def make_split(root: Path) -> str:
     folder = root / "data" / "processed" / "split-v1"
     folder.mkdir(parents=True)
-    rows = [H.ref_row(str(u), REF[str(u)], "V", GROUP[u]) for u in V]
-    rows += [H.ref_row(str(u), "Other.", "R", f"r{u}") for u in range(1, 5)]
-    H.write_jsonl(folder / "references.jsonl", rows)
+    # M1's own writer, integer case_id and group_id, as in the frozen split-v1 (D-182)
+    from vlsft.data.split import references_jsonl_text
+
+    rows = [
+        {"case_id": u, "slice": "V", "impression": REF[str(u)], "group_id": GROUP[u]} for u in V
+    ]
+    rows += [
+        {"case_id": u, "slice": "R", "impression": "Other.", "group_id": 100 + u}
+        for u in range(1, 5)
+    ]
+    (folder / "references.jsonl").write_text(references_jsonl_text(rows), encoding="utf-8")
     (folder / "SHA256SUMS").write_text(frozen.sums_text(folder), encoding="utf-8")
     return frozen.sha256_file(folder / "SHA256SUMS")
 

@@ -19,6 +19,10 @@ from vlsft.schema import read_generations
 
 REFERENCES_FILE = "references.jsonl"  # M1 spec §2.7 S10 (D-174)
 REFERENCE_FIELDS = {"case_id": str, "slice": str, "impression": str, "group_id": str}
+# M1 writes case_id (the uid) and group_id as JSON integers (vlsft.data.split.references_jsonl_text;
+# split-v1 is frozen, D-182). They are read as int or str and normalised to str: the uid 4 becomes
+# "4", the same key generation rows carry (vlsft.generate: str(c.uid)).
+ID_FIELDS = frozenset({"case_id", "group_id"})
 SLICES = frozenset({"T20", "T10", "V", "R"})
 SCHEMES = ("70_10_20", "60_10_30")  # D-114; M1 spec S2
 PAIR_REQUIRED = {"pair_id": str, "reference": str, "output": str, "label": str}
@@ -152,8 +156,12 @@ def read_references(folder: Path) -> dict[str, dict[str, Any]]:
         if set(row) != set(REFERENCE_FIELDS):
             raise LoadError(f"{path}:{i}: fields {sorted(row)} != {sorted(REFERENCE_FIELDS)}")
         for name, typ in REFERENCE_FIELDS.items():
-            if not isinstance(row[name], typ):
-                raise LoadError(f"{path}:{i}: {name} is not {typ.__name__}")
+            value = row[name]
+            if name in ID_FIELDS and isinstance(value, int) and not isinstance(value, bool):
+                row[name] = str(value)
+            elif not isinstance(value, typ):
+                extra = " or an integer ID" if name in ID_FIELDS else ""
+                raise LoadError(f"{path}:{i}: {name} is not {typ.__name__}{extra}")
         if row["slice"] not in SLICES:
             raise LoadError(f"{path}:{i}: slice {row['slice']!r} not in {sorted(SLICES)}")
         if row["case_id"] in out:
