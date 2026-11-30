@@ -175,12 +175,12 @@ def test_repo_configs_load_for_each_arm(arm: str) -> None:
 @pytest.mark.parametrize("arm", ["A1", "Bt"])
 def test_repo_config_main_stage_reads_only_decided_training_keys(arm) -> None:
     # D-262: every key training reads is decided; scoring keys (P2) still refuse when read.
-    from vlsft.train import TRAIN_KEYS
+    from vlsft.train import require_train_keys
 
     cfg = load_config(
         CONFIGS / "base.yaml", CONFIGS / "arms" / f"{arm}.yaml", stage="main", pilot=False
     )
-    requires_decided(cfg, "main training", TRAIN_KEYS)
+    require_train_keys(cfg, "main training")
     assert cfg.get("optim.lr") == 2.0e-4  # P7 FINAL, both arms (D-262)
     assert (cfg.get("train.per_device_batch"), cfg.get("train.grad_accum")) == (16, 1)
     assert cfg.get("sched.type") == "cosine" and cfg.get("train.epochs") == 5

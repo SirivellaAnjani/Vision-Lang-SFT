@@ -56,12 +56,11 @@ def parse_item(text: str) -> Item:
 
 def check_config(phase: str = "main") -> None:
     """Both arms load at the phase's stage and every key training reads is decided (D-262)."""
-    from vlsft.config import requires_decided
-    from vlsft.train import TRAIN_KEYS, load_cfg, stage_for
+    from vlsft.train import load_cfg, require_train_keys, stage_for
 
     for arm in ("A1", "Bt"):
         cfg = load_cfg(arm, stage_for(phase), False)
-        requires_decided(cfg, f"{phase} training ({arm})", TRAIN_KEYS)
+        require_train_keys(cfg, f"{phase} training ({arm})")
         seeds = cfg.get("seeds.main")
         print(
             f"config OK for {arm}: stage {cfg.get('run.stage')}, optim.lr {cfg.get('optim.lr')}, "

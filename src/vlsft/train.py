@@ -102,6 +102,14 @@ TRAIN_KEYS = (
 PHASE_STAGE = {"pilot": "pilot", "fixes": "fixes", "main": "main", "run2": "run2"}
 
 
+def require_train_keys(cfg: Config, step: str) -> None:
+    """Up-front D-262 check: every key a training job reads exists, and each research key among
+    them is decided (plain coding keys have no status)."""
+    for key in TRAIN_KEYS:
+        cfg.peek(key)  # KeyError / MissingValueError now, not hours into training
+    requires_decided(cfg, step, [k for k in TRAIN_KEYS if cfg.leaf(k) is not None])
+
+
 def stage_for(phase: str) -> str:
     if phase.startswith("abl"):
         return "ablation"
@@ -661,7 +669,7 @@ def main(argv: list[str] | None = None) -> int:
     pilot = stage in PILOT_STAGES
     cfg = load_cfg(a.arm, stage, pilot)
     if not pilot:  # D-262: refuse in seconds, not hours into training
-        requires_decided(cfg, f"{a.phase} training", TRAIN_KEYS)
+        require_train_keys(cfg, f"{a.phase} training")
     if a.lr is not None:
         override(cfg, "optim.lr", a.lr, "--lr")
     if a.sched is not None:

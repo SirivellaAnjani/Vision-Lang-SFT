@@ -102,9 +102,9 @@ def test_arm_files_set_the_merger_rules() -> None:
 def test_override_records_the_old_value_and_changes_the_hash() -> None:
     cfg = load_cfg("Bt")
     before = cfg.cfg6()
-    override(cfg, "optim.lr", 2e-4, "--lr")
-    assert cfg.get("optim.lr") == 2e-4
-    assert "was 0.0001" in cfg.leaf("optim.lr").note
+    override(cfg, "optim.lr", 5e-5, "--lr")
+    assert cfg.get("optim.lr") == 5e-5
+    assert "was 0.0002" in cfg.leaf("optim.lr").note  # Bt's decided 2e-4 (D-262)
     assert cfg.cfg6() != before
 
 
