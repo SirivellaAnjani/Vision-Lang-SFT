@@ -5,3 +5,5 @@ arm:
 merger:
   train: {value: false, status: decided, decision: D-054, source: "D-054 option b1: no merger in modules_to_save", proposed_by: ours, decides: user, needed_by: P3}
   lr: {value: null, status: decided, decision: D-054, source: "D-054: no merger group in Bt", proposed_by: ours, decides: user, needed_by: P3}
+optim:
+  lr: {value: 2.0e-4, status: decided, decision: D-260, source: "D-260: P7 FINAL under cosine (results/analysis/pilot-p7btcos-20261127-035421/p7_result.json chosen_lr 0.0002, final; D-220 item 1); D-057 per-arm LoRA LR", proposed_by: ours, decides: P7, needed_by: main run}

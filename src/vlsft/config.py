@@ -8,7 +8,8 @@ a *labelled leaf*: a mapping with the labels below. Coding keys are plain values
               decides: user, needed_by: P0}
 
 Rules:
-- A run without ``pilot=True`` refuses to start while any key is not ``spec``/``decided`` (C3).
+- A run without ``pilot=True`` refuses when it reads a key that is not ``spec``/``decided`` (C3 as
+  amended by D-260, 2026-11-30: keys a job never reads, e.g. scoring keys in training, don't block).
 - ``pilot=True`` starts, and the caller prints :func:`pilot_banner` and writes placeholders (C4).
 - A ``???`` value raises when read, even in the pilot (C5, D-158).
 - ``requires_decided`` refuses while a listed key is non-final, even in the pilot (C6, D-094).
@@ -216,8 +217,19 @@ class Config:
     seed_uses: dict[str, set[str]] = field(default_factory=dict)
 
     def get(self, key: str) -> Any:
-        """The value of ``key``; the read is recorded for D-094's re-run rule (C10)."""
+        """The value of ``key``; the read is recorded for D-094's re-run rule (C10).
+
+        Outside the pilot, reading a key that isn't ``spec``/``decided`` refuses (D-260: a
+        non-pilot job refuses on every non-final key it *reads*, not on keys it never reads).
+        """
         value = self.peek(key)
+        if not self.pilot:
+            leaf = self.leaf(key)
+            if leaf is not None and not leaf.is_final:
+                raise NotFinalError(
+                    f"{key} is {leaf.status}, not decided; a non-pilot run can't read it (D-260). "
+                    f"Needed by {leaf.needed_by}. Source: {leaf.source}"
+                )
         self.keys_read.add(key)
         return value
 
@@ -301,8 +313,8 @@ def load_config(base_path: Path | str, arm_path: Path | str, *, stage: str, pilo
     cfg = Config(entries=base, pilot=pilot)
     _check_ablation_switches(cfg, stage)
     _check_derived_values(cfg)
-    if not pilot:
-        _refuse_placeholders(cfg)
+    # Non-pilot: no whole-config refusal here (D-260); Config.get refuses each non-final key
+    # read, and a job checks the keys it reads up front with requires_decided.
     return cfg
 
 
@@ -333,13 +345,6 @@ def _check_derived_values(cfg: Config) -> None:
         delta = _value_of(e["analysis.margins.primary"])["green_sig_count"]
         if not math.isclose(rate, 2 * delta):
             raise ConfigError(f"positive_control.rate {rate} != 2 x green_sig_count margin {delta}")
-
-
-def _refuse_placeholders(cfg: Config) -> None:
-    open_keys = cfg.placeholders()
-    if open_keys:
-        names = ", ".join(f"{leaf.key} ({leaf.status})" for leaf in open_keys)
-        raise NotFinalError(f"a non-pilot run needs every key spec/decided; not final: {names}")
 
 
 def override(cfg: Config, key: str, value: Any, why: str) -> None:

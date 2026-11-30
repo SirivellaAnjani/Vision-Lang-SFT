@@ -36,7 +36,14 @@ from typing import Any
 
 from vlsft import manifest, runs
 from vlsft import model as M
-from vlsft.config import Config, load_config, override, pilot_banner
+from vlsft.config import (
+    PILOT_STAGES,
+    Config,
+    load_config,
+    override,
+    pilot_banner,
+    requires_decided,
+)
 
 REPO = Path(__file__).resolve().parents[2]
 CONFIGS = REPO / "configs"
@@ -51,6 +58,60 @@ LOADING_KEYS = (
     "processor.max_pixels",
 )
 SCHEDULES = {"cosine": "cosine", "constant": "constant_with_warmup"}
+# Every config key a training job reads (its keys_read.json on the A1/Bt pilot runs at 2e-4, plus
+# seeds.main). A non-pilot job checks them up front (D-260), so a refusal comes in seconds.
+TRAIN_KEYS = (
+    "adapter.family",
+    "data.source.local_dir",
+    "data.source.shard_sha256",
+    "frozen.split",
+    "lora.alpha",
+    "lora.bias",
+    "lora.dropout",
+    "lora.r",
+    "lora.target_regex",
+    "lora.use_dora",
+    "merger.lr",
+    "merger.train",
+    "optim.lr",
+    "optim.max_grad_norm",
+    "optim.name",
+    "optim.weight_decay",
+    "paths.server_root",
+    "processor.max_pixels",
+    "processor.min_pixels",
+    "run.stage",
+    "sched.type",
+    "sched.warmup_steps",
+    "seeds.main",
+    "seeds.pilot",
+    "tracking.naming",
+    "tracking.report_to",
+    "tracking.wandb_log_model",
+    "tracking.wandb_mode",
+    "tracking.wandb_project",
+    "train.epochs",
+    "train.eval_batch",
+    "train.grad_accum",
+    "train.gradient_checkpointing",
+    "train.num_workers",
+    "train.per_device_batch",
+    "train.save_only_model",
+)
+# Phase -> config stage (runs.check_phase_matches_stage); x<tag> extra runs stay pilot-stage.
+PHASE_STAGE = {"pilot": "pilot", "fixes": "fixes", "main": "main", "run2": "run2"}
+
+
+def stage_for(phase: str) -> str:
+    if phase.startswith("abl"):
+        return "ablation"
+    if phase.startswith("x"):
+        return "pilot"
+    if phase not in PHASE_STAGE:
+        raise SystemExit(f"unknown phase {phase!r}")
+    return PHASE_STAGE[phase]
+
+
 log = logging.getLogger("train")
 
 
@@ -392,6 +453,7 @@ def train_job(
     dtype: Any = None,
     determinism: str = "set_seed only (D-071)",
     keep_trainer: bool = False,
+    run_kind: str | None = None,
 ) -> tuple[Path, dict[str, Any], Any]:
     """One training job in its own run folder. Returns (folder, summary, trainer or None)."""
     import torch
@@ -431,12 +493,21 @@ def train_job(
         "train_case_ids": [c.uid for c in train_cases],
         **plan,
     }
+    if run_kind:
+        meta["run_kind"] = run_kind  # e.g. D-055's "pre-registered sensitivity"
     (folder / "train_meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     summary: dict[str, Any] = {"run_id": run_id, "arm": arm, **plan}
     trainer = None
     wandb_run = None
     try:
-        print(pilot_banner(cfg), flush=True)
+        if cfg.pilot:
+            print(pilot_banner(cfg), flush=True)
+        else:
+            say(
+                f"{cfg.get('run.stage').upper()}-STAGE run (not pilot): every key it reads is "
+                f"decided; {len(cfg.placeholders())} unread non-final key(s) listed in "
+                "placeholders.md (D-260)"
+            )
         has_image = M.arm_has_image(arm)
         train_ds = M.CaseDataset(train_cases, arm)  # rows built per fetch (memory)
         eval_ds = M.CaseDataset(eval_cases, arm) if eval_cases else None
@@ -586,7 +657,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out-file", type=Path, default=None, help="write the run folder path here")
     a = p.parse_args(argv)
     require_one_gpu()
-    cfg = load_cfg(a.arm)
+    stage = stage_for(a.phase)
+    pilot = stage in PILOT_STAGES
+    cfg = load_cfg(a.arm, stage, pilot)
+    if not pilot:  # D-260: refuse in seconds, not hours into training
+        requires_decided(cfg, f"{a.phase} training", TRAIN_KEYS)
     if a.lr is not None:
         override(cfg, "optim.lr", a.lr, "--lr")
     if a.sched is not None:
@@ -597,9 +672,13 @@ def main(argv: list[str] | None = None) -> int:
         override(cfg, "merger.lr", a.merger_lr, "--merger-lr (D-055 sensitivity run)")
     if cfg.get("seeds.pilot").count(a.seed) == 0 and a.phase == "pilot":
         raise SystemExit(f"pilot runs use seeds.pilot {cfg.get('seeds.pilot')} (D-087)")
+    if cfg.get("seeds.main").count(a.seed) == 0 and a.phase == "main":
+        raise SystemExit(f"main runs use seeds.main {cfg.get('seeds.main')} (D-087, D-088)")
     variant = a.variant or lr_tag(cfg.get("optim.lr")) + (
         "-const" if cfg.get("sched.type") == "constant" else ""
     )
+    if a.merger_lr is not None and not a.variant:  # D-055 run: never the headline run's ID
+        variant += "-m" + lr_tag(a.merger_lr)
     root = a.server_root or Path(cfg.get("paths.server_root"))
     model_dir = root / "models" / M.MODEL_NAME
     from vlsft import frozen
@@ -620,6 +699,7 @@ def main(argv: list[str] | None = None) -> int:
         eval_cases=cases["V"],
         inputs=inputs,
         report_to=[] if a.no_wandb else list(cfg.get("tracking.report_to")),
+        run_kind="pre-registered sensitivity (D-055)" if a.merger_lr is not None else None,
     )
     if a.out_file:
         a.out_file.write_text(str(folder) + "\n", encoding="utf-8")

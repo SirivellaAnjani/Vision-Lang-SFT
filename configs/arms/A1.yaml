@@ -7,3 +7,5 @@ passes:
 merger:
   train: {value: true, status: decided, decision: D-055, source: "D-045, D-055: merger trained in fp32, own optimizer group", proposed_by: ours, decides: user, needed_by: P3}
   lr: {value: 1.0e-5, status: decided, decision: D-055, source: "D-055 (1e-4 is the one pre-registered sensitivity run)", proposed_by: ours, decides: user, needed_by: P3}
+optim:
+  lr: {value: 2.0e-4, status: decided, decision: D-260, source: "D-260: P7 FINAL under cosine (results/analysis/pilot-p7a1cos-20261128-162941/p7_result.json chosen_lr 0.0002, final); D-057 per-arm LoRA LR", proposed_by: ours, decides: P7, needed_by: main run}

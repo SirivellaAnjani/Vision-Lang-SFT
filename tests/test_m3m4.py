@@ -682,3 +682,56 @@ def test_wandb_start_falls_back_to_offline(monkeypatch) -> None:
     monkeypatch.setenv("WANDB_MODE", "offline")
     with pytest.raises(TimeoutError):  # offline asked for explicitly: no retry loop
         init_wandb(FakeWandb(), said.append, project="p")
+
+
+@pytest.mark.train_env
+def test_main_stage_train_and_f5_read_only_decided_keys(tmp_path, hf_assets, cases):
+    """D-260: at stage main (pilot=False) a tiny training and its F5 job run with the scoring
+    keys still undecided; every key they read is in TRAIN_KEYS and decided."""
+    torch = pytest.importorskip("torch")
+    from vlsft.train import TRAIN_KEYS, job_config, train_job
+
+    (tmp_path / "runs").mkdir(exist_ok=True)
+    cfg = load_cfg("A1", "main", False)
+    assert any(k.key.startswith("scoring.") for k in cfg.placeholders())  # still undecided
+    for key, value in (("train.per_device_batch", 2), ("train.num_workers", 0)):
+        override(cfg, key, value, "tiny CPU test")
+    folder, _, _ = train_job(
+        cfg,
+        tmp_path,
+        "A1",
+        1000,
+        phase="main",
+        stage="train",
+        variant="tiny",
+        model_dir=hf_assets(conftest.TINY),
+        train_cases=cases[:8],
+        eval_cases=cases[8:10],
+        inputs={"synthetic": "0" * 64},
+        plan={"steps_per_epoch": 4, "save_steps": 2, "max_steps": 4},
+        report_to=[],
+        device="cpu",
+        dtype=torch.float32,
+    )
+    assert folder.name.startswith("main-train-A1-s1000-tiny-")
+    assert set(cfg.keys_read) <= set(TRAIN_KEYS)
+    meta = json.loads((folder / "train_meta.json").read_text("utf-8"))
+    assert (meta["stage"], meta["pilot"]) == ("main", False)
+    jcfg, root, arm, seed, meta = job_config(folder)
+    assert (jcfg.pilot, jcfg.peek("run.stage")) == (False, "main")
+    out = nll.nll_job(
+        jcfg,
+        root,
+        arm=arm,
+        seed=seed,
+        train_meta=meta,
+        train_run=folder,
+        model_dir=hf_assets(conftest.TINY),
+        cases=cases[8:10],
+        slice_="V",
+        inputs={"synthetic": "0" * 64},
+        device="cpu",
+        dtype=torch.float32,
+    )
+    assert out.name.startswith("main-nll-A1-s1000-V-tiny-")
+    assert all(jcfg.leaf(k) is None or jcfg.leaf(k).is_final for k in jcfg.keys_read)
