@@ -254,3 +254,29 @@ def test_prepare_scorers_reads_a_verified_local_copy(tmp_path, monkeypatch) -> N
         p2.prepare_scorers(tmp_path / "data")  # an existing copy is re-verified, not trusted
     monkeypatch.setenv(frozen.LOCAL_MODELS_ENV, "off")
     assert p2.prepare_scorers(tmp_path / "data") == canonical
+
+
+def test_a_stalled_scoring_job_folder_is_marked_failed_not_left_running(tmp_path, monkeypatch):
+    """Rule 36 / re-check N1: a SIGKILLed score job can't mark itself; a `running` folder would
+    block the guarded pull (runbook F1) and the push for good."""
+    from vlsft import runs, watchdog
+
+    job = tmp_path / "runs" / "pilot-score-Bt-s9000-all-20261130-230000-abcdef"
+    done = tmp_path / "runs" / "pilot-score-Bt-s9000-all-20261130-220000-abcdef"
+
+    def stalled_step(*_args, env, **_kw):
+        job.mkdir(parents=True)
+        (job / "STATUS").write_text("running\n")
+        Path(env[p2.ANNOUNCE_ENV]).write_text(str(job) + "\n")
+        raise watchdog.StallError("no CPU progress")
+
+    monkeypatch.setattr(watchdog, "run_watched", stalled_step)
+    with pytest.raises(watchdog.StallError):
+        p2.run_logged(["score.py"], {}, tmp_path / "scoring.log", tmp_path)
+    assert runs.read_status(job).startswith("failed: stalled")
+    done.mkdir(parents=True)
+    (done / "STATUS").write_text("done\n")
+    note = tmp_path / "a.txt"
+    note.write_text(str(done) + "\n")
+    assert p2.mark_stalled(note) is None and runs.read_status(done) == "done"  # never rewritten
+    assert p2.mark_stalled(tmp_path / "missing.txt") is None

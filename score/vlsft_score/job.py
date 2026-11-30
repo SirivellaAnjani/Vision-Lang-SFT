@@ -60,6 +60,9 @@ def score_run_id(
     )
 
 
+ANNOUNCE_ENV = "VLSFT_JOB_ANNOUNCE"
+
+
 def _failure_text(exc: BaseException) -> str:
     first = (str(exc).strip().splitlines() or [""])[0].strip()
     return f"failed: {type(exc).__name__}" + (f": {first}" if first else "")
@@ -67,8 +70,16 @@ def _failure_text(exc: BaseException) -> str:
 
 @contextmanager
 def run_job(parent: Path, job_id: str) -> Iterator[Path]:
-    """Create the job folder (fail-if-exists); STATUS ends ``done`` or ``failed: ...``."""
+    """Create the job folder (fail-if-exists); STATUS ends ``done`` or ``failed: ...``.
+
+    If ``VLSFT_JOB_ANNOUNCE`` names a file, the folder's path is written there at once, so a
+    driver that has to stop this process (a stall, CLAUDE.md rule 36) can mark the folder failed
+    instead of leaving it at ``running``, which blocks the guarded pull and the push.
+    """
     folder = create_job_folder(Path(parent), job_id)
+    announce = os.environ.get(ANNOUNCE_ENV)
+    if announce:
+        Path(announce).write_text(str(folder) + "\n", encoding="utf-8")
     try:
         yield folder
     except BaseException as exc:

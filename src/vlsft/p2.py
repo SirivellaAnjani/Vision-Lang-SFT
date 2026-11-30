@@ -311,12 +311,43 @@ def run_logged(
 ) -> tuple[int, float]:
     """Run one step, its output on screen and in ``log_file``, under the stall watchdog.
 
-    CLAUDE.md rule 36: a status line every 5 min; a warning with a diagnosis after 10 min with
-    no CPU progress; the step is stopped after 30 min (``watchdog.StallError`` stops P2).
+    CLAUDE.md rule 36: a status line about every 5 min; a warning with a diagnosis after 10 min
+    with no CPU progress; the step is stopped after 30 min (``watchdog.StallError`` stops P2).
+    A stopped scoring job can't mark its own run folder, so this driver marks it ``failed``:
+    a folder left at ``running`` blocks the guarded pull and the push.
     """
-    return watchdog.run_watched(
-        cmd, env=env, log_file=log_file, cwd=cwd, label=log_file.stem, say=say
-    )
+    fd, announce = tempfile.mkstemp(prefix="p2-job-", suffix=".txt")
+    os.close(fd)
+    try:
+        return watchdog.run_watched(
+            cmd,
+            env={**env, ANNOUNCE_ENV: announce},
+            log_file=log_file,
+            cwd=cwd,
+            label=log_file.stem,
+            say=say,
+        )
+    except watchdog.StallError:
+        mark_stalled(Path(announce))
+        raise
+    finally:
+        Path(announce).unlink(missing_ok=True)
+
+
+ANNOUNCE_ENV = "VLSFT_JOB_ANNOUNCE"  # score/vlsft_score/job.py writes its run folder here
+
+
+def mark_stalled(announce: Path) -> str | None:
+    """Mark the run folder a stopped step announced as failed, if it still says ``running``."""
+    text = announce.read_text(encoding="utf-8").strip() if announce.is_file() else ""
+    if not text:
+        return None
+    folder = Path(text)
+    if (folder / "STATUS").is_file() and runs.read_status(folder) == runs.RUNNING:
+        runs.set_status(folder, "failed: stalled; stopped by the P2 watchdog (CLAUDE.md rule 36)")
+        say(f"marked {folder.name} failed (stalled)")
+        return folder.name
+    return None
 
 
 def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:

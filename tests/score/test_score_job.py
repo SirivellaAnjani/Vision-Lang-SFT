@@ -245,3 +245,15 @@ def test_refcheck_keeps_radgraph_numbers_when_ratescore_cannot_run() -> None:
         return [0.0, 0.7]
 
     assert entry.ratescore_zero(scored, works) == ([True, True, False], None)
+
+
+def test_run_job_announces_its_folder_for_a_watchdog(tmp_path, monkeypatch) -> None:
+    """Rule 36: the driver learns the folder at once, so it can mark it failed after a stop."""
+    from vlsft_score import job
+
+    monkeypatch.delenv("VLSFT_CODE_PIN", raising=False)
+    note = tmp_path / "announce.txt"
+    monkeypatch.setenv(job.ANNOUNCE_ENV, str(note))
+    (tmp_path / "runs").mkdir()
+    with job.run_job(tmp_path / "runs", "pilot-score-refs-s0-refcheck-20261130-230000-abcdef") as f:
+        assert note.read_text().strip() == str(f)
