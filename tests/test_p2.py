@@ -62,10 +62,11 @@ def test_score_cmd_pins_the_card_and_reads_earlier_caches() -> None:
 
 
 def test_score_env_is_offline_on_local_env_and_scorer_folders() -> None:
-    env = p2.score_env(Path("/srv"), "1")
+    env = p2.score_env(Path("/srv"), "1", Path("/opt/dlproject/models/scorers-v1"))
     assert env["UV_PROJECT_ENVIRONMENT"] == "/opt/dlproject/envs/score"
     assert env["HF_HUB_OFFLINE"] == "1" and env["VLSFT_REQUIRE_SCORERS"] == "1"
-    assert env["HF_HUB_CACHE"].replace("\\", "/") == "/srv/models/scorers-v1/hf"
+    assert env["HF_HUB_CACHE"].replace("\\", "/") == "/opt/dlproject/models/scorers-v1/hf"
+    assert env["VLSFT_SCORERS_DIR"].replace("\\", "/") == "/opt/dlproject/models/scorers-v1"
     assert env["CUDA_VISIBLE_DEVICES"] == "1"
 
 
@@ -118,6 +119,7 @@ def test_chain_passes_every_earlier_score_job_and_reports_timing(tmp_path, monke
     from vlsft.config import load_config
 
     monkeypatch.delenv("VLSFT_CODE_PIN", raising=False)
+    monkeypatch.setattr(p2, "prepare_scorers", lambda root: root / "local-scorers")
     runs = tmp_path / "runs"
     (tmp_path / "analysis").mkdir()
     gens = [GEN.format(step, i) for i, step in enumerate([60, 120, 180])]
@@ -176,6 +178,7 @@ def test_failed_shell_tests_stop_before_any_scoring(tmp_path, monkeypatch) -> No
     from vlsft.config import load_config
 
     monkeypatch.delenv("VLSFT_CODE_PIN", raising=False)
+    monkeypatch.setattr(p2, "prepare_scorers", lambda root: root / "local-scorers")
     runs = tmp_path / "runs"
     (tmp_path / "analysis").mkdir()
     _gen(runs, GEN.format(60, 1))
@@ -205,6 +208,7 @@ def test_failed_refcheck_is_reported_and_the_chain_still_runs(tmp_path, monkeypa
     from vlsft.config import load_config
 
     monkeypatch.delenv("VLSFT_CODE_PIN", raising=False)
+    monkeypatch.setattr(p2, "prepare_scorers", lambda root: root / "local-scorers")
     runs = tmp_path / "runs"
     (tmp_path / "analysis").mkdir()
     _gen(runs, GEN.format(60, 1))
@@ -228,3 +232,25 @@ def test_failed_refcheck_is_reported_and_the_chain_still_runs(tmp_path, monkeypa
     folder = next((tmp_path / "analysis").iterdir())
     text = (folder / "p2_summary.txt").read_text()
     assert "reference check: FAILED (exit 1)" in text and "GREEN seconds per judged pair" in text
+
+
+def test_prepare_scorers_reads_a_verified_local_copy(tmp_path, monkeypatch) -> None:
+    """The first P2 hung on a file lock inside scorers-v1 on NFS: every step reads a local copy."""
+    from vlsft import frozen
+
+    canonical = tmp_path / "data" / "models" / "scorers-v1"
+    (canonical / "radgraph" / "radgraph-xl" / "vocabulary").mkdir(parents=True)
+    (canonical / "radgraph" / "radgraph-xl" / "vocabulary" / ".lock").write_text("")
+    (canonical / "hf").mkdir()
+    (canonical / "hf" / "w.bin").write_bytes(b"weights")
+    frozen.write_model_sha256(canonical, canonical.parent / "scorers-v1.sha256")
+    local_root = tmp_path / "opt" / "models"
+    monkeypatch.setenv(frozen.LOCAL_MODELS_ENV, str(local_root))
+    got = p2.prepare_scorers(tmp_path / "data")
+    assert got == local_root / "scorers-v1" and (got / "hf" / "w.bin").read_bytes() == b"weights"
+    assert not [p for p in local_root.iterdir() if p.name.startswith(".")]  # no partial left
+    (got / "hf" / "w.bin").write_bytes(b"tampered")
+    with pytest.raises(frozen.HashMismatchError):
+        p2.prepare_scorers(tmp_path / "data")  # an existing copy is re-verified, not trusted
+    monkeypatch.setenv(frozen.LOCAL_MODELS_ENV, "off")
+    assert p2.prepare_scorers(tmp_path / "data") == canonical

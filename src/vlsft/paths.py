@@ -72,6 +72,7 @@ LOCAL_TREE: tuple[str, ...] = (
     "cache/triton/",
     "cache/wandb/",
     "wandb/",
+    "models/",
     "test-assets/",
 )
 LOCAL_DIRS: tuple[str, ...] = tuple(p for p in LOCAL_TREE if p != "tools/")

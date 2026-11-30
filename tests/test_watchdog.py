@@ -1,0 +1,80 @@
+"""Stall watchdog (vlsft.watchdog; CLAUDE.md rule 36): the logic, and a real stalled child."""
+
+from __future__ import annotations
+
+import sys
+
+import pytest
+
+from vlsft import watchdog
+
+
+def test_stall_logic_warns_once_then_kills_and_resets_on_progress() -> None:
+    s = watchdog.Stall(warn_s=10, kill_s=30)
+    assert s.update(5.0, 0) == "ok"  # first reading
+    assert s.update(5.2, 9) == "ok"  # under 1 CPU-s: no progress, but not yet 10 s
+    assert s.update(5.2, 10) == "warn"
+    assert s.update(5.2, 20) == "ok"  # warned once only
+    assert s.update(5.3, 30) == "kill"
+    s = watchdog.Stall(warn_s=10, kill_s=30)
+    s.update(5.0, 0)
+    assert s.update(9.0, 25) == "ok"  # CPU moved: the clock restarts
+    assert s.update(9.0, 34) == "ok" and s.update(9.0, 35) == "warn"
+    assert watchdog.Stall().update(None, 1e9) == "ok"  # no probe: never judged
+
+
+def test_a_finished_step_returns_its_exit_and_logs_output(tmp_path) -> None:
+    log = tmp_path / "step.log"
+    rc, _ = watchdog.run_watched(
+        [sys.executable, "-c", "print('hello'); raise SystemExit(3)"],
+        env={"PATH": ""} | dict(__import__("os").environ),
+        log_file=log,
+        cwd=tmp_path,
+        label="t",
+        say=lambda _m: None,
+        poll_s=0.1,
+        cpu_probe=lambda _pid: 1.0,
+    )
+    assert rc == 3 and "hello" in log.read_text()
+
+
+def test_a_stalled_step_is_warned_about_then_stopped(tmp_path) -> None:
+    said: list[str] = []
+    log = tmp_path / "step.log"
+    with pytest.raises(watchdog.StallError, match="no CPU progress"):
+        watchdog.run_watched(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            env=dict(__import__("os").environ),
+            log_file=log,
+            cwd=tmp_path,
+            label="hang",
+            say=said.append,
+            warn_s=0.3,
+            kill_s=0.8,
+            poll_s=0.1,
+            status_s=0.2,
+            cpu_probe=lambda _pid: 2.0,  # a blocked process: CPU never moves
+            diag=lambda _pid: "pid 1 [D (disk sleep)] waits ['rpc_wait_bit_killable']",
+        )
+    assert any(m.startswith("STALL WARNING [hang]") for m in said)
+    assert any("still running" in m for m in said)
+    assert "STALLED" in log.read_text() and "rpc_wait_bit_killable" in log.read_text()
+
+
+def test_probes_without_proc_judge_nothing(tmp_path) -> None:
+    assert watchdog.tree_cpu_seconds(1, tmp_path / "no-proc") is None
+    assert watchdog.diagnose(1, tmp_path / "no-proc") == "no /proc: no diagnosis"
+
+
+def test_tree_cpu_seconds_sums_the_process_tree(tmp_path) -> None:
+    def stat(pid, ppid, ut, st):
+        d = tmp_path / str(pid)
+        d.mkdir()
+        rest = ["S", str(ppid)] + ["0"] * 9 + [str(ut), str(st)] + ["0"] * 5
+        (d / "stat").write_text(f"{pid} (python x) " + " ".join(rest))
+
+    stat(10, 1, 300, 100)
+    stat(11, 10, 50, 50)
+    stat(12, 99, 999, 999)  # not in the tree
+    tick = __import__("os").sysconf("SC_CLK_TCK") if hasattr(__import__("os"), "sysconf") else 100
+    assert watchdog.tree_cpu_seconds(10, tmp_path) == pytest.approx(500 / tick)

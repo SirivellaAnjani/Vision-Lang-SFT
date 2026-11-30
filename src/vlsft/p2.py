@@ -40,7 +40,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from vlsft import manifest, runs
+from vlsft import frozen, manifest, runs, watchdog
 from vlsft.config import Config, load_config
 
 REPO = Path(__file__).resolve().parents[2]
@@ -87,9 +87,26 @@ def select_runs(runs_dir: Path, prefixes: Sequence[str]) -> list[str]:
     return chosen
 
 
-def score_env(root: Path, gpu: str) -> dict[str, str]:
+def prepare_scorers(root: Path) -> Path:
+    """The scorer folder every P2 step reads: a verified local-disk copy (D-173).
+
+    RadGraph-XL's loader takes a file lock in its folder, and locks hang on NFS ``/data``: the
+    first P2 (2026-11-30) hung in T-RE-4 for 55 min on ``radgraph-xl/vocabulary/.lock``. M5 spec
+    §2.4's fallback: read a copy on local disk, checked against the canonical ``.sha256``.
+    """
+    canonical = root / "models" / "scorers-v1"
+    local_root = frozen.local_models_root()
+    if local_root is None:
+        return canonical
+    start = time.perf_counter()
+    local = frozen.local_model_copy(canonical, local_root)
+    frozen.verify_model(local, canonical.parent / f"{canonical.name}.sha256")
+    say(f"scorers: {local} (verified copy of {canonical}, {time.perf_counter() - start:.0f} s)")
+    return local
+
+
+def score_env(root: Path, gpu: str, scorers: Path) -> dict[str, str]:
     """Environment for every envs/score process: local env, scorer folders, one card."""
-    scorers = root / "models" / "scorers-v1"
     return {
         **os.environ,
         "UV_PROJECT_ENVIRONMENT": SCORE_ENV,
@@ -292,20 +309,14 @@ def report(rec: Mapping[str, Any]) -> str:
 def run_logged(
     cmd: Sequence[str], env: Mapping[str, str], log_file: Path, cwd: Path
 ) -> tuple[int, float]:
-    """Run one step, its output both on screen and in ``log_file``; return (exit, seconds)."""
-    say(f"run: {' '.join(cmd[:12])}{' ...' if len(cmd) > 12 else ''}")
-    start = time.perf_counter()
-    with log_file.open("a", encoding="utf-8") as fh:
-        proc = subprocess.Popen(
-            list(cmd), cwd=cwd, env=dict(env), stdout=subprocess.PIPE, stderr=subprocess.STDOUT
-        )
-        assert proc.stdout is not None
-        for raw in proc.stdout:
-            line = raw.decode("utf-8", errors="replace")
-            sys.stdout.write(line)
-            fh.write(line)
-        rc = proc.wait()
-    return rc, time.perf_counter() - start
+    """Run one step, its output on screen and in ``log_file``, under the stall watchdog.
+
+    CLAUDE.md rule 36: a status line every 5 min; a warning with a diagnosis after 10 min with
+    no CPU progress; the step is stopped after 30 min (``watchdog.StallError`` stops P2).
+    """
+    return watchdog.run_watched(
+        cmd, env=env, log_file=log_file, cwd=cwd, label=log_file.stem, say=say
+    )
 
 
 def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
@@ -317,9 +328,11 @@ def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
     work = folder / "work"  # T-RE-3 writes GREEN files to its working folder; never pushed
     work.mkdir()
     rec: dict[str, Any] = {"select": list(a.select), "gen_runs": gen_ids, "gpu": a.gpu}
-    env = score_env(root, a.gpu)
     code = 1
     try:
+        scorers = prepare_scorers(root)
+        rec["scorers_read_from"] = str(scorers)
+        env = score_env(root, a.gpu, scorers)
         manifest.write_manifest(
             folder,
             cfg,

@@ -61,6 +61,7 @@ Claude never runs server commands. Claude writes one-line commands and the user 
 │   └── python/                      # uv-managed Python 3.11 (UV_PYTHON_INSTALL_DIR)
 ├── cache/{uv,hf,xdg,nv,torch,pip,triton,wandb}/   # lock-taking caches (env.local.sh); safe to delete
 ├── wandb/                           # WANDB_DIR; per-run W&B files still go to the run folder on /data
+├── models/                          # verified copies of scorer folders read at scoring time (lock-taking loaders; P2)
 └── test-assets/                     # U4a test assets + NLTK punkt_tab copy for tests (re-fetchable; M1)
 ```
 <!-- LOCAL-TREE-END -->

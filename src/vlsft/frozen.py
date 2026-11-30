@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import shutil
 from collections.abc import Iterable, Mapping
@@ -122,6 +123,42 @@ def verify_model(model_dir: Path, sha_file: Path) -> None:
     if recorded != got:
         bad = sorted(n for n in set(recorded) | set(got) if recorded.get(n) != got.get(n))
         raise HashMismatchError(f"{model_dir}: differs from {sha_file.name} in {bad}")
+
+
+LOCAL_MODELS_ENV = "VLSFT_LOCAL_MODELS"  # "off" reads the model folder where it is
+LOCAL_MODELS_DEFAULT = "/opt/dlproject/models"
+
+
+def local_model_copy(src: Path, local_root: Path) -> Path:
+    """A copy of a model folder on the container's local disk; returns its path.
+
+    Some scorer loaders take file locks inside their model folder (RadGraph-XL's vocabulary
+    ``.lock``), and file locks never return on NFS ``/data`` (D-173; P2 hung on it, 2026-11-30).
+    The M5 spec §2.4 fallback: copy the folder to local disk once and read it there. The copy is
+    made under a temporary name and renamed, so a half-made copy is never used. The caller
+    verifies it against the canonical ``.sha256`` beside ``src`` (``verify_model``), so the
+    scorer hash, and with it the pair-cache fingerprint, is unchanged.
+    """
+    src = Path(src)
+    dst = Path(local_root) / src.name
+    if dst.exists():
+        return dst
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    part = dst.parent / f".{dst.name}.partial-{os.getpid()}"
+    shutil.copytree(src, part, symlinks=True)
+    try:
+        part.rename(dst)
+    except OSError:
+        if not dst.exists():
+            raise
+        shutil.rmtree(part)  # another process finished its copy first; ours is redundant
+    return dst
+
+
+def local_models_root() -> Path | None:
+    """Where scoring reads model folders: ``None`` = in place (``VLSFT_LOCAL_MODELS=off``)."""
+    value = os.environ.get(LOCAL_MODELS_ENV, LOCAL_MODELS_DEFAULT)
+    return None if value == "off" else Path(value)
 
 
 # File lists per frozen input (M1 spec S11; S4 review m-3), so nothing is typed by hand.

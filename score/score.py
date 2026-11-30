@@ -86,6 +86,19 @@ def _sha_file(folder: Path) -> Path:
     return folder.parent / f"{folder.name}.sha256"
 
 
+def _scorers(cfg: Config, root: Path) -> tuple[Path, Path]:
+    """(the scorer folder to read, its canonical ``.sha256`` on ``/data``).
+
+    Read from a local-disk copy (``frozen.local_model_copy``): RadGraph-XL's loader takes a file
+    lock in its folder, and locks hang on NFS ``/data`` (D-173; P2 hung on it, 2026-11-30). The
+    copy is verified against the canonical hash file by ``models.verify_before``.
+    """
+    canonical = root / cfg.get("scoring.models.scorers_dir")
+    local_root = frozen.local_models_root()
+    folder = canonical if local_root is None else frozen.local_model_copy(canonical, local_root)
+    return folder, _sha_file(canonical)
+
+
 def _references(cfg: Config, root: Path) -> tuple[dict[str, dict[str, Any]], Path]:
     folder = frozen.load_frozen(
         root / "data" / "processed",
@@ -218,8 +231,8 @@ def _score(
     from vlsft_score.scorers import RadEvalScorers
 
     green_dir = root / cfg.get("scoring.green.model_dir")
-    scorers_dir = root / cfg.get("scoring.models.scorers_dir")
-    model_pairs = [(green_dir, _sha_file(green_dir)), (scorers_dir, _sha_file(scorers_dir))]
+    scorers_dir, scorers_sha = _scorers(cfg, root)
+    model_pairs = [(green_dir, _sha_file(green_dir)), (scorers_dir, scorers_sha)]
     model_hashes = models.verify_before(model_pairs)
     os.environ.update(models.offline_env(scorers_dir))
     installed = radeval_version()
@@ -233,6 +246,7 @@ def _score(
         **extra,
         "device": os.environ.get("CUDA_VISIBLE_DEVICES"),
         "device_override": args.device,
+        "scorers_read_from": str(scorers_dir),  # the verified local copy (D-173)
     }
     settings = _settings(cfg, threshold)
     run_id = job.score_run_id(
@@ -404,8 +418,8 @@ def run_refcheck(args: argparse.Namespace, cfg: Config, root: Path) -> Path:
 
     refs, ref_file = _references(cfg, root)
     texts = [r["impression"] for r in refs.values()]
-    scorers_dir = root / cfg.get("scoring.models.scorers_dir")
-    models.verify_before([(scorers_dir, _sha_file(scorers_dir))])
+    scorers_dir, scorers_sha = _scorers(cfg, root)
+    models.verify_before([(scorers_dir, scorers_sha)])
     os.environ.update(models.offline_env(scorers_dir))
     run_id = job.score_run_id(
         phase=args.phase or args.stage,
@@ -464,8 +478,8 @@ def run_batchcheck(args: argparse.Namespace, cfg: Config, root: Path) -> Path:
     if args.pass_name == "B8-sh":
         order = modes.batchcheck_order(len(pairs), seeds.stream(cfg, "batchcheck", "shuffle"))
     green_dir = root / cfg.get("scoring.green.model_dir")
-    scorers_dir = root / cfg.get("scoring.models.scorers_dir")
-    models.verify_before([(green_dir, _sha_file(green_dir))])
+    scorers_dir, scorers_sha = _scorers(cfg, root)
+    models.verify_before([(green_dir, _sha_file(green_dir)), (scorers_dir, scorers_sha)])
     os.environ.update(models.offline_env(scorers_dir))  # NLTK and HF offline (S4 F-4)
     run_id = job.score_run_id(
         phase=args.phase or args.stage,

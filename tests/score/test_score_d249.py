@@ -47,3 +47,20 @@ def test_fingerprint_carries_the_score_lock_hash() -> None:
     from vlsft.frozen import sha256_file
 
     assert entry.score_lock_sha256() == sha256_file(REPO / "score" / "uv.lock")
+
+
+def test_scoring_reads_the_local_copy_and_checks_the_canonical_hash(tmp_path, monkeypatch) -> None:
+    """D-173 / M5 spec §2.4: scorers are read from local disk; the hash file stays on /data."""
+    from vlsft import frozen
+
+    entry = _module("score_entry_local", "score/score.py")
+    canonical = tmp_path / "data" / "models" / "scorers-v1"
+    (canonical / "nltk").mkdir(parents=True)
+    (canonical / "nltk" / "p.zip").write_bytes(b"x")
+    monkeypatch.setenv(frozen.LOCAL_MODELS_ENV, str(tmp_path / "opt"))
+    cfg = SimpleNamespace(get=lambda _key: "models/scorers-v1")
+    folder, sha = entry._scorers(cfg, tmp_path / "data")
+    assert folder == tmp_path / "opt" / "scorers-v1" and (folder / "nltk" / "p.zip").exists()
+    assert sha == tmp_path / "data" / "models" / "scorers-v1.sha256"
+    monkeypatch.setenv(frozen.LOCAL_MODELS_ENV, "off")
+    assert entry._scorers(cfg, tmp_path / "data")[0] == canonical
