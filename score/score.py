@@ -156,6 +156,11 @@ def _other_caches(runs_dir: Path, own: Path) -> list[Path]:
     )
 
 
+def score_lock_sha256() -> str:
+    """SHA-256 of ``score/uv.lock``: the exact package set the scorers ran with (D-249)."""
+    return frozen.sha256_file(REPO / "score" / "uv.lock")
+
+
 def _fingerprint(cfg: Config, model_hashes: dict[str, str]) -> str:
     return cache_mod.fingerprint(
         {
@@ -167,6 +172,9 @@ def _fingerprint(cfg: Config, model_hashes: dict[str, str]) -> str:
             "green_batch_size": cfg.get("scoring.green.batch_size"),
             "judge": {"do_sample": False, "dtype": "float16", "max_length": 2048, "words": 300},
             "text_rules": TEXT_RULES_VERSION,
+            # D-249: the score env's lock, so a later package change can't pass --cache-from
+            # silently (added before P2's first scoring job, when it was still free).
+            "score_lock_sha256": score_lock_sha256(),
         }
     )
 
@@ -272,6 +280,7 @@ def _score(
                 "parse_rule": PARSE_RULE,
                 "none_pattern": dict(settings.none_patterns),
                 "text_rules": TEXT_RULES_VERSION,
+                "score_lock_sha256": score_lock_sha256(),
                 "cache_key": settings.key_rule,
                 "forms": list(settings.forms),
                 "too_short_threshold": threshold,

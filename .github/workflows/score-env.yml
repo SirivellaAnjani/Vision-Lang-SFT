@@ -85,6 +85,15 @@ jobs:
       - name: Core scoring tests inside envs/score
         run: uv run --locked --project score pytest -p no:cacheprovider -m "not radeval" tests/score
 
+      # D-249 gate 1 (before any server step): RaTEScore's medspacy -> spaCy -> thinc chain imports
+      # under numpy 2 on Linux, and its sentence split matches the research evidence.
+      - name: D-249 gate 1, RaTEScore import and sentence split
+        env:
+          NLTK_DATA: /opt/dlproject/staging/scorers-v1/nltk
+        run: >-
+          uv run --locked --project score python score/ratescore_split_check.py
+          tests/score/fixtures/ratescore_split_expected.json
+
       - name: Scorer warm-up on CPU (manual dispatch with warmup=true only)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.warmup }}
         env:

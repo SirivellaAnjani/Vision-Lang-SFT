@@ -105,3 +105,17 @@ def test_peak_gpu_memory_is_none_without_cuda(monkeypatch) -> None:
         "gpu_peak_reserved_gib": None,
     }
     assert "torch" not in sys.modules
+
+
+def test_ratescore_gates_two_and_three() -> None:
+    """D-249: gate 2 = step OK and both model repos MATCH; gate 3 = within 1% of RadEval's value."""
+    ok = [{"step": "ratescore (nice-to-have)", "ok": True}]
+    match = [{"repo": r, "status": "MATCH"} for r in warmup.RATESCORE_REPOS]
+    g = warmup.ratescore_gates(ok, match, 0.5900, 0.5877872, 0.01)
+    assert g["gate2_pass"] and g["gate3_pass"]
+    g = warmup.ratescore_gates(ok, match[:1], 0.6000, 0.5877872, 0.01)
+    assert not g["gate2_pass"] and not g["gate3_pass"]  # a repo absent; 2.1% off
+    assert g["gate2_repos"][warmup.RATESCORE_REPOS[1]] == "absent"
+    failed = [{"step": "ratescore (nice-to-have)", "ok": False}]
+    g = warmup.ratescore_gates(failed, match, None, 0.5877872, 0.01, "ValueError: x")
+    assert not g["gate2_pass"] and not g["gate3_pass"] and g["gate3_error"] == "ValueError: x"

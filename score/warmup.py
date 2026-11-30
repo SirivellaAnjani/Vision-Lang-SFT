@@ -162,6 +162,56 @@ def exit_code(steps: list[dict[str, Any]], pins: list[dict[str, Any]]) -> int:
     return EXIT_OK
 
 
+RATESCORE_REPOS = ("Angelakeke/RaTE-NER-Deberta", "FremyCompany/BioLORD-2023-C")
+
+
+def ratescore_gates(
+    steps: list[dict[str, Any]],
+    repos: list[dict[str, Any]],
+    value: float | None,
+    expected: float,
+    rel: float,
+    error: str | None = None,
+) -> dict[str, Any]:
+    """D-249's gates 2 and 3 (before P2-3). Report-only: they never change the exit code.
+
+    Gate 2: the ``ratescore`` step ran and both of RaTEScore's model repos MATCH their pins.
+    Gate 3: RaTEScore on RadEval's 6 ``test_basics`` pairs is within ``rel`` of ``expected``
+    (RadEval's own test tolerance). A failed gate means D-249's fallback: drop ``ratescore``
+    from ``scoring.metrics.nice_to_have`` for every arm (a config change).
+    """
+    step_ok = any(s["step"].startswith("ratescore") and s["ok"] for s in steps)
+    status = {r["repo"]: r["status"] for r in repos}
+    gate2 = step_ok and all(status.get(name) == "MATCH" for name in RATESCORE_REPOS)
+    gate3 = value is not None and abs(value - expected) <= rel * abs(expected)
+    return {
+        "gate2_pass": gate2,
+        "gate2_repos": {name: status.get(name, "absent") for name in RATESCORE_REPOS},
+        "gate3_pass": gate3,
+        "gate3_value": value,
+        "gate3_expected": expected,
+        "gate3_rel": rel,
+        "gate3_error": error,
+    }
+
+
+def ratescore_value(repo: Path) -> tuple[float | None, float, float, str | None]:
+    """RaTEScore's aggregate on RadEval's 6 ``test_basics`` pairs (the T-RE-1 fixture)."""
+    fix = json.loads(
+        (repo / "tests" / "score" / "fixtures" / "radeval_basics.json").read_text(encoding="utf-8")
+    )
+    exp = fix["expected"]["ratescore"]
+    try:
+        from radeval import RadEval
+
+        got = RadEval(metrics=["ratescore"], show_progress=False)(
+            refs=fix["refs"], hyps=fix["hyps"]
+        )
+        return float(got["ratescore"]), exp["value"], exp["rel"], None
+    except Exception as e:  # a gate failure is reported, never a crash
+        return None, exp["value"], exp["rel"], f"{type(e).__name__}: {e}"[:300]
+
+
 def build_steps(staging: Path) -> list[tuple[str, str, Callable[[], Any]]]:
     """The scorers, in an order that fills both CheXbert caches (see the comments)."""
     from vlsft_score import chexbert_run, radeval_run, radgraph_run
@@ -245,6 +295,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     backbones = radgraph_backbones([staging / "radgraph", default_radgraph])
     code = exit_code(steps, repos)
+    gates = ratescore_gates(steps, repos, *ratescore_value(args.repo))
     report = {
         "exit": code,
         "staging": str(staging),
@@ -252,6 +303,7 @@ def main(argv: list[str] | None = None) -> int:
         "steps": steps,
         "repos": repos,
         "radgraph_backbones": backbones,
+        "ratescore_gates": gates,
     }
     print("\n=== repos (refs/main vs scoring.models.pins)")
     for r in repos:
@@ -259,6 +311,16 @@ def main(argv: list[str] | None = None) -> int:
     print("=== RadGraph archive backbones")
     for b in backbones:
         print(f"{b['model_name']}  ({b['config']})")
+    print(
+        f"=== GATE 2 (D-249): {'PASS' if gates['gate2_pass'] else 'FAIL'}: ratescore step and "
+        f"model pins {gates['gate2_repos']}"
+    )
+    shown = "n/a" if gates["gate3_value"] is None else f"{gates['gate3_value']:.6f}"
+    print(
+        f"=== GATE 3 (D-249): {'PASS' if gates['gate3_pass'] else 'FAIL'}: RaTEScore on RadEval's"
+        f" 6 test pairs = {shown}, expected {gates['gate3_expected']:.6f} within "
+        f"{gates['gate3_rel']:.0%}" + (f" ({gates['gate3_error']})" if gates["gate3_error"] else "")
+    )
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
