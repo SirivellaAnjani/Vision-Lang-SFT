@@ -105,3 +105,26 @@ def judge_text(
     i = insig_body if insig_body is not None else lines(insig)
     m = matched_body if matched_body is not None else f"{matched}."
     return f"\nExplanation.\n\n[{SIG}]:\n{s}\n\n[{INSIG}]:\n{i}\n\n[{MATCHED}]:\n{m}"
+
+
+def basics_for_config(fix: dict[str, Any], nice_to_have: Sequence[str]) -> tuple[list, dict]:
+    """T-RE-1's basics metrics and expected values, without nice-to-haves the config dropped.
+
+    D-249 / B76: a nice-to-have that fails a gate is removed from ``scoring.metrics.nice_to_have``
+    for every arm; T-RE-1 then leaves it out instead of failing P2's shell tests. Must-haves and
+    test-only metrics (``temporal``) always stay.
+    """
+    from vlsft_score.radeval_run import OPTIONAL_KEYS
+
+    dropped = {m for m in OPTIONAL_KEYS if m not in set(nice_to_have)}
+    keys = {OPTIONAL_KEYS[m] for m in dropped}
+    metrics = [m for m in fix["metrics"] if m not in dropped]
+    expected = {k: v for k, v in fix["expected"].items() if k not in keys}
+    return metrics, expected
+
+
+def config_nice_to_have() -> list[str]:
+    import yaml
+
+    base = yaml.safe_load((REPO / "configs" / "base.yaml").read_text(encoding="utf-8"))
+    return list(base["scoring"]["metrics"]["nice_to_have"]["value"])

@@ -18,7 +18,7 @@ import os
 from pathlib import Path
 
 import pytest
-from _score_helpers import load_fixture
+from _score_helpers import basics_for_config, config_nice_to_have, load_fixture
 
 pytestmark = pytest.mark.radeval
 
@@ -67,9 +67,10 @@ def test_re1_basics_aggregates() -> None:
     from radeval import RadEval
 
     fix = load_fixture("radeval_basics.json")
-    ev = RadEval(metrics=fix["metrics"])
+    metrics, expected = basics_for_config(fix, config_nice_to_have())  # D-249: follows config
+    ev = RadEval(metrics=metrics)
     got = ev(refs=fix["refs"], hyps=fix["hyps"])
-    for key, exp in fix["expected"].items():
+    for key, exp in expected.items():
         assert got[key] == pytest.approx(exp["value"], exp["rel"]), key
 
 

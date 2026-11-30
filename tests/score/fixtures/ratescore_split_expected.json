@@ -1,0 +1,76 @@
+{
+ "_about": "Gate 1 of D-249 (track p2-scoring): RaTEScore's sentence split (RadEval d412dc2 RaTEScore utils.py / score.py medspacy pipelines) on RadEval test_basics' 6 references. Expected splits from research/ratescore_fix_evidence/optb1.json (spaCy 3.8.18, numpy 2.4.6), byte-identical to the numpy-1 stack (opta.json) for these texts.",
+ "texts": [
+  "No acute cardiopulmonary process.",
+  "No radiographic findings to suggest pneumonia.",
+  "1.Status post median sternotomy for CABG with stable cardiac enlargement and calcification of the aorta consistent with atherosclerosis.Relatively lower lung volumes with no focal airspace consolidation appreciated.Crowding of the pulmonary vasculature with possible minimal perihilar edema, but no overt pulmonary edema.No pleural effusions or pneumothoraces.",
+  "1. Left PICC tip appears to terminate in the distal left brachiocephalic vein.2. Mild pulmonary vascular congestion.3. Interval improvement in aeration of the lung bases with residual streaky opacity likely reflective of atelectasis.Interval resolution of the left pleural effusion.",
+  "No definite acute cardiopulmonary process.Enlarged cardiac silhouette could be accentuated by patient's positioning.",
+  "Increased mild pulmonary edema and left basal atelectasis."
+ ],
+ "pipelines": {
+  "utils_py": [
+   "medspacy_pyrush",
+   "medspacy_conte"
+  ],
+  "score_py": [
+   "medspacy_pyrush",
+   "medspacy_context"
+  ]
+ },
+ "expected_pipe_names": {
+  "utils_py": [
+   "medspacy_pyrush"
+  ],
+  "score_py": [
+   "medspacy_pyrush",
+   "medspacy_context"
+  ]
+ },
+ "expected": {
+  "utils_py": [
+   [
+    "No acute cardiopulmonary process."
+   ],
+   [
+    "No radiographic findings to suggest pneumonia."
+   ],
+   [
+    "1.Status post median sternotomy for CABG with stable cardiac enlargement and calcification of the aorta consistent with atherosclerosis.Relatively lower lung volumes with no focal airspace consolidation appreciated.Crowding of the pulmonary vasculature with possible minimal perihilar edema, but no overt pulmonary edema.No pleural effusions or pneumothoraces."
+   ],
+   [
+    "Left PICC tip appears to terminate in the distal left brachiocephalic vein.2.",
+    "Mild pulmonary vascular congestion.3.",
+    "Interval improvement in aeration of the lung bases with residual streaky opacity likely reflective of atelectasis.Interval resolution of the left pleural effusion."
+   ],
+   [
+    "No definite acute cardiopulmonary process.Enlarged cardiac silhouette could be accentuated by patient's positioning."
+   ],
+   [
+    "Increased mild pulmonary edema and left basal atelectasis."
+   ]
+  ],
+  "score_py": [
+   [
+    "No acute cardiopulmonary process."
+   ],
+   [
+    "No radiographic findings to suggest pneumonia."
+   ],
+   [
+    "1.Status post median sternotomy for CABG with stable cardiac enlargement and calcification of the aorta consistent with atherosclerosis.Relatively lower lung volumes with no focal airspace consolidation appreciated.Crowding of the pulmonary vasculature with possible minimal perihilar edema, but no overt pulmonary edema.No pleural effusions or pneumothoraces."
+   ],
+   [
+    "Left PICC tip appears to terminate in the distal left brachiocephalic vein.2.",
+    "Mild pulmonary vascular congestion.3.",
+    "Interval improvement in aeration of the lung bases with residual streaky opacity likely reflective of atelectasis.Interval resolution of the left pleural effusion."
+   ],
+   [
+    "No definite acute cardiopulmonary process.Enlarged cardiac silhouette could be accentuated by patient's positioning."
+   ],
+   [
+    "Increased mild pulmonary edema and left basal atelectasis."
+   ]
+  ]
+ }
+}
