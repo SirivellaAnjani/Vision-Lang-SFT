@@ -443,10 +443,11 @@ def parse_item(text: str) -> Item:
 
 
 def running_main_jobs(runs_dir: Path) -> list[str]:
-    """Main-run job folders still at STATUS ``running``: A26 never runs alongside the main run
-    (D-052, D-230)."""
+    """Main-run TRAINING folders still at STATUS ``running``: A26 never trains alongside the main
+    run's training (D-052, D-230). Main-run evaluation jobs (F5, generation, scoring) may use the
+    other GPU meanwhile (track `coding`, 2026-11-30: A26 on one GPU once main training ends)."""
     out = []
-    for d in sorted(runs_dir.glob("main-*")):
+    for d in sorted(runs_dir.glob("main-train-*")):
         status = d / "STATUS"
         if status.is_file() and status.read_text(encoding="utf-8").strip() == "running":
             out.append(d.name)
@@ -480,7 +481,7 @@ def check_queue(items: Sequence[Item], root: Path, min_free_gb: float) -> None:
                 )
     busy = running_main_jobs(root / "runs")
     if busy:
-        raise SystemExit(f"STOP: main-run jobs still running (D-052): {', '.join(busy)}")
+        raise SystemExit(f"STOP: main-run training still running (D-052): {', '.join(busy)}")
     free = shutil.disk_usage(root / "runs").free / 2**30
     print(f"free disk under {root / 'runs'}: {free:.0f} GiB (need >= {min_free_gb:g})", flush=True)
     if free < min_free_gb:

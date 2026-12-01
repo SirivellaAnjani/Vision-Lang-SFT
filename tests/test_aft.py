@@ -321,12 +321,13 @@ def test_queue_refuses_while_a_main_run_job_is_running(tmp_path) -> None:
     for name, status in (
         ("main-train-A1-s1000-x", "running\n"),
         ("main-nll-Bt-s1000-y", "done\n"),
+        ("main-gen-A1-s1000-img-c600-w", "running\n"),  # main eval may share the GPUs
         ("pilot-train-Bt-s9000-z", "running\n"),
     ):
         (root / "runs" / name).mkdir()
         (root / "runs" / name / "STATUS").write_text(status)
     assert A.running_main_jobs(root / "runs") == ["main-train-A1-s1000-x"]
-    with pytest.raises(SystemExit, match="main-run jobs still running"):
+    with pytest.raises(SystemExit, match="main-run training still running"):
         A.check_queue([A.Item("Bt", 1000)], root, 0)
     (root / "runs" / "main-train-A1-s1000-x" / "STATUS").write_text("done\n")
     A.check_queue([A.Item("Bt", 1000)], root, 0)
