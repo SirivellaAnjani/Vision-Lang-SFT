@@ -11,6 +11,7 @@ from vlsft.analysis.synthetic import make_cases, make_table
 from vlsft.analysis.table import BT, IMAGE, NO_IMAGE
 from vlsft.analysis.typei import family_indices, two_level_interval, type_i
 from vlsft.analysis.typeii import exact_252, paired_t, type_ii
+from vlsft.stats.errors import StatsError
 
 SEEDS = [1000, 2000, 3000, 4000, 5000]
 MARGINS = {"rougeL_f1": 0.01, "radgraph_partial": 0.01, "green_sig_count": 0.05}
@@ -21,6 +22,7 @@ GRIDS = {
     "green_sig_count": [0.02, 0.05, 0.10],
 }
 KW = {
+    "family_size": None,  # partial families in unit tests; the job always passes 3
     "margins": MARGINS,
     "strict": STRICT,
     "grids": GRIDS,
@@ -234,7 +236,60 @@ def test_wording_override_only_replaces_a_pass() -> None:
     assert w2["row"] == "neither"
 
 
-def test_d257_note() -> None:
-    n = V.ci95_note(0.90, (-0.008, 0.009), (-0.011, 0.010), 0.01)
-    assert not n["within_delta_95"]
-    assert n["note"] == "within ±δ at the planned 90% level, not at 95%"
+def test_d268_cells() -> None:
+    p_ok = {"case_studentized": 0.01, "case_percentile": 0.02}
+    assert V.d268_cell(p_ok, claimed=True, level=0.90)["cell"] == "within ±δ at 95%"
+    p_step3 = {"case_studentized": 0.01, "case_percentile": 0.04}
+    c = V.d268_cell(p_step3, claimed=True, level=0.90)
+    assert c["cell"] == ("within ±δ at the planned 90% level, not at 95% (not: case_percentile)")
+    assert V.d268_cell(p_ok, claimed=False, level=0.95)["cell"] == (
+        "within ±δ at 95% (description, not a claim)"
+    )
+    assert V.d268_cell(p_step3 | {"mom": 0.3}, claimed=False, level=0.9)["cell"] == (
+        "not within ±δ at 95% (not: case_percentile, mom)"
+    )
+    assert V.d268_cell(p_ok, claimed=True, level=0.9, degenerate=True)["cell"] == "— (degenerate)"
+
+
+def test_family_size_is_three_and_degenerate_nonzero_spills_nothing() -> None:
+    n = 60
+    cases = make_cases(list(range(n)))
+    rng = np.random.default_rng(9)
+    base = rng.uniform(0.2, 0.6, (n, 1)) + np.zeros((n, 5))
+    t = make_table(
+        cases,
+        SEEDS,
+        {
+            IMAGE: {
+                "rougeL_f1": base + 0.02,  # Delta = 0.02 in every case and seed: degenerate
+                "radgraph_partial": base + 0.004 + rng.normal(0, 0.01, (n, 5)),
+                "green_sig_count": np.full((n, 5), 1.0),
+            },
+            NO_IMAGE: {
+                "rougeL_f1": base,
+                "radgraph_partial": base,
+                "green_sig_count": np.full((n, 5), 1.0) + rng.choice([-1.0, 0.0, 1.0], (n, 5)),
+            },
+        },
+        outputs={IMAGE: "same text", NO_IMAGE: "same text"},
+    )
+    b, p, tl = _rngs()
+    kw = KW | {"family_size": 3}
+    with pytest.raises(StatsError, match="Holm family has 3"):
+        type_i(t, ["rougeL_f1", "radgraph_partial"], rng_boot=b, rng_perm=p, rng_two_level=tl, **kw)
+    r = type_i(
+        t,
+        ["rougeL_f1", "radgraph_partial", "green_sig_count"],
+        rng_boot=b,
+        rng_perm=p,
+        rng_two_level=tl,
+        **kw,
+    )
+    x = r["metrics"]["rougeL_f1"]
+    assert x["degenerate"]
+    assert x["procedure"]["p_order"] == 1.0 and not x["procedure"]["significant"]  # D-209
+    assert x["degenerate_note"].startswith(
+        "Δ = 0.02 on rougeL_f1 in all 60 complete cases (60 groups)"
+    )
+    assert "100.0% string-identical output pairs" in x["degenerate_note"]
+    assert x["d268_95_column"]["these_models"]["cell"] == "— (degenerate)"

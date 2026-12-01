@@ -79,6 +79,7 @@ def _run(t, gate_pass=True):
         rng_perm=np.random.default_rng(3),
         gate_fn=gate_fn,
         perm_batch=1000,
+        family_size=None,
     )
 
 

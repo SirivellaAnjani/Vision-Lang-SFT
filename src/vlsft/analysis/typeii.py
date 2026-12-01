@@ -26,7 +26,14 @@ import numpy as np
 from scipy import stats as sps
 
 from vlsft.analysis.table import BT, IMAGE, LOWER_IS_BETTER, Cell, Table, complete_cases
-from vlsft.analysis.typei import PERM_BATCH, ConditionFn, GateFn, contrast_core
+from vlsft.analysis.typei import (
+    FAMILY_SIZE,
+    PERM_BATCH,
+    ConditionFn,
+    GateFn,
+    contrast_core,
+    degenerate_notes_for,
+)
 from vlsft.stats import mom
 from vlsft.stats.errors import StatsError
 
@@ -84,6 +91,7 @@ def type_ii(
     trusted: Mapping[str, bool] | None = None,
     gate_fn: GateFn | None = None,
     condition_fn: ConditionFn | None = None,
+    family_size: int | None = FAMILY_SIZE,
     perm_batch: int = PERM_BATCH,
 ) -> dict[str, Any]:
     groups = table.cases.group
@@ -128,11 +136,15 @@ def type_ii(
         models_p=p252,
         gate_fn=gate_fn,
         condition_fn=condition_fn,
+        degenerate_notes=degenerate_notes_for(table, deltas, image, text_only),
+        family_size=family_size,
         perm_batch=perm_batch,
     )
     for m in metrics:
         out["metrics"][m]["type_ii"] = extra[m]
-        out["metrics"][m]["these_models"]["decider"] = "252-split exact permutation (D-128)"
+        tm = out["metrics"][m]["these_models"]
+        tm["decider"] = "252-split exact permutation (D-128)"
+        tm["p_mc_se"], tm["borderline"] = 0.0, False  # exact enumeration: no Monte Carlo error
     out["contrast"] = {
         "image": list(image),
         "text_only": list(text_only),

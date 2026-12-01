@@ -80,7 +80,16 @@ def wording(
     if gate_models and gate_models.get("pass_wording"):
         pc = f" ({gate_models['pass_wording']})"
     if sig_models and within_models and gm:
-        row, text = "sig_within", f"{name} differed with vs without the image, by less than δ"
+        # P-6 row (plan reading, final-analysis-code §9.1 row): it replaces the plain
+        # significance rows when the margin test also passes; the claim level and the D-147 /
+        # D-199 additions are kept.
+        level = (
+            "for these five models and for the procedure"
+            if sig_procedure
+            else "for these five models; undetermined for the procedure"
+        )
+        row = "sig_within"
+        text = f"{name} differed with vs without the image, by less than δ{pc}, {level}{lexical}"
     elif sig_models and sig_procedure:
         row = "sig_both"
         text = (
@@ -121,13 +130,33 @@ def wording(
     return {"row": row, "text": text, "notes": notes}
 
 
-def ci95_note(
-    level: float, interval_step: tuple[float, float], ci95: tuple[float, float], delta: float
+D268_P = 0.025  # TOST p <= 0.025 on both legs = within ±δ at two-sided 95% (D-268 rule 1)
+
+
+def d268_cell(
+    components: Mapping[str, float], *, claimed: bool, level: float, degenerate: bool = False
 ) -> dict[str, Any]:
-    """D-257: whether the two-sided 95% interval also lies within ±δ (descriptive only)."""
-    within95 = -delta < ci95[0] and ci95[1] < delta
-    within_step = -delta < interval_step[0] and interval_step[1] < delta
-    note = ""
-    if within_step and not within95 and level < 0.95:
-        note = "within ±δ at the planned 90% level, not at 95%"
-    return {"within_delta_95": bool(within95), "note": note}
+    """D-268 (amends D-257): the 95% column for one claim level of one metric's margin verdict.
+
+    ``components``: every one-sided test pair of the verdict's pass rule, named, with its TOST p
+    (both D-038 methods; MoM for a procedure claim; D-242's entity view for ``radgraph_partial``;
+    pooled and each direction for the mismatched family). Cell wording fixed by
+    ``research/d257_95_column_scope_choice.md`` §6 rule 5; never "undetermined"."""
+    if degenerate:
+        return {"cell": "— (degenerate)", "failing": [], "within_95": None}
+    failing = sorted(k for k, p in components.items() if not float(p) <= D268_P)
+    names = ", ".join(failing)
+    if claimed and not failing:
+        cell = "within ±δ at 95%"
+    elif claimed:
+        cell = f"within ±δ at the planned {100 * level:g}% level, not at 95% (not: {names})"
+    elif not failing:
+        cell = "within ±δ at 95% (description, not a claim)"
+    else:
+        cell = f"not within ±δ at 95% (not: {names})"
+    return {
+        "cell": cell,
+        "failing": failing,
+        "within_95": not failing,
+        "components": dict(components),
+    }

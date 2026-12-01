@@ -7,8 +7,9 @@
   (``vlsft.analysis.table.oriented_delta``). A seed whose Delta is missing (a GREEN parse failure,
   D-080) or whose output is missing casts no vote (D-127 item 2).
 - **Per case (D-127 item 2, D-130):** a label needs ``k`` (3) actual votes for it; otherwise
-  "mixed". A case with fewer than ``k`` actual votes can't reach a label and is counted "missing"
-  (coding reading, plan section 9.1 row "D-127 consensus with < 3 votes").
+  "mixed". A case with fewer than 3 actual votes (absolute, D-130) can't reach a label and is
+  counted "missing" (coding reading, `planning/coding_plan_of_action.md` §9.1 row "final analysis:
+  D-127 consensus with < 3 votes"; `research/stats_5seeds_C_helped_hurt.md` l.29).
 - **Sensitivities (D-127 item 6):** k = 4; "k = 3 and no opposite seed"; the epsilon grid.
 - **Test (D-127 item 4):** a cluster sign-flip on each D-037 group's net (helped - hurt), secondary,
   outside Holm. **Binary outcomes (item 5):** a per-condition >= 3/5 consensus, then a mid-p
@@ -29,6 +30,7 @@ from vlsft.stats.permutation import group_sign_flip
 
 HELPED, HURT, NO_CHANGE, MIXED, MISSING = "helped", "hurt", "no_change", "mixed", "missing"
 CONSENSUS_LABELS = (HELPED, HURT, NO_CHANGE, MIXED, MISSING)
+MIN_VOTES = 3  # D-127 item 2 / D-130: a label needs 3 actual votes
 
 
 def normalize_ws(text: str) -> str:
@@ -74,7 +76,7 @@ def consensus(labels: np.ndarray, k: int = 3, *, no_opposite: bool = False) -> n
     out = np.empty(lab.shape[0], dtype=object)
     for i, row in enumerate(lab):
         votes = [x for x in row if x is not None]
-        if len(votes) < k:
+        if len(votes) < MIN_VOTES:  # D-130: absolute 3-vote counts, whatever the sensitivity k
             out[i] = MISSING
             continue
         counts = {x: votes.count(x) for x in (HELPED, HURT, NO_CHANGE)}

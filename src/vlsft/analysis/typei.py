@@ -36,6 +36,7 @@ from vlsft.stats.intervals import percentile_interval
 from vlsft.stats.multiplicity import TOST_METHODS, holm
 from vlsft.stats.resample import draw_indices
 
+FAMILY_SIZE = 3  # plan section 8: Holm stays at 3 in every family
 GateFn = Callable[[str, float], Mapping[str, Any]]
 # D-242-style condition: (metric, "models" | "procedure", level) -> {"holds": bool, ...} or None
 ConditionFn = Callable[[str, str, float], "Mapping[str, Any] | None"]
@@ -110,12 +111,18 @@ def contrast_core(
     models_p: Mapping[str, float] | None = None,
     gate_fn: GateFn | None = None,
     condition_fn: ConditionFn | None = None,
+    degenerate_notes: Mapping[str, str] | None = None,
+    family_size: int | None = FAMILY_SIZE,
     perm_batch: int = PERM_BATCH,
 ) -> dict[str, Any]:
     """Both claim levels for one contrast. ``deltas[m]`` is (n, S) for the two-level view, and its
     seed mean is the per-case score. ``models_p`` replaces the group sign-flip p as the "these
-    models" superiority decider (type ii: the 252-split p, D-128)."""
+    models" superiority decider (type ii: the 252-split p, D-128). Every Holm family has exactly
+    ``family_size`` (3) members (plan section 8: "Holm stays at 3 in every family"); a metric that
+    can't be tested enters with p := 1, never by shrinking the family."""
     metrics = list(deltas)
+    if family_size is not None and len(metrics) != family_size:
+        raise StatsError(f"a Holm family has {family_size} members (plan §8), got {metrics}")
     trust = dict.fromkeys(metrics, True) | dict(trusted or {})
     dbar = {m: seed_averaged(np.asarray(deltas[m], dtype=float)) for m in metrics}
     res: ContrastResult = paired_contrast(
@@ -148,7 +155,10 @@ def contrast_core(
     )
     # procedure superiority: Holm on max(p_models, p_MoM) (D-130)
     p_mom = {m: mom.p_value(moms[m]) for m in metrics}
-    p_proc = [max(p_models[m], p_mom[m]) for m in metrics]
+    # D-209: a degenerate metric's procedure level is undetermined -> p := 1 there, so it can't
+    # change another metric's procedure verdict (review C1, research/code_reviews/
+    # final_analysis_core.md); its "these models" superiority runs as usual.
+    p_proc = [1.0 if res.rows[m].degenerate else max(p_models[m], p_mom[m]) for m in metrics]
     sup_proc = holm(p_proc, alpha, method="holm", trusted=[trust[m] for m in metrics])
     # procedure TOST: Holm on max of 3 (D-145, D-211); the MoM leg is p := 1 when degenerate (D-209)
     p3 = {}
@@ -173,7 +183,27 @@ def contrast_core(
         if cond_p is not None and not cond_p["holds"]:
             within_proc = False  # D-242 removes the procedure pass too; it never creates one
         margin = _margin_rows(row.tost_interval, margins[m], strict[m], grids[m])
-        ci95 = V.ci95_note(level_models, row.tost_interval["studentized"], row.ci, margins[m])
+        comp_models = {f"case_{k}": v for k, v in row.tost_p.items()}
+        if cond_m is not None:  # D-242's entity view, where the pass rule applies it
+            comp_models |= {f"entity_view_{k}": v for k, v in cond_m["tost"]["p"].items()}
+        comp_proc = comp_models | {"mom": p3[m]["mom"]}
+        claimed_models = (
+            row.tost_verdict == "equivalent"
+            and bool(gate_models and gate_models.get("passed"))
+            and (cond_m is None or cond_m["holds"])
+        )
+        claimed_proc = (
+            claimed_models and within_proc and bool(gate_proc and gate_proc.get("passed"))
+        )
+        d268 = {
+            "these_models": V.d268_cell(
+                comp_models, claimed=claimed_models, level=level_models, degenerate=row.degenerate
+            ),
+            "procedure": V.d268_cell(
+                comp_proc, claimed=claimed_proc, level=level_proc, degenerate=row.degenerate
+            ),
+        }
+        note = (degenerate_notes or {}).get(m) or row.degenerate_note
         sig_models = bool(sup_models.rejected[j]) and trust[m]
         sig_proc = bool(sup_proc.rejected[j]) and trust[m]
         words = V.wording(
@@ -186,7 +216,7 @@ def contrast_core(
             gate_models=gate_models,
             gate_procedure=gate_proc,
             strict=margin["strict"],
-            degenerate_note=row.degenerate_note,
+            degenerate_note=note,
             untrusted=not trust[m],
             override=cond_m.get("override") if cond_m is not None and not cond_m["holds"] else None,
         )
@@ -212,9 +242,9 @@ def contrast_core(
             },
             "procedure": {
                 "p_mom": p_mom[m],
-                "p_order": max(p_models[m], p_mom[m]),
+                "p_order": p_proc[j],
                 "p_holm_adjusted": float(sup_proc.adjusted[j]),
-                "significant": sig_proc,
+                "significant": sig_proc and not row.degenerate,
                 "tost_p": p3[m],
                 "tost_step": pt["step"],
                 "tost_level": level_proc,
@@ -225,10 +255,10 @@ def contrast_core(
             "mom": moms[m].as_dict(),
             "per_seed_mean_delta": list(moms[m].seed_means),
             "margins": margin,
-            "d257": ci95,
+            "d268_95_column": d268,
             "tie_rate": row.tie_rate,
             "degenerate": row.degenerate,
-            "degenerate_note": row.degenerate_note,
+            "degenerate_note": note,
             "trusted": trust[m],
             "wording": words,
             "condition": {"models": cond_m, "procedure": cond_p} if condition_fn else None,
@@ -300,12 +330,14 @@ def type_i(
     trusted: Mapping[str, bool] | None = None,
     gate_fn: GateFn | None = None,
     condition_fn: ConditionFn | None = None,
+    family_size: int | None = FAMILY_SIZE,
     perm_batch: int = PERM_BATCH,
 ) -> dict[str, Any]:
     """The type (i) table (or any within-model contrast with another comparator cell, e.g. a
     view): Delta = image - comparator per seed, oriented (D-077)."""
     groups = table.cases.group
     deltas = {m: oriented_delta(table, m, image, comparator, form) for m in metrics}
+    notes = degenerate_notes_for(table, deltas, image, comparator)
     moms = {}
     for m in metrics:
         ok = complete_cases(deltas[m])
@@ -328,6 +360,8 @@ def type_i(
         trusted=trusted,
         gate_fn=gate_fn,
         condition_fn=condition_fn,
+        degenerate_notes=notes,
+        family_size=family_size,
         perm_batch=perm_batch,
     )
     out["contrast"] = {
@@ -341,4 +375,35 @@ def type_i(
         "significant verdict is worded 'withholding the image changes (worsens) the Impression', "
         "never 'the model uses the X-ray's content'."
     )
+    return out
+
+
+def degenerate_notes_for(
+    table: Table, deltas: Mapping[str, np.ndarray], image: Cell, comparator: Cell
+) -> dict[str, str]:
+    """D-209's wording for each metric whose seed-averaged Delta is one constant over its complete
+    cases: "Δ = c on [metric] in all k complete cases (G groups); x% string-identical output
+    pairs", G counting the groups that hold a complete case; x over the complete cases' output
+    pairs (all seeds), when both cells have generation rows."""
+    out = {}
+    same = None
+    if table.has_gen(image) and table.has_gen(comparator):
+        from vlsft.analysis.labels import identical
+
+        same = identical(table.outputs(image), table.outputs(comparator))
+    for m, d in deltas.items():
+        dbar = seed_averaged(np.asarray(d, dtype=float))
+        ok = np.isfinite(dbar)
+        if not ok.any():
+            continue
+        vals = dbar[ok]
+        if np.ptp(vals) > 1e-12 * max(1.0, float(np.abs(vals).max())):
+            continue
+        g = len(np.unique(table.cases.group[ok]))
+        text = f"Δ = {float(vals[0]):g} on {m} in all {int(ok.sum())} complete cases ({g} groups)"
+        if same is not None:
+            pairs = same[ok]
+            x = 100.0 * float(np.nanmean(pairs)) if np.isfinite(pairs).any() else float("nan")
+            text += f"; {x:.1f}% string-identical output pairs"
+        out[m] = text + " (D-209)"
     return out

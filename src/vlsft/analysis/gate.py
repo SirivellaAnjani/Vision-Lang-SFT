@@ -28,13 +28,13 @@ point) gives the constant as both bounds, so the gate passes only if that consta
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
-from vlsft.analysis.table import LOWER_IS_BETTER, Table
+from vlsft.analysis.table import LOWER_IS_BETTER, Cell, Table
 from vlsft.positive_control import quotas
 from vlsft.stats.errors import StatsError
 from vlsft.stats.intervals import percentile_interval, studentized_interval
@@ -58,29 +58,73 @@ class Perturbed:
 
 
 def perturbed_from_rows(
-    table: Table, rows: Iterable[Mapping[str, Any]], metric: str, *, rate: float, form: str
+    table: Table,
+    rows: Iterable[Mapping[str, Any]],
+    metric: str,
+    *,
+    rate: float,
+    form: str,
+    comparator: Cell,
+    assignments: Mapping[int, Sequence[Mapping[str, Any]]],
 ) -> Perturbed:
-    """Lay out ``score.py pairs --what d147`` rows (label ``d147-<kind>``) of ONE comparator."""
+    """One comparator's perturbed scores, case x seed.
+
+    ``assignments[seed]`` = the rows of that (arm, seed) perturbation run's ``assignment.jsonl``
+    (``vlsft.perturb``): it fixes which cells were edited and how. Each edit's ``original`` must
+    equal the comparator's own output for that case and seed, which ties the perturbation run to
+    the comparator whose original scores are used (review M3,
+    ``research/code_reviews/final_analysis_gate_malformed.md``). ``rows`` = the
+    ``score.py pairs --what d147`` score rows (label ``d147-<kind>``) of those runs; rows of another
+    arm, a row for an edit not in the assignment and an assigned edit with no score row all
+    refuse (a missing row is never read as "not edited", review M2). A score row whose metric is
+    missing (a GREEN parse failure) stays missing (NaN, D-080)."""
     idx, sidx = table.cases.index(), {s: j for j, s in enumerate(table.seeds)}
     n, S = table.cases.n, len(table.seeds)
+    if set(assignments) != set(table.seeds):
+        raise StatsError(f"assignments cover seeds {sorted(assignments)}, need {list(table.seeds)}")
+    outs = table.outputs(comparator)
     vals = np.full((n, S), np.nan)
     edited = np.zeros((n, S), dtype=bool)
+    scored = np.zeros((n, S), dtype=bool)
     kind = np.full((n, S), None, dtype=object)
+    for seed, recs in assignments.items():
+        j = sidx[int(seed)]
+        for rec in recs:
+            c = str(rec["uid"])
+            if c not in idx:
+                raise StatsError(f"assignment for case {c} outside the table")
+            i = idx[c]
+            if edited[i, j]:
+                raise StatsError(f"case {c} seed {seed} edited twice")
+            if rec["type"] not in KINDS:
+                raise StatsError(f"unknown edit kind {rec['type']!r}")
+            if outs[i, j] is None or rec["original"] != outs[i, j]:
+                raise StatsError(
+                    f"case {c} seed {seed}: the assignment's original output is not the "
+                    f"comparator {list(comparator)}'s output"
+                )
+            edited[i, j], kind[i, j] = True, rec["type"]
     for r in rows:
         if r.get("form") != form or not str(r.get("label", "")).startswith(PAIR_LABEL):
             continue
-        c, s = str(r["case_id"]), int(r["seed"])
-        if c not in idx or s not in sidx:
-            raise StatsError(f"perturbed row for case {c} seed {s} outside the table")
-        i, j = idx[c], sidx[s]
-        if edited[i, j]:
-            raise StatsError(f"case {c} seed {s} edited twice")
-        k = str(r["label"])[len(PAIR_LABEL) :]
-        if k not in KINDS:
-            raise StatsError(f"unknown edit kind {k!r}")
-        edited[i, j], kind[i, j] = True, k
+        if r.get("arm") != comparator[0]:
+            raise StatsError(f"perturbed score row of arm {r.get('arm')}, comparator {comparator}")
+        c, sd = str(r["case_id"]), int(r["seed"])
+        if c not in idx or sd not in sidx:
+            raise StatsError(f"perturbed row for case {c} seed {sd} outside the table")
+        i, j = idx[c], sidx[sd]
+        if not edited[i, j]:
+            raise StatsError(f"score row for case {c} seed {sd}, which the assignment didn't edit")
+        if str(r["label"])[len(PAIR_LABEL) :] != kind[i, j]:
+            raise StatsError(f"case {c} seed {sd}: score label {r['label']} != {kind[i, j]}")
+        if scored[i, j]:
+            raise StatsError(f"case {c} seed {sd} scored twice")
+        scored[i, j] = True
         v = r.get(metric)
         vals[i, j] = np.nan if v is None else float(v)
+    missing = edited & ~scored
+    if missing.any():
+        raise StatsError(f"{int(missing.sum())} assigned edits have no perturbed score row")
     n_inj, _ = quotas(n, rate)
     return Perturbed(vals, edited, kind, n_inj, n)
 
@@ -119,11 +163,24 @@ def _studentized_lower(dbar: np.ndarray, groups: np.ndarray, idx: np.ndarray, le
     return m, si.low, si.high, False, si.n_dropped
 
 
-def _per_error(d: np.ndarray, kind: np.ndarray, keep: np.ndarray, kinds: Iterable[str]):
-    """Pooled per-error shift: sum of edited d / count of edited cells with a finite d."""
-    mask = np.isin(kind, list(kinds)) & keep[:, None] & np.isfinite(d)
+def _per_error(d: np.ndarray, kind: np.ndarray, kinds: Iterable[str]):
+    """Item 12: pooled per-error shift = sum of d over edited cells with a finite d / their count,
+    pair by pair, whatever the gate's case set (GREEN: complete pairs only)."""
+    mask = np.isin(kind, list(kinds)) & np.isfinite(d)
     cnt = int(mask.sum())
     return (float(d[mask].sum() / cnt) if cnt else float("nan")), cnt
+
+
+def _ratio_interval(d, kind, kinds, inv, G, W, level):
+    """Percentile group-bootstrap interval of a pooled per-error shift (D-199 item 2)."""
+    mask = np.isin(kind, list(kinds)) & np.isfinite(d)
+    num = np.bincount(inv, weights=np.where(mask, d, 0.0).sum(axis=1), minlength=G)
+    den = np.bincount(inv, weights=mask.sum(axis=1).astype(float), minlength=G)
+    if den.sum() == 0:
+        return None
+    with np.errstate(invalid="ignore", divide="ignore"):
+        r = (W @ num) / (W @ den)
+    return list(percentile_interval(r[np.isfinite(r)], level))
 
 
 def gate(
@@ -147,6 +204,9 @@ def gate(
     passed = bool(lower >= delta)
 
     S = pert.edited.shape[1]
+    _, inv = np.unique(np.asarray(groups), return_inverse=True)
+    G = int(inv.max()) + 1
+    W = np.stack([np.bincount(r, minlength=G) for r in idx]).astype(float)
     edits_s = pert.edited.sum(axis=0)
     generic_s = (pert.kind == "fp2").sum(axis=0)
     k_pooled = 100.0 * edits_s.sum() / (S * pert.N)
@@ -155,23 +215,23 @@ def gate(
 
     per_type = {}
     for k in KINDS:
-        shift, cnt = _per_error(d, pert.kind, keep, [k])
-        per_type[k] = {"shift_per_error": shift, "n_edits": cnt, "too_few": cnt < TOO_FEW}
-    tiers = {
-        "specific": dict(
-            zip(
-                ("shift_per_error", "n_edits"),
-                _per_error(d, pert.kind, keep, SPECIFIC),
-                strict=True,
-            )
-        ),
-        "generic": dict(
-            zip(
-                ("shift_per_error", "n_edits"), _per_error(d, pert.kind, keep, ["fp2"]), strict=True
-            )
-        ),
-    }
-    spec = _specific_dose(d, pert, keep, groups, idx, level)
+        shift, cnt = _per_error(d, pert.kind, [k])
+        per_type[k] = {
+            "shift_per_error": shift,
+            "n_edits": cnt,
+            "too_few": cnt < TOO_FEW,
+            "achieved_per_seed": [int(x) for x in (pert.kind == k).sum(axis=0)],
+        }
+    tiers = {}
+    for tier, kinds in (("specific", SPECIFIC), ("generic", ("fp2",))):
+        shift, cnt = _per_error(d, pert.kind, kinds)
+        tiers[tier] = {
+            "shift_per_error": shift,
+            "n_edits": cnt,
+            "ci95": _ratio_interval(d, pert.kind, kinds, inv, G, W, 0.95),
+        }
+    n_pairs_missing = int(np.sum(pert.edited & ~np.isfinite(d)))
+    spec = _specific_dose(d, pert, groups, idx, level)
     pass_wording = (
         f"positive control: {k_pooled:.1f} injected errors per 100 cases, {x_pooled:.0f}% of them "
         "generic normal-statement flips"
@@ -184,8 +244,8 @@ def gate(
             f"{100.0 * edits_s.mean() / pert.N:.1f} per 100)"
         )
     else:
-        fail_wording = f"undetermined: insensitive at δ = {delta:g}"
-    all_shift, _ = _per_error(d, pert.kind, keep, KINDS)
+        fail_wording = "undetermined: insensitive at δ"  # δ's value is filled by the wording step
+    all_shift, _ = _per_error(d, pert.kind, KINDS)
     return {
         "metric": metric,
         "level": level,
@@ -200,6 +260,11 @@ def gate(
         "n_dropped_studentized": n_drop_stud,
         "edits_per_seed": [int(x) for x in edits_s],
         "generic_per_seed": [int(x) for x in generic_s],
+        "x_generic_pct_per_seed": [
+            (100.0 * float(g) / float(e)) if e else None
+            for g, e in zip(generic_s, edits_s, strict=True)
+        ],
+        "n_edited_pairs_missing": n_pairs_missing,
         "k_per_seed": [100.0 * float(x) / pert.N for x in edits_s],
         "k_pooled": k_pooled,
         "x_generic_pct": x_pooled,
@@ -222,7 +287,6 @@ def gate(
 def _specific_dose(
     d: np.ndarray,
     pert: Perturbed,
-    keep: np.ndarray,
     groups: np.ndarray,
     idx: np.ndarray,
     level: float,
@@ -235,7 +299,7 @@ def _specific_dose(
     G = int(inv.max()) + 1
     used, sums, cnts = [], {}, {}
     for k in SPECIFIC:
-        mask = (pert.kind == k) & keep[:, None] & np.isfinite(d)
+        mask = (pert.kind == k) & np.isfinite(d)
         sums[k] = np.bincount(inv, weights=np.where(mask, d, 0.0).sum(axis=1), minlength=G)
         cnts[k] = np.bincount(inv, weights=mask.sum(axis=1).astype(float), minlength=G)
         if cnts[k].sum() >= TOO_FEW:
@@ -255,6 +319,7 @@ def _specific_dose(
         boot = scale * np.mean([(W @ sums[k]) / (W @ cnts[k]) for k in used], axis=0)
     point = scale * float(np.mean([sums[k].sum() / cnts[k].sum() for k in used]))
     lo, hi = percentile_interval(boot[np.isfinite(boot)], level)
+    n_dropped_resamples = int(np.sum(~np.isfinite(boot)))
     tot_s = sum(sums[k].sum() for k in used)
     tot_c = sum(cnts[k].sum() for k in used)
     return {
@@ -265,6 +330,7 @@ def _specific_dose(
         "types_used": used,
         "too_few": [k for k in SPECIFIC if k not in used],
         "mix_weighted": scale * float(tot_s / tot_c),
+        "n_dropped_resamples": n_dropped_resamples,
     }
 
 

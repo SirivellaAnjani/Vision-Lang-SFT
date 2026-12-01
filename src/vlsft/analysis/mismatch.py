@@ -34,6 +34,7 @@ from typing import Any
 import numpy as np
 
 from vlsft.analysis import labels as L
+from vlsft.analysis import verdicts as V
 from vlsft.analysis.table import (
     DONOR_OPP,
     DONOR_SAME,
@@ -43,7 +44,7 @@ from vlsft.analysis.table import (
     complete_cases,
     oriented_delta,
 )
-from vlsft.analysis.typei import PERM_BATCH, seed_averaged
+from vlsft.analysis.typei import FAMILY_SIZE, PERM_BATCH, seed_averaged
 from vlsft.stats import mom
 from vlsft.stats.contrast import paired_contrast
 from vlsft.stats.errors import StatsError
@@ -220,6 +221,7 @@ def mismatched(
     rng_perm: np.random.Generator,
     trusted: Mapping[str, bool] | None = None,
     gate_fn: GateFn | None = None,
+    family_size: int | None = FAMILY_SIZE,
     perm_batch: int = PERM_BATCH,
 ) -> dict[str, Any]:
     """The whole §7.4 section. ``gate_fn(metric, level, case_mask, direction_mask)`` runs D-147's
@@ -227,6 +229,8 @@ def mismatched(
     ``direction_mask`` (None when pooled) restricts the one pooled perturbation run to a direction,
     whose dose is then counted against that direction's own n_inj (D-245)."""
     groups = table.cases.group
+    if family_size is not None and len(metrics) != family_size:
+        raise StatsError(f"a Holm family has {family_size} members (plan §8), got {metrics}")
     trust = dict.fromkeys(metrics, True) | dict(trusted or {})
     donors = donor_clusters(table, DONOR_OPP)
     deltas = {m: oriented_delta(table, m, IMAGE, DONOR_OPP) for m in metrics}
@@ -254,7 +258,10 @@ def mismatched(
     # superiority, both levels (D-134 decided per D-130)
     p_perm = [pooled.rows[m].p_perm for m in metrics]
     sup = holm(p_perm, alpha, method="holm", trusted=[trust[m] for m in metrics])
-    p_proc = [max(pooled.rows[m].p_perm, mom.p_value(moms[m])) for m in metrics]
+    p_proc = [  # D-209: a degenerate metric's procedure level is undetermined (p := 1)
+        1.0 if pooled.rows[m].degenerate else max(pooled.rows[m].p_perm, mom.p_value(moms[m]))
+        for m in metrics
+    ]
     sup_proc = holm(p_proc, alpha, method="holm", trusted=[trust[m] for m in metrics])
 
     # per-direction TOSTs on donor-cluster bootstraps
@@ -330,7 +337,21 @@ def mismatched(
                 "degenerate": r["degenerate"],
                 "gate": gates.get(d),
             }
+        comp_models = dict(p_all(m, False))
+        claimed_models = fm["verdict"] == "equivalent" and gate_ok
+        d268 = {
+            "these_models": V.d268_cell(
+                comp_models, claimed=claimed_models, level=fm["level"], degenerate=row.degenerate
+            ),
+            "procedure": V.d268_cell(
+                p_all(m, True),
+                claimed=claimed_models and fp["verdict"] == "equivalent",
+                level=fp["level"],
+                degenerate=row.degenerate,
+            ),
+        }
         out[m] = {
+            "d268_95_column": d268,
             "n_complete": row.n_complete,
             "mean_delta": row.mean_delta,
             "ci95": list(row.ci),

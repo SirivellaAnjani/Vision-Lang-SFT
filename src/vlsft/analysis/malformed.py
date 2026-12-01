@@ -31,7 +31,7 @@ from vlsft.stats.intervals import percentile_interval
 
 SENTENCE = (
     "of the mean Δ of {v}, {c_m} comes from the {y}% of cases whose image-withheld output was "
-    "malformed in at least one seed, and {c_w} from the rest"
+    "malformed in at least one seed, and {c_w} from the rest (n = {n})"
 )
 
 
@@ -49,8 +49,10 @@ def malformed(
     for ij in np.ndindex(shape):
         if out_empty[ij] is None or text[ij] is None:
             continue
+        if hit_cap[ij] is None or too_short[ij] is None:
+            raise StatsError(f"cell {cell}: a row lacks hit_cap or too_short")
         e, c, s = bool(out_empty[ij]), bool(hit_cap[ij]), bool(too_short[ij])
-        ne = not is_english(str(text[ij]))
+        ne = (not e) and not is_english(str(text[ij]))  # an empty output is counted as empty
         parts["empty"][ij], parts["cap_hit"][ij] = float(e), float(c)
         parts["too_short"][ij], parts["non_english"][ij] = float(s), float(ne)
         flag[ij] = float(e or c or s or ne)
@@ -107,7 +109,9 @@ def contribution(
     pct = None
     if significant_models and c_m * c_w > 0 and v != 0:
         pct = 100.0 * c_m / v
-    sentence = SENTENCE.format(v=f"{v:.4g}", c_m=f"{c_m:.4g}", y=f"{100 * y:.1f}", c_w=f"{c_w:.4g}")
+    sentence = SENTENCE.format(
+        n=int(n), v=f"{v:.4g}", c_m=f"{c_m:.4g}", y=f"{100 * y:.1f}", c_w=f"{c_w:.4g}"
+    )
     if pct is not None:
         sentence += f" ({pct:.0f}% of the mean Δ)"
     return {
@@ -139,8 +143,8 @@ def retention(table: Table, metric: str, cells: list[Cell], form: str | None = N
     out = {}
     for cell in cells:
         v = table.values(metric, cell, form)
-        empty = table.score_field("output_empty", cell, table.primary_form)
-        short = table.score_field("too_short", cell, table.primary_form)
+        empty = table.score_field("output_empty", cell, form)
+        short = table.score_field("too_short", cell, form)
         miss = ~np.isfinite(v)
         n_empty = n_short = n_other = n_norow = 0
         for ij in zip(*np.nonzero(miss), strict=True):
