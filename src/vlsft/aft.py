@@ -29,8 +29,10 @@ Everything else is the main recipe: ``vlsft.train.train_job`` with the arm's own
 recorded in ``config.resolved.yaml`` and the config hash. The main run's code path is unchanged:
 ``train_job``'s two hooks default to off.
 
-    python -m vlsft.aft train --arm Bt --seed 1000           # one run (one visible GPU)
     python -m vlsft.aft queue Bt:1000 A1:1000 --log-file F   # train + F5 per item, stall-watched
+    python -m vlsft.aft queue A1:1000:lr=1e-4 ...            # an item's own LoRA LR (A23, C-3)
+``python -m vlsft.aft train`` is the queue's child job; run alone it refuses (rule 36: only the
+queue watches it for stalls, and only the queue checks that no main-run job is running).
 """
 
 from __future__ import annotations
@@ -60,7 +62,8 @@ RUN_KIND = "ablation A26: adaptive fine-tuning (Stollenwerk 2022; D-229, D-230, 
 # Disk left before each queue item: an A1 run at the cap keeps 40 checkpoints at ~0.7 GB each
 # (configs/base.yaml train.save_only_model) = ~28 GB; two queues (two GPUs) can write at once.
 MIN_FREE_GB = 60.0
-ITEM_RE = re.compile(r"^(A1|Bt):(\d+)$")
+ITEM_RE = re.compile(r"^(A1|Bt):(\d+)(?::lr=([0-9.eE+-]+))?$")
+WATCHED_ENV = "VLSFT_AFT_QUEUE"  # set by the queue for its child jobs
 
 
 class AFTError(RuntimeError):
@@ -350,7 +353,7 @@ def a26_config(arm: str, lr: float | None = None) -> Any:
     )
     override(cfg, "train.epochs", CAP_EPOCHS, "A26 cap (D-229 item 3)")
     if lr is not None:
-        override(cfg, "optim.lr", lr, "--lr (A26; e.g. A1's constant-phase LR if A23 ran, C-3)")
+        override(cfg, "optim.lr", lr, "A26 item lr= (e.g. A1's constant-phase LR if A23 ran, C-3)")
     return cfg
 
 
@@ -367,6 +370,11 @@ def train_a26(argv: list[str] | None = None) -> int:
     p.add_argument("--no-wandb", action="store_true")
     p.add_argument("--out-file", type=Path, default=None, help="write the run folder path here")
     a = p.parse_args(argv)
+    if os.environ.get(WATCHED_ENV) != "1":
+        raise SystemExit(
+            "run A26 through its queue: python -m vlsft.aft queue ARM:SEED --log-file F "
+            "(rule 36 stall watch; D-052 main-run check)"
+        )
     require_one_gpu()
     cfg = a26_config(a.arm, a.lr)
     if a.seed not in cfg.get("seeds.main"):
@@ -411,17 +419,18 @@ def train_a26(argv: list[str] | None = None) -> int:
 class Item:
     arm: str
     seed: int
+    lr: float | None = None  # None: the arm's main LR
 
     @property
     def label(self) -> str:
-        return f"{self.arm} s{self.seed}"
+        return f"{self.arm} s{self.seed}" + (f" lr {self.lr:g}" if self.lr is not None else "")
 
 
 def parse_item(text: str) -> Item:
     m = ITEM_RE.match(text)
     if not m:
-        raise SystemExit(f"bad queue item {text!r}: use ARM:SEED (A1 or Bt)")
-    return Item(m.group(1), int(m.group(2)))
+        raise SystemExit(f"bad queue item {text!r}: use ARM:SEED or ARM:SEED:lr=X (A1 or Bt)")
+    return Item(m.group(1), int(m.group(2)), float(m.group(3)) if m.group(3) else None)
 
 
 def running_main_jobs(runs_dir: Path) -> list[str]:
@@ -452,6 +461,11 @@ def check_queue(items: Sequence[Item], root: Path, min_free_gb: float) -> None:
             f"{cfg.get('train.grad_accum')}, seeds.main {seeds}",
             flush=True,
         )
+        for i in items:
+            if i.arm == arm and i.lr is not None:
+                print(
+                    f"  {i.label}: LoRA LR overridden to {i.lr:g} (main LR {cfg.get('optim.lr')})"
+                )
     busy = running_main_jobs(root / "runs")
     if busy:
         raise SystemExit(f"STOP: main-run jobs still running (D-052): {', '.join(busy)}")
@@ -488,10 +502,12 @@ def run_job(cmd: list[str], what: str, log_file: Path) -> Path | None:
         out.unlink(missing_ok=True)
 
 
-def train_cmd(item: Item, no_wandb: bool, lr: float | None) -> list[str]:
+def train_cmd(item: Item, no_wandb: bool, root: Path | None) -> list[str]:
     cmd = [sys.executable, "-m", "vlsft.aft", "train", "--arm", item.arm, "--seed", str(item.seed)]
-    if lr is not None:
-        cmd += ["--lr", repr(lr)]
+    if item.lr is not None:
+        cmd += ["--lr", repr(item.lr)]
+    if root is not None:
+        cmd += ["--server-root", str(root)]
     return cmd + (["--no-wandb"] if no_wandb else [])
 
 
@@ -505,7 +521,7 @@ def run_queue(
     root: Path,
     log_file: Path,
     no_wandb: bool = False,
-    lr: float | None = None,
+    pass_root: bool = False,
     min_free_gb: float = MIN_FREE_GB,
     job: Callable[[list[str], str, Path], Path | None] = run_job,
 ) -> list[dict[str, object]]:
@@ -520,7 +536,8 @@ def run_queue(
             print(f"{time.strftime('%H:%M:%S')} {json.dumps(rec)}", flush=True)
             done.append(rec)
             break
-        train = job(train_cmd(item, no_wandb, lr), f"A26 train {item.label}", log_file)
+        cmd = train_cmd(item, no_wandb, root if pass_root else None)
+        train = job(cmd, f"A26 train {item.label}", log_file)
         if train is None:
             rec["result"] = "train failed"
         else:
@@ -542,12 +559,9 @@ def run_queue(
 
 def queue_main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m vlsft.aft queue", description="A26 queue, one GPU")
-    p.add_argument("items", nargs="*", help="ARM:SEED, run in this order")
+    p.add_argument("items", nargs="*", help="ARM:SEED or ARM:SEED:lr=X, run in this order")
     p.add_argument("--log-file", type=Path, help="the stall watchdog's log (outside code/)")
     p.add_argument("--server-root", type=Path, default=None)
-    p.add_argument(
-        "--lr", type=float, default=None, help="LoRA LR for every item (default: main LR)"
-    )
     p.add_argument("--min-free-gb", type=float, default=MIN_FREE_GB)
     p.add_argument("--no-wandb", action="store_true")
     p.add_argument(
@@ -566,12 +580,13 @@ def queue_main(argv: list[str] | None = None) -> int:
     if a.log_file is None:
         raise SystemExit("--log-file is required")
     print(f"code pinned to {runs.pin_code()[:12]} (every job refuses other code)", flush=True)
+    os.environ[WATCHED_ENV] = "1"  # the child training jobs run only under this queue
     done = run_queue(
         items,
         root=root,
         log_file=a.log_file,
         no_wandb=a.no_wandb,
-        lr=a.lr,
+        pass_root=a.server_root is not None,
         min_free_gb=a.min_free_gb,
     )
     bad = [d for d in done if d["result"] != "ok"]

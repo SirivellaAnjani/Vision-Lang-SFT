@@ -154,6 +154,7 @@ def _fake(monkeypatch, tmp_path: Path) -> dict:
     from vlsft import train as T
 
     got: dict = {}
+    monkeypatch.setenv(A.WATCHED_ENV, "1")
     monkeypatch.setattr(T, "require_one_gpu", lambda: None)
     monkeypatch.setattr(frozen, "verify_model", lambda *_a, **_k: None)
     monkeypatch.setattr(frozen, "sha256_file", lambda *_a, **_k: "0" * 64)
@@ -201,6 +202,13 @@ def test_train_refuses_a_seed_outside_seeds_main(monkeypatch, tmp_path) -> None:
         A.main(["train", "--arm", "Bt", "--seed", "9000", "--server-root", str(tmp_path)])
 
 
+def test_train_alone_refuses_outside_the_queue(monkeypatch, tmp_path) -> None:
+    _fake(monkeypatch, tmp_path)
+    monkeypatch.delenv(A.WATCHED_ENV)
+    with pytest.raises(SystemExit, match="through its queue"):
+        A.main(["train", "--arm", "Bt", "--seed", "1000", "--server-root", str(tmp_path)])
+
+
 def test_lr_override_is_recorded_and_named() -> None:
     cfg = A.a26_config("A1", 1e-4)
     assert cfg.peek("optim.lr") == 1e-4 and "A23" in cfg.leaf("optim.lr").note
@@ -228,7 +236,8 @@ def test_run_ids_fit_at_their_longest() -> None:
 
 def test_parse_items() -> None:
     assert A.parse_item("A1:1000") == A.Item("A1", 1000)
-    for bad in ("A1:1000:merger=1e-4", "X:1", "Bt"):
+    assert A.parse_item("A1:2000:lr=1e-4") == A.Item("A1", 2000, 1e-4)
+    for bad in ("A1:1000:merger=1e-4", "X:1", "Bt", "A1:1000:lr="):
         with pytest.raises(SystemExit):
             A.parse_item(bad)
 
@@ -267,6 +276,19 @@ def test_queue_trains_then_f5_and_goes_on_after_a_failure(tmp_path) -> None:
     assert [d["result"] for d in done] == ["train failed", "ok"]
     assert done[1]["aft"]["stop_reason"] == "cooldown_end"
     assert calls[0][2:] == ["vlsft.aft", "train", "--arm", "A1", "--seed", "1000"]
+    assert A.train_cmd(A.Item("A1", 3000, 1e-4), True, root)[2:] == [
+        "vlsft.aft",
+        "train",
+        "--arm",
+        "A1",
+        "--seed",
+        "3000",
+        "--lr",
+        "0.0001",
+        "--server-root",
+        str(root),
+        "--no-wandb",
+    ]
     assert calls[2][2:5] == ["vlsft.nll", "--train-run", str(root / "runs" / "ablA26-train-Bt")]
     assert calls[2][5:] == ["--slice", "V"]
 

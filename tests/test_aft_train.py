@@ -63,7 +63,20 @@ def tiny_a26_cfg(arm: str) -> Any:
 
 def train_tiny_a26(tmp_path: Path, hf_assets: Any, arm: str, cases, ctl, script, keep=False):
     torch = pytest.importorskip("torch")
+    from transformers import TrainerCallback
+
     from vlsft.train import train_job
+
+    class GroupLRs(TrainerCallback):
+        """The LR each optimizer group really holds when update ``step + 1`` begins."""
+
+        def __init__(self) -> None:
+            self.seen: dict[int, list[float]] = {}
+
+        def on_step_begin(self, _args, state, _control, **kw):
+            self.seen[state.global_step + 1] = [g["lr"] for g in kw["optimizer"].param_groups]
+
+    rec = GroupLRs()
 
     (tmp_path / "runs").mkdir(exist_ok=True)
     cfg = tiny_a26_cfg(arm)
@@ -91,8 +104,9 @@ def train_tiny_a26(tmp_path: Path, hf_assets: Any, arm: str, cases, ctl, script,
         keep_trainer=keep,
         run_kind=A.RUN_KIND,
         trainer_mixin=mixin,
-        extra_callbacks=[cb],
+        extra_callbacks=[cb, rec],
     )
+    summary["group_lrs"] = rec.seen
     return folder, summary, trainer, cfg
 
 
@@ -124,6 +138,10 @@ def test_a1_trigger_resume_trigger_stop_on_the_real_trainer(tmp_path, hf_assets,
     assert [steps[k]["learning_rate_merger"] for k in range(1, 33)] == pytest.approx(
         [mlr * x for x in f]
     )
+    # the optimizer's own groups (not only the logged value), incl. the resumption at step 20
+    seen = summary["group_lrs"]
+    assert sorted(seen) == list(range(1, 33))
+    assert [seen[k] for k in range(1, 33)] == [pytest.approx([lr * x, mlr * x]) for x in f]
     evals = [r for r in logged(folder) if A.VAL_KEY in r]
     assert [r["step"] for r in evals] == list(range(0, 33, 2))  # every half epoch, incl. step 0
     assert all("eval_loss" in r for r in evals)
@@ -151,7 +169,7 @@ def test_a1_trigger_resume_trigger_stop_on_the_real_trainer(tmp_path, hf_assets,
     ]
     meta = json.loads((folder / "train_meta.json").read_text("utf-8"))
     assert (meta["phase"], meta["sched"], meta["run_kind"]) == ("ablA26", "constant", A.RUN_KIND)
-    assert summary["checkpoints"][-1] == "checkpoint-32"
+    assert "checkpoint-32" in summary["checkpoints"]  # train_job sorts these as text
 
 
 @pytest.mark.train_env
