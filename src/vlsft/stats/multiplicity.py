@@ -90,10 +90,19 @@ def holm_tost(
     """
     m = len(p_by_method)
     t = _check(method, alpha, m, trusted)
-    for pm in p_by_method:
+    if alpha >= 0.5:
+        raise StatsError(f"TOST alpha must be in (0, 0.5) so 1 - 2*alpha > 0, got {alpha!r}")
+    for pm, ok in zip(p_by_method, t, strict=True):
         if set(pm) != set(TOST_METHODS):
             raise StatsError(f"need p-values for exactly {TOST_METHODS}, got {sorted(pm)}")
-    keys = [max(pm.values()) if ok else 1.0 for pm, ok in zip(p_by_method, t, strict=True)]
+        if ok:
+            vals = np.array([float(v) for v in pm.values()])
+            if np.any(~np.isfinite(vals)) or np.any((vals < 0) | (vals > 1)):
+                raise StatsError(f"TOST p-values must be finite and in [0, 1], got {dict(pm)}")
+    keys = [
+        max(float(v) for v in pm.values()) if ok else 1.0
+        for pm, ok in zip(p_by_method, t, strict=True)
+    ]
     order = np.lexsort((~np.array(t), np.array(keys)))  # untrusted last on ties (F-7)
     out: list[TostVerdict | None] = [None] * m
     stopped = False

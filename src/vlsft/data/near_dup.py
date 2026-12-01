@@ -193,7 +193,11 @@ def donor_barred_pairs(pairs: Sequence[Mapping[str, object]], alarm: bool) -> se
     """
     if alarm:
         return set()
-    return {(int(p["uid_a"]), int(p["uid_b"])) for p in pairs if p["candidate"]}  # type: ignore[call-overload]
+    return {
+        (min(int(p["uid_a"]), int(p["uid_b"])), max(int(p["uid_a"]), int(p["uid_b"])))
+        for p in pairs
+        if p["candidate"]
+    }  # type: ignore[call-overload]
 
 
 def _data_uri(img: Image.Image, px: int = 256) -> str:

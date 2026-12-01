@@ -42,9 +42,11 @@ def group_sign_flip(
         raise StatsError("group sums must be a non-empty finite 1-D array")
     if n_total <= 0:
         raise StatsError("n_total must be positive")
-    if batch <= 0 or n_resamples % batch != 0:
-        raise StatsError(f"n_resamples ({n_resamples}) must be a multiple of batch ({batch})")
-    exact = 2.0**gs.size <= n_resamples
+    if n_resamples <= 0 or batch <= 0 or n_resamples % batch != 0:
+        raise StatsError(
+            f"n_resamples ({n_resamples}) must be a positive multiple of batch ({batch})"
+        )
+    exact = gs.size <= n_resamples.bit_length() and (1 << gs.size) <= n_resamples
 
     def statistic(x: np.ndarray, axis: int) -> np.ndarray:
         return x.sum(axis=axis) / n_total
