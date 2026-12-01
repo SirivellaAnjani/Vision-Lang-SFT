@@ -87,8 +87,13 @@ def predicted_lhs(cbar: float, n: int, rate: float, z: float) -> float:
 
 
 def break_even(n: int, delta: float, rate: float, z: float) -> float:
-    """The c_bar at which the predicted gate exactly meets delta."""
-    return delta / (rate - z * math.sqrt(rate * (1.0 - rate)) / math.sqrt(n))
+    """The c_bar at which the predicted gate exactly meets delta (``inf`` if unreachable)."""
+    if n <= 0:
+        return math.inf
+    denom = rate - z * math.sqrt(rate * (1.0 - rate)) / math.sqrt(n)
+    if denom <= 0.0:
+        return math.inf
+    return delta / denom
 
 
 def predictions(

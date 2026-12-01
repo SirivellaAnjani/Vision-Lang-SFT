@@ -35,6 +35,7 @@ ALLOW_EXACT=(
   split_tolerances.json split_attempts.jsonl placement_log.csv slice_table.csv
   # M3/M4 + P-checks (track m3m4): numbers, uids and model outputs only; no report text.
   train_meta.json train_summary.json gen_summary.json nll.csv nll_summary.json
+  effective_generation_config.json aft_trace.jsonl aft_summary.json
   # Medoid stage (D-185): counts and the top uids with scores only.
   medoid_rank_summary.json
   # P7 glue (track p7-glue): per-LR loss curves and the same-seed judge; numbers only.
@@ -43,6 +44,9 @@ ALLOW_EXACT=(
   readouts.json readouts.txt image_effect.csv
   # D-231 D-023 read (track m6): labels, power numbers and bootstrap replicates only.
   d023_result.json self_check.json d023_replicates.npz
+  # P8, P8 extras, P9 gates, ceiling read, S-1 / power grid: reports, records, counts and tables.
+  p8_report.md p8_record.json p8extras.json p8extras_report.md p8extras_record.json inputs_read.json
+  gates.json ceiling_result.json s1_result.json s1_replicates.npz power_table.json power_table.npz
   # M5 scoring (track p2-scoring): numbers and settings only; judge texts, pair caches and
   # RadGraph annotations (they hold report text) stay on the server.
   refcheck.json results_header.json guards.json corpus.json
@@ -52,10 +56,9 @@ ALLOW_EXACT=(
   copy_header.json p7_monitor.json p7_monitor_report.md
   # Main-run generation + scoring driver (track main-gen-score): run IDs, checkpoints, counts.
   main_gen_result.json
-  # Ablation A26 adaptive fine-tuning (D-229, D-230, D-232): trigger trace, summary, eval and
-  # paired statistical analysis (numbers, epochs, run IDs, tables only; no report text or images).
-  aft_trace.jsonl aft_summary.json aft_eval_result.json aft_analysis_result.json
-  aft_analysis_report.md
+  # Ablation A26 adaptive fine-tuning eval & analysis (D-229, D-230, D-232; aft_trace.jsonl and
+  # aft_summary.json already listed above): numbers, epochs, run IDs, tables only; no report text.
+  aft_eval_result.json aft_analysis_result.json aft_analysis_report.md
 )
 ALLOW_GLOBS=('scores*.jsonl' '*_summary.txt' 'p*_result.json')
 # Never pushed, whatever the lists above say: report text, images or per-case dataset tables
@@ -65,6 +68,7 @@ NEVER_PUSH=(
   monitor_ids.csv spacy_tokenizer_check.json stop_check_samples.json
   p1_rendered_prompt.txt
   medoid_ranking.csv medoid_look_sheet.html medoid.json
+  pair_cache.jsonl judge_texts.jsonl radgraph_annotations.jsonl score_inputs.json
 )
 REQUIRED_IGNORES=(checkpoints/ secrets/ 'id_ecdsa*' '*_deploy' .netrc data/)
 
@@ -84,7 +88,8 @@ done
   || die "results .gitattributes lacks '* -text'"
 
 [[ -f "$SRC/STATUS" ]] || die "$SRC has no STATUS"
-status="$(head -c 200 "$SRC/STATUS" | tr -d '\n')"
+status="$(head -c 200 "$SRC/STATUS" | tr -d '\r\n')"
+[[ -n "$status" ]] || die "$ID has an empty STATUS"
 [[ "$status" != "running" ]] || die "$ID is still running"
 if [[ -e "$DEST" ]]; then
   [[ -n "$(git -C "$RESULTS" ls-tree -d HEAD -- "$KIND/$ID")" ]] \
@@ -99,9 +104,15 @@ if [[ -e "$DEST" ]]; then
   die "$KIND/$ID was already pushed"
 fi
 
+is_never_push() {
+  local name="$1" item
+  for item in "${NEVER_PUSH[@]}"; do [[ "$name" == "$item" ]] && return 0; done
+  return 1
+}
+
 allowed() {
   local name="$1" item
-  for item in "${NEVER_PUSH[@]}"; do [[ "$name" == "$item" ]] && return 1; done
+  is_never_push "$name" && return 1
   for item in "${ALLOW_EXACT[@]}"; do [[ "$name" == "$item" ]] && return 0; done
   for item in "${ALLOW_GLOBS[@]}"; do
     # shellcheck disable=SC2053  # glob match on purpose
@@ -114,7 +125,10 @@ files=()
 for path in "$SRC"/*; do
   [[ -f "$path" && ! -L "$path" ]] || continue
   name="$(basename -- "$path")"
-  allowed "$name" || continue
+  if ! allowed "$name"; then
+    is_never_push "$name" || printf 'push_results: warning: skipping unallow-listed file %s\n' "$name" >&2
+    continue
+  fi
   size="$(stat -c %s -- "$path")"
   (( size <= MAX_BYTES )) || die "$name is $size bytes (over 50 MiB); not pushed"
   files+=("$name")
@@ -135,7 +149,7 @@ for name in "${files[@]}"; do cp -p -- "$SRC/$name" "$DEST/$name"; done
 (cd "$DEST" && sha256sum -- "${files[@]}" | sort -k2 > SHA256SUMS)
 
 git -C "$RESULTS" add -- "$KIND/$ID"
-git -C "$RESULTS" commit -q -m "results: $KIND/$ID"
+git -C "$RESULTS" commit -q -m "results: $KIND/$ID" -- "$KIND/$ID"
 committed=1
 if [[ "${PUSH_RESULTS_SKIP_PUSH:-0}" != "1" ]]; then
   git -C "$RESULTS" push -q

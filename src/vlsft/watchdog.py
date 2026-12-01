@@ -73,11 +73,14 @@ def _tree(pid: int, proc: Path = Path("/proc")) -> list[int]:
             parents[int(d.name)] = int(fields[1])
         except (OSError, IndexError, ValueError):
             continue
-    out, todo = [], [pid]
+    out, seen, todo = [], set(), [pid]
     while todo:
         p = todo.pop()
+        if p in seen:
+            continue
+        seen.add(p)
         out.append(p)
-        todo += [c for c, pp in parents.items() if pp == p]
+        todo += [c for c, pp in parents.items() if pp == p and c not in seen]
     return out
 
 
@@ -108,22 +111,36 @@ def diagnose(pid: int, proc: Path = Path("/proc")) -> str:
     for p in _tree(pid, proc):
         base = proc / str(p)
         try:
-            cmd = (base / "cmdline").read_bytes().replace(b"\0", b" ").decode()[:100]
+            cmd = (
+                (base / "cmdline")
+                .read_bytes()
+                .replace(b"\0", b" ")
+                .decode("utf-8", errors="replace")[:100]
+            )
             state = next(
                 (x.split(":", 1)[1].strip() for x in (base / "status").read_text().splitlines()
                  if x.startswith("State:")),
                 "?",
             )  # fmt: skip
-            waits = sorted(
-                {(t / "wchan").read_text().strip() or "-" for t in (base / "task").iterdir()}
-            )
-            locks = sorted(
-                str(f.readlink()) for f in (base / "fd").iterdir()
-                if str(f.readlink()).endswith(".lock")
-            )  # fmt: skip
+            waits_set: set[str] = set()
+            for t in (base / "task").iterdir():
+                try:
+                    waits_set.add((t / "wchan").read_text().strip() or "-")
+                except OSError:
+                    continue
+            locks_set: set[str] = set()
+            for f in (base / "fd").iterdir():
+                try:
+                    target = str(f.readlink())
+                except OSError:
+                    continue
+                if target.endswith(".lock"):
+                    locks_set.add(target)
         except OSError:
             continue
-        lines.append(f"pid {p} [{state}] waits {waits} locks {locks}: {cmd}")
+        lines.append(
+            f"pid {p} [{state}] waits {sorted(waits_set)} locks {sorted(locks_set)}: {cmd}"
+        )
     return "\n".join(lines) or "process gone"
 
 
@@ -159,6 +176,7 @@ def run_watched(
     say(f"run [{label}]: {' '.join(cmd[:12])}{' ...' if len(cmd) > 12 else ''}")
     start = time.perf_counter()
     stall = Stall(warn_s, kill_s)
+    fh_lock = threading.Lock()
     with log_file.open("a", encoding="utf-8") as fh:
         proc = subprocess.Popen(
             list(cmd),
@@ -171,11 +189,18 @@ def run_watched(
 
         def pump() -> None:
             assert proc.stdout is not None
+            stdout_ok = True
             for raw in proc.stdout:
                 line = raw.decode("utf-8", errors="replace")
-                sys.stdout.write(line)
-                fh.write(line)
-                fh.flush()
+                if stdout_ok:
+                    try:
+                        sys.stdout.write(line)
+                    except OSError:
+                        stdout_ok = False
+                with fh_lock:
+                    if not fh.closed:
+                        fh.write(line)
+                        fh.flush()
 
         reader = threading.Thread(target=pump, daemon=True)
         reader.start()
@@ -213,7 +238,9 @@ def run_watched(
                         info += "\n(the stopped process had not exited after the kill wait)"
                     reader.join(timeout=5)
                     msg = f"[{label}] no CPU progress for {kill_s / 60:.0f} min; stopped.\n{info}"
-                    fh.write(f"\n=== STALLED: {msg}\n")
+                    with fh_lock:
+                        fh.write(f"\n=== STALLED: {msg}\n")
+                        fh.flush()
                     say(f"STALLED {msg}")
                     raise StallError(msg)
         except BaseException:
@@ -223,6 +250,11 @@ def run_watched(
                     proc.wait(timeout=KILL_WAIT_S)
                 except subprocess.TimeoutExpired:
                     pass  # keep the original exception (StallError, Ctrl-C), re-check R2
+            reader.join(timeout=5)
             raise
         reader.join(timeout=30)
+        if reader.is_alive():
+            # Leader exited 0, but a surviving grandchild still holds stdout open: reap the group.
+            _stop(proc)
+            reader.join(timeout=5)
     return rc, time.perf_counter() - start
