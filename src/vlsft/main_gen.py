@@ -223,46 +223,94 @@ class heartbeat:
         self._thread.join(timeout=5)
 
 
+def _pass_key(x: Any) -> tuple[str, int, str, str, int | None, str]:
+    if isinstance(x, Mapping):
+        return (
+            str(x["arm"]),
+            int(x["seed"]),
+            str(x["slice"]),
+            str(x["condition"]),
+            x.get("repeat"),
+            str(x["view"]),
+        )
+    return (x.arm, x.seed, x.slice, x.condition, x.repeat, x.view)
+
+
+def missing_passes(
+    models: Sequence[Mapping[str, Any]],
+    gens: Sequence[Mapping[str, Any]],
+    stage: str,
+) -> list[str]:
+    """Planned passes of ``stage`` with no finished (``result == 'done'``) pass in ``gens``
+    (re-check 2 M-1)."""
+    done = {_pass_key(g) for g in gens if g.get("result") == "done" and g.get("gen_run")}
+    return [p.label for p in plan_passes(models, stage) if _pass_key(p) not in done]
+
+
 def gated_unread(
     models: Sequence[Mapping[str, Any]], gens: Sequence[Mapping[str, Any]]
 ) -> list[str]:
     """D-093's read needs every gated V pass (each arm's trained condition): the planned ones
     with no finished pass (failed, stopped or never run), as labels (re-check C-1)."""
-    done = {
-        (g["arm"], g["seed"], g["slice"], g["condition"], g["repeat"], g["view"])
-        for g in gens
-        if g.get("result") == "done" and g.get("n")
-    }
+    done = {_pass_key(g) for g in gens if g.get("result") == "done" and g.get("n")}
     return [
         p.label
         for p in plan_passes(models, "V")
-        if p.slice == "V"
-        and p.condition == OWN_CONDITION[p.arm]
-        and (p.arm, p.seed, p.slice, p.condition, p.repeat, p.view) not in done
+        if p.slice == "V" and p.condition == OWN_CONDITION[p.arm] and _pass_key(p) not in done
     ]
 
 
 def check_v_stage(root: Path, v_id: str, *, cap_inspected: bool) -> None:
     """Stage T needs a finished V stage: scored, D-231 read done, D-093's cap read clean (or its
-    hits inspected) (rule 15 check M-4)."""
+    hits inspected) (rule 15 check M-4; tightened re-check 2 m-1)."""
     folder = root / "analysis" / v_id
     rec = json.loads((folder / "main_gen_result.json").read_text("utf-8"))
     if rec.get("stage") != "V" or runs.read_status(folder) != runs.DONE:
         raise MainGenError(
             f"--v-from {v_id}: not a finished stage-V job ({runs.read_status(folder)})"
         )
-    planned = plan_passes(rec.get("models", []), "V")
-    done = [g for g in rec.get("gens", []) if g.get("result") == "done"]
+    models = rec.get("models", [])
+    gens = rec.get("gens", [])
+    planned = plan_passes(models, "V")
+    missing = missing_passes(models, gens, "V")
     problems = []
-    if not planned or len(done) != len(planned):
-        problems.append(f"{len(done)} of {len(planned)} planned V passes done")
-    if not rec.get("scores") or any(x.get("result") != "done" for x in rec["scores"]):
+    if not models or not planned or missing:
+        problems.append(f"{len(planned) - len(missing)} of {len(planned)} planned V passes done")
+    a1_gen_ids = {
+        g["gen_run"]
+        for g in gens
+        if g.get("result") == "done" and g.get("arm") == "A1" and g.get("gen_run")
+    }
+    done_score_gen_ids = {
+        x["gen_run"]
+        for x in rec.get("scores", [])
+        if x.get("result") == "done" and x.get("gen_run")
+    }
+    if (
+        not rec.get("scores")
+        or any(x.get("result") != "done" for x in rec["scores"])
+        or not a1_gen_ids
+        or not a1_gen_ids <= done_score_gen_ids
+    ):
         problems.append("V passes not (all) scored")
     if not rec.get("d023_run"):
         problems.append("no D-231 read")
+    unread = gated_unread(models, gens)
+    if unread:
+        problems.append(f"D-093 cap read lacks {len(unread)} gated V pass(es)")
+    if "cap_read" not in rec:
+        problems.append("no D-093 cap read")
     if problems:  # re-check M-1: a --no-score or partial V job is not a finished V stage
         raise MainGenError(f"--v-from {v_id}: not a finished V stage: {'; '.join(problems)}")
-    held = [c["gen_run"] for c in rec.get("cap_read", []) if c["inspect"]]
+    rate = float(rec.get("cap_rate", 0.01))
+    held = list(
+        dict.fromkeys(
+            [
+                *[c["gen_run"] for c in rec["cap_read"] if c.get("inspect")],
+                *[c["gen_run"] for c in cap_read(gens, rate) if c["inspect"]],
+            ]
+        )
+    )
     if held and not cap_inspected:
         raise MainGenError(
             f"--v-from {v_id}: D-093 cap read above the rate on {held}; inspect each hit, "
@@ -680,13 +728,15 @@ def cap_read(gens: Sequence[Mapping[str, Any]], cap_rate: float) -> list[dict[st
 
 
 def made_by(rec: Mapping[str, Any]) -> list[str]:
-    """Generation, score and D-231 folders of this job's record, its own or carried over from a
-    --score-from job (one stopped by a signal pushed nothing, re-check M-2). ``unpushed`` drops
+    """Generation, score, D-231 and carried --score-from analysis folders of this job's record
+    (one stopped by a signal pushed nothing, re-check M-2 / re-check 2 m-2). ``unpushed`` drops
     the ones already in the results clone; training and F5 runs are never listed."""
     out = [g["gen_run"] for g in rec.get("gens", []) if g.get("gen_run")]
     out += [x["score_run"] for x in rec.get("scores", []) if x.get("score_run")]
     if rec.get("d023_run"):
         out.append(rec["d023_run"])
+    if rec.get("score_from"):
+        out.append(rec["score_from"])
     return list(dict.fromkeys(out))
 
 
@@ -764,6 +814,11 @@ def report(rec: Mapping[str, Any]) -> str:
     if rec.get("cap_read"):
         hits = [c for c in rec["cap_read"] if c["inspect"]]
         other = [c for c in rec["cap_read"] if c["above_rate"] and not c["inspect"]]
+        unread_note = (
+            f" (INCOMPLETE: {len(rec['cap_unread'])} gated pass(es) missing)"
+            if rec.get("cap_unread")
+            else ""
+        )
         lines += [
             "",
             f"**D-093 cap-hit read (> {rec['cap_rate']:g} of a V pass in its arm's trained "
@@ -771,7 +826,8 @@ def report(rec: Mapping[str, Any]) -> str:
             + (
                 ", ".join(f"`{c['gen_run']}` {c['cap_hits']}/{c['n']}" for c in hits)
                 or "no gated pass above"
-            ),
+            )
+            + unread_note,
             "",
             "Above the rate, reported only (image-withheld or test passes; counted malformed, "
             "D-240; never a reason to change the cap): "
@@ -831,7 +887,8 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
             check_v_stage(root, a.v_from, cap_inspected=a.cap_inspected)
         earlier_scores: list[dict[str, Any]] = []
         if a.score_from:  # score (or finish scoring) an earlier job's passes (review M-4)
-            prev = load_earlier(root, a.score_from, a.stage, aid)
+            with heartbeat("load earlier job (NFS reads)"):
+                prev = load_earlier(root, a.score_from, a.stage, aid)
             rec["score_from"] = a.score_from
             rec["models"], rec["gens"] = prev.get("models", []), prev.get("gens", [])
             for k in ("f6_tag", "v_from"):
@@ -846,11 +903,18 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
             say(f"{len(passes)} passes on cards {list(a.gpus)}")
             rec["gens"] = []  # filled as passes finish, so a stop keeps them (review M-2)
             generate_all(passes, root, a.gpus, logs, rec["gens"])
+        planned = plan_passes(rec["models"], a.stage)
+        if not rec["models"] or not planned:
+            raise MainGenError(
+                f"stage {a.stage}: no models or planned passes in record (nothing to score)"
+            )
         # D-093's read, recomputed from the passes on every run (re-check C-1): never copied
         rec["cap_rate"] = float(cfg.get("p9_gates.cap_hit_rate"))
         rec["cap_read"] = cap_read(rec["gens"], rec["cap_rate"])
         unread = gated_unread(rec["models"], rec["gens"]) if a.stage == "V" else []
         rec["cap_unread"] = unread
+        missing = missing_passes(rec["models"], rec["gens"], a.stage)
+        rec["missing_gens"] = missing
         failed = [g for g in rec["gens"] if g["result"] != "done"]
         # Stage V scores A1's passes only (D-231's read, D-073's rerun); Bt's V pass is made for
         # D-093's cap read in every arm before test (rule 15 check M-4); no decision reads Bt
@@ -882,6 +946,16 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
                 f"--score-from {aid} --cap-inspected (or change the cap and re-generate)"
             )
             raise MainGenError("D-093 cap-hit read above the rate: scoring held")
+        elif a.score_from and missing:  # re-check 2 M-1: --score-from must cover plan_passes
+            shown = "; ".join(missing[:5]) + (" ..." if len(missing) > 5 else "")
+            rec["score_note"] = (
+                f"HELD: --score-from {a.score_from} lacks {len(missing)} of {len(planned)} "
+                f"planned stage-{a.stage} pass(es): {shown}. Re-generate before scoring."
+            )
+            raise MainGenError(
+                f"--score-from {a.score_from}: {len(missing)} of {len(planned)} planned "
+                f"stage-{a.stage} pass(es) missing; scoring held"
+            )
         else:
             work = folder / "work"
             work.mkdir()
@@ -920,8 +994,11 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
                 except MainGenError as e:
                     rec["d023"] = str(e)
                     failed.append({"step": "d023"})
-        if failed:
-            raise MainGenError(f"{len(failed)} step(s) failed; the report lists them")
+        if failed or missing:
+            raise MainGenError(
+                f"{len(failed)} step(s) failed, {len(missing)} planned pass(es) missing; "
+                "the report lists them"
+            )
         code = 0
     except Exception as e:
         rec["error"] = f"{type(e).__name__}: {e}"

@@ -758,11 +758,22 @@ def test_stage_t_needs_a_finished_clean_v_stage(tree: Path) -> None:
         MG.check_v_stage(tree, v.name, cap_inspected=False)
     put(_v_record())
     MG.check_v_stage(tree, v.name, cap_inspected=False)  # complete and clean
-    # re-check M-1: a --no-score job, a missing D-231 read, a missing Bt pass are refused
+    # re-check M-1 / re-check 2 m-1: --no-score, partial A1 scores, missing D-231, missing pass,
+    # missing cap_read or unrecorded cap hit in gens are all refused
+    rec_partial_scores = _v_record(scores=_v_record()["scores"][:10])
+    rec_no_cap_read = _v_record()
+    rec_no_cap_read.pop("cap_read")
+    rec_hidden_hit = _v_record(
+        gens=_gen_rows(MG.plan_passes(_models(), "V"), {("A1", 2000, "real", None): 50}),
+        cap_read=[],
+    )
     for bad, why in (
         (_v_record(scores=[]), "not \\(all\\) scored"),
+        (rec_partial_scores, "not \\(all\\) scored"),
         (_v_record(d023_run=None), "no D-231 read"),
         (_v_record(gens=[g for g in _v_record()["gens"] if g["arm"] == "A1"]), "planned V passes"),
+        (rec_no_cap_read, "no D-093 cap read"),
+        (rec_hidden_hit, "inspect each hit"),
     ):
         put(bad)
         with pytest.raises(MG.MainGenError, match=why):
@@ -771,6 +782,96 @@ def test_stage_t_needs_a_finished_clean_v_stage(tree: Path) -> None:
     with pytest.raises(MG.MainGenError, match="inspect each hit"):
         MG.check_v_stage(tree, v.name, cap_inspected=False)
     MG.check_v_stage(tree, v.name, cap_inspected=True)
+
+
+def test_score_from_refuses_incomplete_stage_t_and_empty_stage_v(tree, cfgs, monkeypatch) -> None:
+    """Re-check 2 M-1 + m-2 + m-4: --score-from refuses partial T gens and empty V models/gens,
+    pushes carried score_from analysis folder, and flags incomplete cap reads in report()."""
+    import time as _t
+
+    monkeypatch.setattr(runs, "pin_code", lambda _repo=None: "f" * 40)
+    pushed: list[str] = []
+    monkeypatch.setattr(MG, "push_all", lambda _root, ids: pushed.extend(ids))
+    scored: list[str] = []
+    monkeypatch.setattr(
+        MG,
+        "score_all",
+        _score_sink(
+            lambda ids, *_a: (
+                scored.extend(ids)
+                or [{"gen_run": g, "score_run": f"s-{g}", "result": "done"} for g in ids]
+            )
+        ),
+    )
+
+    # Probe M-1b: Stage T --score-from with 12/60 done passes must fail and hold scoring
+    v = tree / "analysis" / "main-mgenv-done"
+    v.mkdir()
+    _json(v / "main_gen_result.json", _v_record())
+    runs.set_status(v, runs.DONE)
+
+    t_partial = tree / "analysis" / "main-mgent-20990101-000000"
+    t_partial.mkdir()
+    models = MG.pick_models(cfgs, tree)
+    t_passes = MG.plan_passes(models, "T")
+    _json(
+        t_partial / "main_gen_result.json",
+        {
+            "stage": "T",
+            "f6_tag": "a" * 40,
+            "v_from": v.name,
+            "models": models,
+            "gens": _gen_rows(t_passes[:12]),
+        },
+    )
+    runs.set_status(t_partial, "failed: StallError: stalled after 12 passes")
+    assert (
+        MG.main_gen_job(
+            cfgs,
+            tree,
+            _ns(
+                stage="T",
+                f6_tag="a" * 40,
+                v_from=v.name,
+                score_from=t_partial.name,
+                no_push=False,
+            ),
+        )
+        == 1
+    )
+    assert not scored
+    assert t_partial.name in pushed  # re-check 2 m-2: carried stopped analysis folder is pushed
+    newest_t = [p for p in sorted((tree / "analysis").glob("main-mgent-*")) if p != t_partial][-1]
+    assert runs.read_status(newest_t).startswith("failed: MainGenError")
+    rec_t = json.loads((newest_t / "main_gen_result.json").read_text("utf-8"))
+    assert len(rec_t["missing_gens"]) == len(t_passes) - 12
+    assert "HELD:" in rec_t["score_note"]
+
+    _t.sleep(1.1)
+    # Probe M-1c: Stage V --score-from on empty models/gens (stopped in pick_models) must fail
+    v_empty = tree / "analysis" / "main-mgenv-20990101-000001"
+    v_empty.mkdir()
+    _json(v_empty / "main_gen_result.json", {"stage": "V"})
+    runs.set_status(v_empty, "failed: SystemExit: signal 15")
+    assert MG.main_gen_job(cfgs, tree, _ns(stage="V", score_from=v_empty.name)) == 1
+    assert not scored
+    newest_v = [
+        p for p in sorted((tree / "analysis").glob("main-mgenv-*")) if p not in (v, v_empty)
+    ][-1]
+    assert runs.read_status(newest_v).startswith("failed: MainGenError")
+
+    # m-4: report() marks cap_read summary as INCOMPLETE when cap_unread is non-empty
+    txt = MG.report(
+        {
+            "stage": "V",
+            "cap_rate": 0.01,
+            "cap_read": [
+                {"gen_run": "g0", "cap_hits": 0, "n": 320, "above_rate": False, "inspect": False}
+            ],
+            "cap_unread": ["Bt s4000 V no_image pick checkpoint-8"],
+        }
+    )
+    assert "INCOMPLETE: 1 gated pass(es) missing" in txt
 
 
 def test_a_missing_gated_pass_or_an_uncopied_read_never_lets_v_be_scored(tree, cfgs, monkeypatch):
@@ -814,7 +915,7 @@ def test_a_missing_gated_pass_or_an_uncopied_read_never_lets_v_be_scored(tree, c
     runs.set_status(stopped, "failed: SystemExit: signal 15")
     assert MG.main_gen_job(cfgs, tree, _ns(score_from=stopped.name)) == 1
     assert not scored
-    newest = sorted((tree / "analysis").glob("main-mgenv-2026*"))[-1]
+    newest = [p for p in sorted((tree / "analysis").glob("main-mgenv-*")) if p != stopped][-1]
     assert (
         "HELD by D-093"
         in json.loads((newest / "main_gen_result.json").read_text("utf-8"))["score_note"]
