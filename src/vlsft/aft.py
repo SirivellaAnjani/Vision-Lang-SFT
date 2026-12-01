@@ -19,7 +19,8 @@ Ours, not the paper's (D-229 item 3): a 20-epoch cap; every half-epoch checkpoin
 val-loss eval every half epoch, exactly as the main recipe; the trigger reads whole epochs only.
 
 **Val loss** is the project's one val-loss quantity, sum NLL / sum target tokens over V (guide
-section 4 item 1, D-057; ``vlsft.nll``), which the A26 research also used (synthesis l.48). It is
+section 4 item 1, ``planning/text_arm_pilot_run_guide.md`` l.376; ``vlsft.nll``), which the A26
+research also used (synthesis l.48). It is
 summed inside the Trainer's own eval pass (rule 27: the only evaluation inside training is its val
 loss; no extra pass) and logged as ``eval_token_loss`` beside the Trainer's ``eval_loss`` (a mean of
 per-batch means). The F5 job afterwards scores every checkpoint with the per-case code.
@@ -55,7 +56,7 @@ PHASE = "ablA26"
 PATIENCE_EPOCHS = 7  # N_patience (Stollenwerk 2022 eq. 1; nerblackbox lr_cooldown_epochs = 7)
 CAP_EPOCHS = 20  # ours (D-229 item 3; the paper states none, its code default is 250)
 MIN_DELTA = 0.0  # nerblackbox default: a new best is val < best
-VAL_KEY = "eval_token_loss"  # sum NLL / sum target tokens over V (D-057's quantity)
+VAL_KEY = "eval_token_loss"  # sum NLL / sum target tokens over V (guide section 4 item 1)
 TRACE_JSONL = "aft_trace.jsonl"  # one line per eval: the controller's reading
 TRACE_JSON = "aft_summary.json"  # A26's report-only readouts (entry "Readouts, fixed in advance")
 RUN_KIND = "ablation A26: adaptive fine-tuning (Stollenwerk 2022; D-229, D-230, D-232)"

@@ -5,7 +5,8 @@
   the end of the cool-down, every half-epoch checkpoint is on disk (the last one at the stop step,
   with the scheduler state), and the readouts file says what happened.
 - Bt: a run that keeps improving stops at the cap; the in-run ``eval_token_loss`` equals F5's
-  per-case token-level loss on the same model (the trigger reads D-057's quantity); the F5 job
+  per-case token-level loss on the same model (guide section 4 item 1's quantity), and evals in
+  batches of one make the two loss forms differ, so the test tells them apart; the F5 job
   reads an A26 run.
 - The pre-trigger and cool-down LR lambdas equal transformers' own schedules.
 """
@@ -61,7 +62,9 @@ def tiny_a26_cfg(arm: str) -> Any:
     return cfg
 
 
-def train_tiny_a26(tmp_path: Path, hf_assets: Any, arm: str, cases, ctl, script, keep=False):
+def train_tiny_a26(
+    tmp_path: Path, hf_assets: Any, arm: str, cases, ctl, script, keep=False, eval_batch=None
+):
     torch = pytest.importorskip("torch")
     from transformers import TrainerCallback
 
@@ -80,6 +83,8 @@ def train_tiny_a26(tmp_path: Path, hf_assets: Any, arm: str, cases, ctl, script,
 
     (tmp_path / "runs").mkdir(exist_ok=True)
     cfg = tiny_a26_cfg(arm)
+    if eval_batch is not None:
+        override(cfg, "train.eval_batch", eval_batch, "tiny CPU test: tell the loss forms apart")
 
     def val_of(metrics: dict, step: int) -> float:
         return script.get(step, float(metrics[A.VAL_KEY]))
@@ -180,7 +185,7 @@ def test_bt_cap_and_the_in_run_val_loss_is_f5s_token_level_loss(tmp_path, hf_ass
     ctl = A.Controller(SPE, 1, patience_epochs=2, cap_epochs=3)
     script = {4: 1.0, 8: 0.9, 12: 0.8}
     folder, _s, trainer, cfg = train_tiny_a26(
-        tmp_path, hf_assets, "Bt", cases, ctl, script, keep=True
+        tmp_path, hf_assets, "Bt", cases, ctl, script, keep=True, eval_batch=1
     )
     s = json.loads((folder / A.TRACE_JSON).read_text("utf-8"))
     assert (s["stop_reason"], s["final_step"], s["trigger_epochs"]) == ("cap", 12, [])
@@ -192,10 +197,10 @@ def test_bt_cap_and_the_in_run_val_loss_is_f5s_token_level_loss(tmp_path, hf_ass
     assert last["step"] == 12
     rows = M.make_rows(cases[8:10], "Bt")
     pairs = nll.per_case_nll(trainer.model, trainer.processing_class, rows, "cpu", amp=False)
-    assert last[A.VAL_KEY] == pytest.approx(nll.token_loss(pairs), abs=1e-4)
-    assert last["eval_loss"] == pytest.approx(
-        nll.batch_mean_loss(pairs, cfg.get("train.eval_batch")), abs=1e-4
-    )
+    token, case_mean = nll.token_loss(pairs), nll.batch_mean_loss(pairs, 1)
+    assert pairs[0][1] != pairs[1][1] and abs(token - case_mean) > 1e-4  # the forms differ here
+    assert last[A.VAL_KEY] == pytest.approx(token, abs=1e-6)
+    assert last["eval_loss"] == pytest.approx(case_mean, abs=1e-6)
     # the F5 job reads an A26 run (stage ablation; loading keys unchanged by A26's overrides)
     jcfg, root, arm, seed, meta = job_config(folder)
     out = nll.nll_job(
