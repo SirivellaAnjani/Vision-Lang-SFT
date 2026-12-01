@@ -347,3 +347,66 @@ def test_announce_variable_is_the_same_in_driver_and_score_job() -> None:
     sys.path.insert(0, str(p2.REPO / "src"))
     spec.loader.exec_module(mod)
     assert mod.ANNOUNCE_ENV == p2.ANNOUNCE_ENV
+
+
+def test_failed_status_is_always_one_valid_line() -> None:
+    """Re-check C1: a multi-line stall message or an empty interrupt must not leave `running`."""
+    import re
+
+    for err in (
+        "StallError: [x] no CPU progress; stopped.\npid 1 [D] waits",
+        None,
+        "",
+        "KeyboardInterrupt: ",
+    ):
+        status = p2.failed_status(err)
+        assert re.match(r"^failed: \S.*$", status) and "\n" not in status
+
+
+def test_p2_folder_is_marked_failed_on_a_real_stall_and_on_ctrl_c(tmp_path, monkeypatch) -> None:
+    """Re-check C1: P2's own analysis folder ends failed (report written) on both paths."""
+    from vlsft import runs, watchdog
+    from vlsft.config import load_config
+
+    monkeypatch.delenv("VLSFT_CODE_PIN", raising=False)
+    monkeypatch.setattr(p2, "prepare_scorers", lambda root, *_a: root / "local-scorers")
+    cfg = load_config(
+        p2.REPO / "configs" / "base.yaml",
+        p2.REPO / "configs" / "arms" / "Bt.yaml",
+        stage="pilot",
+        pilot=True,
+    )
+    for i, exc in enumerate([watchdog.StallError("[t] stopped.\npid 1 [D]"), KeyboardInterrupt()]):
+        root = tmp_path / f"r{i}"
+        (root / "analysis").mkdir(parents=True)
+        _gen(root / "runs", GEN.format(60, 1))
+
+        def boom(*_a, _exc=exc, **_k):
+            raise _exc
+
+        monkeypatch.setattr(p2, "run_logged", boom)
+        if isinstance(exc, KeyboardInterrupt):
+            with pytest.raises(KeyboardInterrupt):
+                p2.p2_job(cfg, root, _job_args(select=["pilot-gen-Bt-"]))
+        else:
+            assert p2.p2_job(cfg, root, _job_args(select=["pilot-gen-Bt-"])) == 1
+        folder = next((root / "analysis").iterdir())
+        assert runs.read_status(folder).startswith("failed: ")
+        assert (folder / "p2_summary.txt").is_file()
+
+
+def test_a_step_killed_from_outside_marks_its_folder(tmp_path, monkeypatch) -> None:
+    """Re-check J2: a non-zero exit with the folder still `running` (OOM, kill -9) is marked."""
+    from vlsft import runs, watchdog
+
+    job = tmp_path / "runs" / "pilot-score-Bt-s9000-all-20261130-232000-abcdef"
+
+    def killed(*_args, env, **_kw):
+        job.mkdir(parents=True)
+        (job / "STATUS").write_text("running\n")
+        Path(env[p2.ANNOUNCE_ENV]).write_text(str(job) + "\n")
+        return -9, 1.0
+
+    monkeypatch.setattr(watchdog, "run_watched", killed)
+    assert p2.run_logged(["score.py"], {}, tmp_path / "s.log", tmp_path)[0] == -9
+    assert runs.read_status(job).startswith("failed: exit -9")

@@ -77,10 +77,10 @@ def run_job(parent: Path, job_id: str) -> Iterator[Path]:
     instead of leaving it at ``running``, which blocks the guarded pull and the push.
     """
     folder = create_job_folder(Path(parent), job_id)
-    announce = os.environ.get(ANNOUNCE_ENV)
-    if announce:
-        Path(announce).write_text(str(folder) + "\n", encoding="utf-8")
     try:
+        announce = os.environ.get(ANNOUNCE_ENV)
+        if announce:
+            Path(announce).write_text(str(folder) + "\n", encoding="utf-8")
         yield folder
     except BaseException as exc:
         set_status(folder, _failure_text(exc))

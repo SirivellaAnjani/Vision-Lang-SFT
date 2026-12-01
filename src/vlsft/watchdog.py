@@ -152,7 +152,8 @@ def run_watched(
 
     Returns (exit code, seconds); raises ``StallError`` after stopping a stalled step. On any
     other exception (Ctrl-C, a closed window) the step is stopped too, never left running in its
-    own session holding the GPU (review M1).
+    own session holding the GPU (review M1). SIGHUP/SIGTERM reach this only if the caller turns
+    them into an exception (``vlsft.p2.main`` does).
     """
     say(f"run [{label}]: {' '.join(cmd[:12])}{' ...' if len(cmd) > 12 else ''}")
     start = time.perf_counter()
@@ -203,7 +204,10 @@ def run_watched(
                 elif verdict == "kill":
                     info = diag(proc.pid)
                     _stop(proc)
-                    proc.wait(timeout=60)
+                    try:
+                        proc.wait(timeout=60)
+                    except subprocess.TimeoutExpired:
+                        info += "\n(the stopped process had not exited after 60 s)"
                     reader.join(timeout=5)
                     msg = f"[{label}] no CPU progress for {kill_s / 60:.0f} min; stopped.\n{info}"
                     fh.write(f"\n=== STALLED: {msg}\n")

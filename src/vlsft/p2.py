@@ -336,7 +336,7 @@ def run_logged(
     fd, announce = tempfile.mkstemp(prefix="p2-job-", suffix=".txt")
     os.close(fd)
     try:
-        return watchdog.run_watched(
+        rc, secs = watchdog.run_watched(
             cmd,
             env={**env, ANNOUNCE_ENV: announce},
             log_file=log_file,
@@ -344,6 +344,9 @@ def run_logged(
             label=log_file.stem,
             say=say,
         )
+        if rc:  # killed from outside (OOM killer, kill -9): its own handler never ran (J2)
+            mark_stopped(Path(announce), f"exit {rc}; the step ended without marking its folder")
+        return rc, secs
     except watchdog.StallError:
         mark_stopped(Path(announce), "stalled; stopped by the P2 watchdog (CLAUDE.md rule 36)")
         raise
@@ -367,15 +370,29 @@ def mark_stopped(announce: Path, reason: str) -> str | None:
         return None
     folder = Path(text)
     if (folder / "STATUS").is_file() and runs.read_status(folder) == runs.RUNNING:
-        runs.set_status(folder, f"failed: {reason}")
-        say(f"marked {folder.name} failed ({reason})")
+        runs.set_status(folder, failed_status(reason))
         STOPPED_FOLDERS.append(folder.name)
+        try:
+            say(f"marked {folder.name} failed ({reason})")
+        except OSError:  # a closed terminal (J1)
+            pass
         return folder.name
     return None
 
 
+def failed_status(error: str | None) -> str:
+    """A STATUS line ``runs.set_status`` accepts (``^failed: \\S.*$``): one line, never empty.
+
+    A stall message spans several lines (its diagnosis), and an interrupt may carry no text;
+    either used to make set_status raise and leave the folder at ``running`` (re-check C1).
+    """
+    text = " ".join(str(error or "").split()) or "interrupted"
+    return f"failed: {text[:300]}"
+
+
 def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
     runs.pin_code(REPO)  # every stage runs the same commit
+    STOPPED_FOLDERS.clear()  # per job (re-check m1)
     gen_ids = select_runs(root / "runs", a.select)
     aid = runs.build_analysis_id(phase="pilot", what="p2")
     folder = runs.create_job_folder(root / "analysis", aid)
@@ -470,6 +487,9 @@ def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
     except Exception as e:
         rec["error"] = f"{type(e).__name__}: {e}"
         say(f"P2 STOPPED: {rec['error']}")
+    except BaseException as e:  # Ctrl-C, SIGHUP/SIGTERM (as SystemExit): record, then re-raise
+        rec["error"] = f"{type(e).__name__}: {e}"
+        raise
     finally:
         rec.setdefault("score_runs", [j["score_run"] for j in rec.get("jobs", [])])
         if STOPPED_FOLDERS:
@@ -480,7 +500,7 @@ def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
         (folder / "p2_result.json").write_text(
             json.dumps(rec, indent=2, default=str) + "\n", "utf-8"
         )
-        runs.set_status(folder, runs.DONE if code == 0 else f"failed: {rec.get('error', '')[:300]}")
+        runs.set_status(folder, runs.DONE if code == 0 else failed_status(rec.get("error")))
         manifest.finalize_manifest(folder, cfg)
         logging.getLogger().removeHandler(handler)
         handler.close()
@@ -495,7 +515,18 @@ def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
     return code
 
 
+def _exit_on_signal(signum: int, _frame: object) -> None:
+    raise SystemExit(f"signal {signum}")
+
+
 def main(argv: list[str] | None = None) -> int:
+    import signal
+
+    # A closed tmux window (SIGHUP) or a plain kill (SIGTERM) would end Python with no
+    # exception and no cleanup, leaving the step running and folders at `running` (re-check J1).
+    for name in ("SIGHUP", "SIGTERM"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), _exit_on_signal)
     p = argparse.ArgumentParser(prog="python -m vlsft.p2", description=__doc__.splitlines()[0])
     p.add_argument(
         "--select",
