@@ -16,6 +16,7 @@ import copy
 import json
 import logging
 import math
+import re
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -348,12 +349,25 @@ def _resolved_value(entry: Any) -> Any:
     return entry
 
 
-def _same_opt_float(a: Any, b: Any) -> bool:
+def _same_opt_float(a: float | None, b: float | None) -> bool:
     if a is None and b is None:
         return True
-    if a is None or b is None or isinstance(a, bool) or isinstance(b, bool):
+    if a is None or b is None:
         return False
-    return math.isclose(float(a), float(b), rel_tol=1e-12, abs_tol=0.0)
+    return math.isclose(a, b, rel_tol=1e-12, abs_tol=0.0)
+
+
+def _valid_opt_mlr(value: Any, where: str) -> float | None:
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(float(value))
+        or float(value) <= 0
+    ):
+        raise SystemExit(f"{where}: invalid merger.lr {value!r}")
+    return float(value)
 
 
 def resolve_train_run(
@@ -367,41 +381,41 @@ def resolve_train_run(
     from vlsft.train import lr_tag
 
     resolved = manifest.load_resolved(train_run)
-    default_mlr = cfg.get("merger.lr")  # enforces D-262 finality and records key read
+    default_mlr = _valid_opt_mlr(
+        cfg.get("merger.lr"),  # enforces D-262 finality and records key read
+        "config merger.lr",
+    )
     if "merger.lr" not in resolved:
         raise SystemExit(f"merger.lr missing from {train_run.name}/config.resolved.yaml")
-    resolved_mlr = _resolved_value(resolved["merger.lr"])
-    if "merger_lr" in meta and not _same_opt_float(meta["merger_lr"], resolved_mlr):
-        raise SystemExit(
-            f"merger.lr differs between {train_run.name}/train_meta.json "
-            f"({meta['merger_lr']!r}) and config.resolved.yaml ({resolved_mlr!r})"
-        )
+    resolved_mlr = _valid_opt_mlr(
+        _resolved_value(resolved["merger.lr"]), f"{train_run.name}/config.resolved.yaml"
+    )
+    if "merger_lr" in meta:
+        meta_mlr = _valid_opt_mlr(meta["merger_lr"], f"{train_run.name}/train_meta.json")
+        if not _same_opt_float(meta_mlr, resolved_mlr):
+            raise SystemExit(
+                f"merger.lr differs between {train_run.name}/train_meta.json "
+                f"({meta['merger_lr']!r}) and config.resolved.yaml ({resolved_mlr!r})"
+            )
     run_kind = meta.get("run_kind")
     if run_kind is not None and not isinstance(run_kind, str):
         raise SystemExit(f"{train_run.name}: invalid run_kind {run_kind!r}")
     mlr_suffix = ""
     if not _same_opt_float(resolved_mlr, default_mlr):
-        if resolved_mlr is None or not cfg.get("merger.train"):
+        if not cfg.get("merger.train"):
             raise SystemExit(
                 f"{train_run.name}: cannot override merger.lr={resolved_mlr!r} "
                 "when merger.train is false"
             )
-        if (
-            isinstance(resolved_mlr, bool)
-            or not isinstance(resolved_mlr, int | float)
-            or not math.isfinite(float(resolved_mlr))
-            or float(resolved_mlr) <= 0
-        ):
-            raise SystemExit(f"{train_run.name}: invalid merger.lr {resolved_mlr!r}")
-        mlr = float(resolved_mlr)
-        override(cfg, "merger.lr", mlr, f"{train_run.name} config.resolved.yaml")
-        mlr_suffix = f"-m{lr_tag(mlr)}"
-    elif resolved_mlr is not None and (
-        f"-m{lr_tag(float(resolved_mlr))}" in str(meta.get("variant", ""))
-    ):
-        mlr_suffix = f"-m{lr_tag(float(resolved_mlr))}"
-    actual_mlr = None if resolved_mlr is None else float(resolved_mlr)
-    return mlr_suffix, run_kind, actual_mlr
+        if resolved_mlr is None:
+            raise SystemExit(f"{train_run.name}: invalid merger.lr None when merger.train is true")
+        override(cfg, "merger.lr", resolved_mlr, f"{train_run.name} config.resolved.yaml")
+        mlr_suffix = f"-m{lr_tag(resolved_mlr)}"
+    elif resolved_mlr is not None:
+        mlr_tok = f"m{lr_tag(resolved_mlr)}"
+        if re.search(rf"(?:^|-){re.escape(mlr_tok)}(?:-|$)", str(meta.get("variant", ""))):
+            mlr_suffix = f"-{mlr_tok}"
+    return mlr_suffix, run_kind, resolved_mlr
 
 
 def gen_job(
