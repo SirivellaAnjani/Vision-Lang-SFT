@@ -430,7 +430,15 @@ def parse_item(text: str) -> Item:
     m = ITEM_RE.match(text)
     if not m:
         raise SystemExit(f"bad queue item {text!r}: use ARM:SEED or ARM:SEED:lr=X (A1 or Bt)")
-    return Item(m.group(1), int(m.group(2)), float(m.group(3)) if m.group(3) else None)
+    lr = None
+    if m.group(3):
+        try:
+            lr = float(m.group(3))
+        except ValueError:
+            lr = math.nan
+        if not (math.isfinite(lr) and 0 < lr < 1):
+            raise SystemExit(f"bad queue item {text!r}: lr must be a number with 0 < lr < 1")
+    return Item(m.group(1), int(m.group(2)), lr)
 
 
 def running_main_jobs(runs_dir: Path) -> list[str]:
@@ -463,8 +471,11 @@ def check_queue(items: Sequence[Item], root: Path, min_free_gb: float) -> None:
         )
         for i in items:
             if i.arm == arm and i.lr is not None:
+                a26_config(arm, i.lr)  # the override itself must load
                 print(
-                    f"  {i.label}: LoRA LR overridden to {i.lr:g} (main LR {cfg.get('optim.lr')})"
+                    f"  {i.label}: LoRA LR overridden to {i.lr:g} (main LR {cfg.get('optim.lr')}), "
+                    f"variant {variant_for(i.lr)}",
+                    flush=True,
                 )
     busy = running_main_jobs(root / "runs")
     if busy:

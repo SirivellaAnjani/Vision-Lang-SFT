@@ -237,7 +237,18 @@ def test_run_ids_fit_at_their_longest() -> None:
 def test_parse_items() -> None:
     assert A.parse_item("A1:1000") == A.Item("A1", 1000)
     assert A.parse_item("A1:2000:lr=1e-4") == A.Item("A1", 2000, 1e-4)
-    for bad in ("A1:1000:merger=1e-4", "X:1", "Bt", "A1:1000:lr="):
+    for bad in (
+        "A1:1000:merger=1e-4",
+        "X:1",
+        "Bt",
+        "A1:1000:lr=",
+        "A1:1:lr=e",
+        "A1:1:lr=1e",
+        "A1:1:lr=0",
+        "A1:1:lr=-1",
+        "A1:1:lr=1e400",
+        "A1:1:lr=1",
+    ):
         with pytest.raises(SystemExit):
             A.parse_item(bad)
 
@@ -332,3 +343,23 @@ def test_check_only_reports_both_arms(tmp_path, capsys) -> None:
 def test_check_refuses_a_non_main_seed(tmp_path) -> None:
     with pytest.raises(SystemExit, match=r"seeds\.main"):
         A.check_queue([A.Item("A1", 9000)], _root(tmp_path), 0)
+
+
+def test_queue_sets_the_gate_its_training_children_need(monkeypatch, tmp_path) -> None:
+    root = _root(tmp_path)
+    monkeypatch.delenv(A.WATCHED_ENV, raising=False)
+    seen: dict = {}
+
+    def fake_run_queue(items, **_kw):
+        import os
+
+        seen["gate"] = os.environ.get(A.WATCHED_ENV)
+        return [{"item": i.label, "result": "ok"} for i in items]
+
+    monkeypatch.setattr(A, "run_queue", fake_run_queue)
+    from vlsft import runs
+
+    monkeypatch.setattr(runs, "pin_code", lambda: "0" * 40)
+    args = ["queue", "Bt:1000", "--server-root", str(root), "--min-free-gb", "0"]
+    assert A.main([*args, "--log-file", str(tmp_path / "w.log")]) == 0
+    assert seen["gate"] == "1"
