@@ -784,3 +784,146 @@ def test_p8_refuses_a_non_primary_pass(tmp_path: Path, monkeypatch) -> None:
     (folder,) = (tmp_path / "analysis").iterdir()
     assert "non-primary" in (folder / "p8_report.md").read_text("utf-8")
     assert (folder / "STATUS").read_text("utf-8").startswith("failed")
+
+
+# ----- second re-check fixes (2026-12-01): stops leave no running folder; partial resume -----
+
+
+def test_a_stopped_p8_is_marked_failed_with_its_reason(tmp_path: Path, monkeypatch) -> None:
+    """R1: Ctrl-C / SIGHUP / SIGTERM (KeyboardInterrupt) never leave P8's folder at running."""
+    import argparse
+
+    from vlsft import manifest, p8, runs
+
+    (tmp_path / "analysis").mkdir()
+    monkeypatch.setattr(runs, "pin_code", lambda *_a: "x")
+    monkeypatch.setattr(manifest, "write_manifest", lambda *_a, **_k: None)
+    monkeypatch.setattr(manifest, "finalize_manifest", lambda *_a, **_k: None)
+    monkeypatch.setattr(p8, "pick_models", lambda *_a, **_k: [])
+
+    def interrupted(*_a: Any, **_k: Any) -> list[str]:
+        raise KeyboardInterrupt("signal 1")
+
+    monkeypatch.setattr(p8, "run_gens", interrupted)
+    ns = argparse.Namespace(p7="p7x", bt_p7=None, exclude=[], gpus=["0"], no_push=True)
+    with pytest.raises(KeyboardInterrupt):
+        p8.p8_job(Cfg(), tmp_path, ns)
+    (folder,) = (tmp_path / "analysis").iterdir()
+    status = (folder / "STATUS").read_text("utf-8")
+    assert status.startswith("failed: stopped: KeyboardInterrupt")
+    assert "stopped: KeyboardInterrupt" in (folder / "p8_report.md").read_text("utf-8")
+    assert p8.failed_status(None) == "failed: interrupted"
+    assert p8.failed_status("a\nb") == "failed: a b"
+
+
+def test_stop_all_stops_a_live_job_and_no_new_one_starts() -> None:
+    """R2a: a stop only the driver got still reaches every lane's job."""
+    import sys
+    import threading
+
+    from vlsft import p8
+
+    rc: list[int] = []
+    t = threading.Thread(
+        target=lambda: rc.append(
+            p8.run_cmd([sys.executable, "-c", "import time; time.sleep(120)"], "long", env=None)
+        )
+    )
+    t.start()
+    try:
+        for _ in range(100):
+            if p8._LIVE:
+                break
+            threading.Event().wait(0.05)
+        p8.stop_all(wait_s=20)
+        t.join(timeout=30)
+        assert not t.is_alive() and rc and rc[0] != 0
+        with pytest.raises(p8.P8Error, match="not started"):
+            p8.run_cmd([sys.executable, "-c", "pass"], "next", env=None)
+    finally:
+        p8.STOP.clear()
+
+
+def test_a_stopped_scoring_job_folder_is_marked_failed(tmp_path: Path) -> None:
+    """R2b: the scorer announces its folder; the driver marks it failed if it stays running."""
+    from vlsft import p8, runs
+
+    folder = tmp_path / "score-x"
+    folder.mkdir()
+    runs.set_status(folder, runs.RUNNING)
+    ann = tmp_path / "announce.txt"
+    ann.write_text(str(folder) + "\n", "utf-8")
+    assert p8.mark_announced(ann, "score stopped") == "score-x"
+    assert runs.read_status(folder).startswith("failed: score stopped")
+    assert p8.mark_announced(ann, "again") is None  # already failed: left alone
+    assert p8.mark_announced(tmp_path / "none.txt", "x") is None
+
+
+def _head(gen: str, arm: str, seed: int, cond: str, rp: float, parent: str) -> dict[str, Any]:
+    return {
+        "gen": gen,
+        "arm": arm,
+        "seed": seed,
+        "condition": cond,
+        "repetition_penalty": rp,
+        "parent_run": parent,
+    }
+
+
+def test_resume_runs_only_the_missing_passes_and_scoring_groups() -> None:
+    """R3: partial --gens / --scores reuse what finished; foreign passes are refused (m-b)."""
+    from vlsft import p8extras as X
+
+    cmds = X.extra_cmds(REC, Path("/srv"), medoid=True)
+    reused = [
+        _head("m9", "A1", 9000, "medoid", 1.0, "a9000"),
+        _head("r9", "A1", 9000, "real", 1.05, "a9000"),
+    ]
+    runs_ = ["a9000", "a8000", "b9"]
+    todo = X.plan_gens(cmds, reused, runs_, 1.0)
+    assert [w for _, _, w in todo] == [
+        "gen A1 s9000 no_image rp1.05",
+        "gen A1 s8000 medoid",
+        "gen A1 s8000 real rp1.05",
+        "gen A1 s8000 no_image rp1.05",
+        "gen Bt s9000 no_image rp1.05",
+    ]
+    with pytest.raises(X.P8ExtrasError, match="not this P8"):
+        X.plan_gens(cmds, [_head("m9", "A1", 9000, "medoid", 1.0, "other")], runs_, 1.0)
+    with pytest.raises(X.P8ExtrasError, match="not one of"):
+        X.plan_gens(cmds, [_head("p", "A1", 9000, "real", 1.0, "a9000")], runs_, 1.0)
+    with pytest.raises(X.P8ExtrasError, match="two passes"):
+        X.plan_gens(cmds, [reused[0], {**reused[0], "gen": "m9b"}], runs_, 1.0)
+
+    groups = [("score extras", ["m9", "r9"]), ("score Bt 1.0", ["gb"])]
+    done, todo_s = X.plan_scores(groups, {"s1": {"m9", "r9"}})
+    assert done == ["s1"] and todo_s == [("score Bt 1.0", ["gb"])]
+    assert X.plan_scores(groups, {}) == ([], groups)
+    with pytest.raises(X.P8ExtrasError, match="match no scoring group"):
+        X.plan_scores(groups, {"s9": {"m9"}})
+
+
+def test_no_bt_pass_is_said_not_skipped() -> None:
+    """m-c: P8 without --bt-p7 -> the type (ii) change is listed NOT COMPUTED."""
+    pytest.importorskip("scipy")
+    from vlsft import p8extras as X
+
+    n = 10
+    keys = [
+        ("A1", 9000, "real", 1.0),
+        ("A1", 9000, "no_image", 1.0),
+        ("A1", 9000, "real", 1.05),
+        ("A1", 9000, "no_image", 1.05),
+    ]
+    cells = _cells(n, dict.fromkeys(keys, 0.2))
+    outputs = {k: {str(i): "x" for i in range(1, n + 1)} for k in keys}
+    res = X.rp_readout(
+        cells,
+        outputs,
+        {str(i): i for i in range(1, n + 1)},
+        np.random.default_rng(0),
+        1.0,
+        1.05,
+        copy_of=None,
+    )
+    assert "no Bt pass" in res["not_computed"]["type (ii): A1 real - Bt"]

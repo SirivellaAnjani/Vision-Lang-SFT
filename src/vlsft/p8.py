@@ -40,6 +40,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -55,6 +56,12 @@ SCORE_ENV = "/opt/dlproject/envs/score"  # D-173 (code/CLAUDE.md)
 
 class P8Error(RuntimeError):
     """A P8 stage failed or its inputs are not clean."""
+
+
+def failed_status(error: str | None) -> str:
+    """A STATUS line ``runs.set_status`` accepts: one line, never an empty reason."""
+    text = " ".join(str(error or "").split()) or "interrupted"
+    return f"failed: {text[:300]}"
 
 
 def say(msg: str) -> None:
@@ -144,7 +151,11 @@ def run_cmd(
     from vlsft import watchdog
 
     del log_dir
+    if STOP.is_set():
+        raise P8Error(f"{what}: not started, the driver is stopping")
     proc = subprocess.Popen(cmd, cwd=REPO, env=None if env is None else dict(env))
+    with _LIVE_LOCK:
+        _LIVE.add(proc)
     stall = watchdog.Stall(watchdog.WARN_S, float("inf"))
     start = last_status = time.monotonic()
     try:
@@ -176,6 +187,25 @@ def run_cmd(
         except subprocess.TimeoutExpired:
             proc.terminate()
         raise
+    finally:
+        with _LIVE_LOCK:
+            _LIVE.discard(proc)
+
+
+def stop_all(wait_s: float = 60.0) -> None:
+    """Stop every live stage job (a signal only the driver got, e.g. ``kill <driver>``): no new
+    job starts; each live one gets SIGTERM, which its own handler turns into a failed STATUS."""
+    STOP.set()
+    with _LIVE_LOCK:
+        live = list(_LIVE)
+    for proc in live:
+        if proc.poll() is None:
+            proc.terminate()
+    for proc in live:
+        try:
+            proc.wait(timeout=wait_s)
+        except subprocess.TimeoutExpired:
+            proc.kill()
 
 
 class heartbeat:
@@ -201,7 +231,10 @@ class heartbeat:
             verdict = stall.update(cpu, now)
             if now - last_status >= watchdog.STATUS_S:
                 last_status = now
-                say(f"[{self.what}] still running: {(now - start) / 60:.0f} min, CPU {cpu:.0f} s")
+                say(
+                    f"[{self.what}] still running: {(now - start) / 60:.0f} min, CPU {cpu:.0f} s, "
+                    f"no CPU progress for {stall.idle_s(now) / 60:.0f} min"
+                )
             if verdict == "warn":
                 say(
                     f"STALL WARNING [{self.what}]: no CPU progress for "
@@ -228,6 +261,11 @@ def signals_raise() -> None:
     for name in ("SIGHUP", "SIGTERM"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), handler)
+
+
+_LIVE: set[subprocess.Popen] = set()
+_LIVE_LOCK = threading.Lock()
+STOP = threading.Event()
 
 
 def run_step(
@@ -344,8 +382,15 @@ def run_gens(
         env = {**os.environ, "CUDA_VISIBLE_DEVICES": lanes[seed]}
         return [one(c, w, env) for s, c, w in cmds if s == seed]
 
-    with ThreadPoolExecutor(len(seeds)) as ex:
-        results = list(ex.map(lane, seeds))
+    ex = ThreadPoolExecutor(len(seeds))
+    try:
+        futures = [ex.submit(lane, s) for s in seeds]
+        results = [f.result() for f in futures]
+    except BaseException:  # stop the other lane's job too, before waiting for its thread
+        stop_all()
+        raise
+    finally:
+        ex.shutdown(wait=True)
     return [g for r in results for g in r]
 
 
@@ -368,16 +413,41 @@ def score_runs(gen_ids: Sequence[str], what: str, *, gpu: str, log_dir: Path | N
     # --out-file goes before the mode (score.py's top-level option), so build it here
     fd, tmp = tempfile.mkstemp(prefix="p8-score-", suffix=".txt")
     os.close(fd)
+    fd, announce = tempfile.mkstemp(prefix="p8-score-job-", suffix=".txt")
+    os.close(fd)
+    env[ANNOUNCE_ENV] = announce  # score/vlsft_score/job.py writes its run folder here at once
     try:
         say(f"{what}: {' '.join(cmd)} gen --runs {' '.join(gen_ids)}")
         rc = run_cmd(
             [*cmd, "--out-file", tmp, "gen", "--runs", *gen_ids], what, env=env, log_dir=log_dir
         )
         if rc:
+            mark_announced(Path(announce), f"{what}: exit {rc} (marked by the P8 driver)")
             raise P8Error(f"{what} failed (exit {rc})")
         return Path(Path(tmp).read_text("utf-8").strip()).name
+    except BaseException as e:
+        mark_announced(Path(announce), f"{what} stopped: {type(e).__name__} in the driver")
+        raise
     finally:
         Path(tmp).unlink(missing_ok=True)
+        Path(announce).unlink(missing_ok=True)
+
+
+ANNOUNCE_ENV = "VLSFT_JOB_ANNOUNCE"  # as score/vlsft_score/job.py (and vlsft.p2)
+
+
+def mark_announced(announce: Path, reason: str) -> str | None:
+    """Mark the run folder a stopped job announced as failed, if it still says ``running`` (so
+    no folder blocks the guarded pull or the push; rule 36)."""
+    text = announce.read_text(encoding="utf-8").strip() if announce.is_file() else ""
+    if not text:
+        return None
+    folder = Path(text)
+    if (folder / "STATUS").is_file() and runs.read_status(folder) == runs.RUNNING:
+        runs.set_status(folder, failed_status(reason))
+        say(f"marked {folder.name} failed ({reason})")
+        return folder.name
+    return None
 
 
 def report(rec: Mapping[str, Any]) -> str:
@@ -446,9 +516,12 @@ def p8_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
             determinism="driver only",
         )
         py = sys.executable
-        rec["models"] = pick_models(cfg, root, a.p7, a.exclude)
-        if a.bt_p7:  # D-113 under A1+Bt: Bt's gate at seed 9000 in its trained condition
-            rec["bt_models"] = pick_models(cfg, root, a.bt_p7, a.exclude, arm="Bt", seeds=[9000])
+        with heartbeat("pick models"):
+            rec["models"] = pick_models(cfg, root, a.p7, a.exclude)
+            if a.bt_p7:  # D-113 under A1+Bt: Bt's gate at seed 9000 in its trained condition
+                rec["bt_models"] = pick_models(
+                    cfg, root, a.bt_p7, a.exclude, arm="Bt", seeds=[9000]
+                )
         n_a1 = sum(len(m["conditions"]) for m in rec["models"])
         cmds = gen_cmds(rec["models"] + rec.get("bt_models", []), root)
         gens = run_gens(cmds, a.gpus, log_dir=folder)
@@ -487,12 +560,16 @@ def p8_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
     except Exception as e:
         rec["error"] = f"{type(e).__name__}: {e}"
         say(f"P8 STOPPED: {rec['error']}")
+    except BaseException as e:  # Ctrl-C, SIGHUP, SIGTERM (signals_raise): recorded, re-raised
+        rec["error"] = f"stopped: {type(e).__name__}: {e}"
+        say(f"P8 STOPPED: {rec['error']}")
+        raise
     finally:
         (folder / "p8_report.md").write_text(report(rec), encoding="utf-8")
         (folder / "p8_record.json").write_text(
             json.dumps(rec, indent=2, default=str) + "\n", "utf-8"
         )
-        runs.set_status(folder, runs.DONE if code == 0 else f"failed: {rec.get('error', '')[:300]}")
+        runs.set_status(folder, runs.DONE if code == 0 else failed_status(rec.get("error")))
         manifest.finalize_manifest(folder, cfg)
         logging.getLogger().removeHandler(handler)
         handler.close()

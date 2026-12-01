@@ -275,6 +275,8 @@ def rp_readout(
         out["delta_change"][label] = dict(zip(PRIMARIES, interval(mat, groups, rng), strict=True))
 
     bt_seeds = {s for a, s, _ in pairs if a == "Bt"}  # P8 runs Bt at seed 9000 only (D-113)
+    if not bt_seeds:
+        out["not_computed"]["type (ii): A1 real - Bt"] = "no Bt pass (P8 ran without --bt-p7)"
     for s in sorted({s for a, s, _ in pairs if a == "A1"}, reverse=True):
         change(("A1", s, "real"), ("A1", s, "no_image"), f"type (i) A1 s{s}: real - no_image")
         if s in bt_seeds:
@@ -366,6 +368,57 @@ def extra_cmds(
     return [c for c in every if c[2] not in primary]
 
 
+def head_label(h: Mapping[str, Any], primary_rp: float) -> str:
+    """A generation head as ``gen_cmds`` labels its command (``gen A1 s9000 real rp1.05``)."""
+    rp = h["repetition_penalty"]
+    tail = f" rp{rp:g}" if rp != primary_rp else ""
+    return f"gen {h['arm']} s{h['seed']} {h['condition']}{tail}"
+
+
+def plan_gens(
+    cmds: Sequence[tuple[int, list[str], str]],
+    reused: Sequence[Mapping[str, Any]],
+    train_runs: Iterable[str],
+    primary_rp: float,
+) -> list[tuple[int, list[str], str]]:
+    """Resume (rule 27): the extra commands still to run, given finished passes (heads) passed
+    back with ``--gens``. A reused pass must be one of this P8's extras, on one of its models,
+    and appear once."""
+    wanted = {w for _, _, w in cmds}
+    models = set(train_runs)
+    have: set[str] = set()
+    for h in reused:
+        lab = head_label(h, primary_rp)
+        if lab not in wanted:
+            raise P8ExtrasError(f"--gens {h['gen']} ({lab}) is not one of this P8's extra passes")
+        if h["parent_run"] not in models:
+            raise P8ExtrasError(f"--gens {h['gen']}: trained by {h['parent_run']}, not this P8")
+        if lab in have:
+            raise P8ExtrasError(f"--gens: two passes for {lab}")
+        have.add(lab)
+    return [c for c in cmds if c[2] not in have]
+
+
+def plan_scores(
+    groups: Sequence[tuple[str, list[str]]], reused: Mapping[str, set[str]]
+) -> tuple[list[str], list[tuple[str, list[str]]]]:
+    """Resume: which scoring groups a finished score job (``--scores``; its scored generation
+    run IDs) already covers exactly, and which still have to run."""
+    done: list[str] = []
+    todo: list[tuple[str, list[str]]] = []
+    left = dict(reused)
+    for what, ids in groups:
+        hit = [sid for sid, scored in left.items() if scored == set(ids)]
+        if hit:
+            done.append(hit[0])
+            del left[hit[0]]
+        else:
+            todo.append((what, ids))
+    if left:
+        raise P8ExtrasError(f"--scores {sorted(left)} match no scoring group of this run")
+    return done, todo
+
+
 def score_groups(
     extra_heads: Sequence[Mapping[str, Any]], bt_gens: Sequence[str]
 ) -> list[tuple[str, list[str]]]:
@@ -395,6 +448,29 @@ def extras_job(
     """Generate the medoid and 1.05 passes on P8's models, score them (and Bt's 1.0 pass), read
     both readouts, write ``p8extras_report.md``. Every step under the stall watchdog (rule 36,
     warn only), each its own job folder (rule 27); P8's own folders are only read."""
+    from vlsft import p8
+
+    hb = p8.heartbeat("p8extras inputs")
+    hb.__enter__()
+    try:
+        return _extras_job(
+            cfg, root, p8_id, gpus, push, tokenizer_factory, reuse_gens, reuse_scores, hb
+        )
+    finally:
+        hb.__exit__(None, None, None)
+
+
+def _extras_job(
+    cfg: Any,
+    root: Path,
+    p8_id: str,
+    gpus: Sequence[str],
+    push: bool,
+    tokenizer_factory: Any,
+    reuse_gens: Sequence[str],
+    reuse_scores: Sequence[str],
+    hb: Any,
+) -> Path:
     from vlsft import frozen, p8
     from vlsft import model as M
     from vlsft.copy_measures import case_measures, trienes_tokenizer
@@ -416,16 +492,14 @@ def extras_job(
     medoid = json.loads((mfolder / "medoid.json").read_text("utf-8"))
     use_medoid = bool(cfg.get("passes.medoid"))
     cmds = extra_cmds(rec, root, medoid=use_medoid)
-    if reuse_scores and not reuse_gens:
-        raise P8ExtrasError("--scores needs the --gens they scored")
     # the cheap inputs load before any GPU work, so a missing file fails in seconds (review N2)
-    with p8.heartbeat("p8extras inputs"):
-        findings = read_findings(cfg, root, sorted(group_of, key=int))
-        tok = (
-            tokenizer_factory()
-            if tokenizer_factory is not None
-            else trienes_tokenizer(root / cfg.get("copy.punkt_dir"))
-        )
+    findings = read_findings(cfg, root, sorted(group_of, key=int))
+    tok = (
+        tokenizer_factory()
+        if tokenizer_factory is not None
+        else trienes_tokenizer(root / cfg.get("copy.punkt_dir"))
+    )
+    hb.__exit__(None, None, None)  # the GPU stages are watched by run_cmd
 
     runs.pin_code(REPO)  # every step runs the same commit
     aid = runs.build_analysis_id(phase="pilot", what="p8extras")
@@ -443,33 +517,30 @@ def extras_job(
             inputs_sha256={"medoid/SHA256SUMS": pin["sha256"]},
             determinism="bootstrap stream bootstrap/p8_extras (D-158)",
         )
-        if reuse_gens:
-            extra = list(reuse_gens)
-            for g in extra:
-                if runs.read_status(root / "runs" / g) != runs.DONE:
-                    raise P8ExtrasError(f"--gens {g}: STATUS is not done")
-        else:
-            extra = p8.run_gens(cmds, gpus, done=job["extra_gens"])
+        for g in [*reuse_gens, *reuse_scores]:
+            if runs.read_status(root / "runs" / g) != runs.DONE:
+                raise P8ExtrasError(f"reused {g}: STATUS is not done")
+        reused = [p8.gen_head(root, g) for g in reuse_gens]
+        train_runs = [m["train_run"] for m in [*rec["models"], *rec.get("bt_models", [])]]
+        todo = plan_gens(cmds, reused, train_runs, primary_rp)
+        job["extra_gens"] = list(reuse_gens)
+        if todo:
+            p8.run_gens(todo, gpus, done=job["extra_gens"])
+        extra = list(job["extra_gens"])
         heads = [p8.gen_head(root, g) for g in extra]
         if any(p8.is_primary(h, primary_rp) for h in heads):
             raise P8ExtrasError("a primary pass among the extras")
-        want = sorted(w.removeprefix("gen ") for _, _, w in cmds)
-        got = sorted(
-            f"{h['arm']} s{h['seed']} {h['condition']}"
-            + (f" rp{h['repetition_penalty']:g}" if h["repetition_penalty"] != primary_rp else "")
-            for h in heads
-        )
-        if got != want:
-            raise P8ExtrasError(f"extra passes {got}, expected {want}")
-        job["extra_gens"] = extra
+        got = sorted(head_label(h, primary_rp) for h in heads)
+        if got != sorted(w for _, _, w in cmds):
+            raise P8ExtrasError(f"extra passes {got}, expected {sorted(w for _, _, w in cmds)}")
         groups = score_groups(heads, rec.get("bt_gens", []))
-        if reuse_scores:
-            if len(reuse_scores) != len(groups):
-                raise P8ExtrasError(f"--scores: {len(groups)} scoring jobs expected")
-            job["scores"] = list(reuse_scores)
-        else:
-            for what, ids in groups:
-                job["scores"].append(p8.score_runs(ids, what, gpu=gpus[0], log_dir=None))
+        scored = {
+            sid: {str(r["run_id"]) for r in _rows(root / "runs" / sid / "scores.jsonl")}
+            for sid in reuse_scores
+        }
+        job["scores"], todo_scores = plan_scores(groups, scored)
+        for what, ids in todo_scores:
+            job["scores"].append(p8.score_runs(ids, what, gpu=gpus[0], log_dir=None))
         gens = [*rec["gens"], *rec.get("bt_gens", []), *extra]
         score_ids = [rec["score"], *job["scores"]]
 
@@ -523,7 +594,7 @@ def extras_job(
         runs.set_status(folder, runs.DONE)
     except BaseException as e:
         job["error"] = f"{type(e).__name__}: {e}"
-        runs.set_status(folder, f"failed: {job['error']}".splitlines()[0][:300])
+        runs.set_status(folder, p8.failed_status(job["error"]))
         raise
     finally:
         (folder / "p8extras_record.json").write_text(
