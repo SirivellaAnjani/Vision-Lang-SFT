@@ -15,6 +15,7 @@ import contextlib
 import copy
 import json
 import logging
+import math
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -24,6 +25,7 @@ from typing import Any
 from vlsft import manifest, runs, schema
 from vlsft import model as M
 from vlsft import noimg_template as NT
+from vlsft.config import override
 
 REPO = Path(__file__).resolve().parents[2]
 SPLIT_OF_SLICE = {"R": "R", "V": "V", "T10": "T", "T20": "T"}
@@ -337,6 +339,71 @@ def generation_rows(
     ]
 
 
+_UNSET = object()
+
+
+def _resolved_value(entry: Any) -> Any:
+    if isinstance(entry, Mapping) and "value" in entry:
+        return entry["value"]
+    return entry
+
+
+def _same_opt_float(a: Any, b: Any) -> bool:
+    if a is None and b is None:
+        return True
+    if a is None or b is None or isinstance(a, bool) or isinstance(b, bool):
+        return False
+    return math.isclose(float(a), float(b), rel_tol=1e-12, abs_tol=0.0)
+
+
+def resolve_train_run(
+    cfg: Any, train_run: Path, meta: Mapping[str, Any]
+) -> tuple[str, str | None, float | None]:
+    """Propagate ``merger.lr`` from ``train_run``'s resolved config so D-055 never collides with
+    headline A1 in ``cfg6`` or run ID (D-281, analysis plan §14b).
+
+    Returns ``(mlr_variant_suffix, run_kind, actual_merger_lr)``.
+    """
+    from vlsft.train import lr_tag
+
+    resolved = manifest.load_resolved(train_run)
+    default_mlr = cfg.get("merger.lr")  # enforces D-262 finality and records key read
+    if "merger.lr" not in resolved:
+        raise SystemExit(f"merger.lr missing from {train_run.name}/config.resolved.yaml")
+    resolved_mlr = _resolved_value(resolved["merger.lr"])
+    if "merger_lr" in meta and not _same_opt_float(meta["merger_lr"], resolved_mlr):
+        raise SystemExit(
+            f"merger.lr differs between {train_run.name}/train_meta.json "
+            f"({meta['merger_lr']!r}) and config.resolved.yaml ({resolved_mlr!r})"
+        )
+    run_kind = meta.get("run_kind")
+    if run_kind is not None and not isinstance(run_kind, str):
+        raise SystemExit(f"{train_run.name}: invalid run_kind {run_kind!r}")
+    mlr_suffix = ""
+    if not _same_opt_float(resolved_mlr, default_mlr):
+        if resolved_mlr is None or not cfg.get("merger.train"):
+            raise SystemExit(
+                f"{train_run.name}: cannot override merger.lr={resolved_mlr!r} "
+                "when merger.train is false"
+            )
+        if (
+            isinstance(resolved_mlr, bool)
+            or not isinstance(resolved_mlr, int | float)
+            or not math.isfinite(float(resolved_mlr))
+            or float(resolved_mlr) <= 0
+        ):
+            raise SystemExit(f"{train_run.name}: invalid merger.lr {resolved_mlr!r}")
+        mlr = float(resolved_mlr)
+        override(cfg, "merger.lr", mlr, f"{train_run.name} config.resolved.yaml")
+        mlr_suffix = f"-m{lr_tag(mlr)}"
+    elif resolved_mlr is not None and (
+        f"-m{lr_tag(float(resolved_mlr))}" in str(meta.get("variant", ""))
+    ):
+        mlr_suffix = f"-m{lr_tag(float(resolved_mlr))}"
+    actual_mlr = None if resolved_mlr is None else float(resolved_mlr)
+    return mlr_suffix, run_kind, actual_mlr
+
+
 def gen_job(
     cfg: Any,
     server_root: Path,
@@ -357,11 +424,22 @@ def gen_job(
     extra: Mapping[str, Any] | None = None,
     medoid: tuple[Any, Mapping[str, Any]] | None = None,
     repetition_penalty: float | None = None,
+    run_kind: str | None = None,
+    merger_lr: Any = _UNSET,
 ) -> tuple[Path, list[dict[str, Any]]]:
     """Write one generation pass to its own run folder (D-144). ``medoid`` = (the medoid's case,
     its ``medoid.json`` record) from ``load_medoid``, for the medoid condition only (D-185)."""
     if (condition == "medoid") != (medoid is not None):
         raise MedoidMismatch("a medoid pass needs load_medoid's (case, record), and only it")
+    if merger_lr is not _UNSET:
+        actual_mlr = merger_lr
+    elif hasattr(cfg, "peek"):
+        try:
+            actual_mlr = cfg.peek("merger.lr")
+        except KeyError:
+            actual_mlr = None
+    else:
+        actual_mlr = None
     run_id = runs.build_run_id(
         phase=phase, stage="gen", arm=arm, seed=seed, variant=variant, cfg6=cfg.cfg6()
     )
@@ -384,6 +462,7 @@ def gen_job(
             determinism="greedy, batch 1 (D-072)",
             parent_run=parent_run,
             checkpoint=checkpoint,
+            extra_meta={"run_kind": run_kind, "merger_lr": actual_mlr},
         )
         dec = decoding(cfg, repetition_penalty)
         if repetition_penalty is not None:
@@ -442,6 +521,8 @@ def gen_job(
             "autocast_bf16": amp,
             "repetition_penalty": dec["repetition_penalty"],
             **(extra or {}),
+            "run_kind": run_kind,
+            "merger_lr": actual_mlr,
         }
         (folder / "gen_summary.json").write_text(json.dumps(summary, indent=2) + "\n", "utf-8")
         runs.set_status(folder, runs.DONE)
@@ -508,6 +589,7 @@ def main(argv: list[str] | None = None) -> int:
 
     require_one_gpu()
     cfg, root, arm, seed, meta = job_config(a.train_run)
+    mlr_tail, run_kind, merger_lr = resolve_train_run(cfg, a.train_run, meta)
     condition = a.condition or ("real" if M.arm_has_image(arm) else "no_image")
     model_dir = root / "models" / M.MODEL_NAME
     slices = [a.slice] + (["V"] if condition == "medoid" and a.slice != "V" else [])
@@ -531,13 +613,15 @@ def main(argv: list[str] | None = None) -> int:
         cases=todo,
         slice_=a.slice,
         condition=condition,
-        variant=f"{schema.CONDITION_TO_VARIANT[condition]}-c{step}{variant_tail}",
+        variant=f"{schema.CONDITION_TO_VARIANT[condition]}-c{step}{mlr_tail}{variant_tail}",
         inputs=inputs,
         parent_run=a.train_run.name,
         checkpoint=a.checkpoint,
         extra=info,
         medoid=medoid,
         repetition_penalty=a.repetition_penalty,
+        run_kind=run_kind,
+        merger_lr=merger_lr,
     )
     print(f"gen job {folder}: {len(rows)} outputs; merger restore {info}", flush=True)
     if a.out_file:
