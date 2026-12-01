@@ -31,15 +31,34 @@ USE_INDEX: Mapping[str, Mapping[str, int]] = {
         "p7_monitor": 6,  # P7 monitor extras + pick stability (bt-monitor-score, 2026-11-27)
         "d023_case_bootstrap": 7,  # D-231 D-023 read (track m6, appended 2026-11-27)
         "p8_extras": 8,  # P8 medoid triad + D-086 1.05 readouts (track p8-guards, 2026-11-30)
+        # Final analysis (track final-analysis-code, appended 2026-11-30). One index draw per
+        # contrast family, shared by every interval of that family (I-R2): type (i) keeps
+        # final_intervals; the gate, the C-2 split, the views and section 7.5a reuse their family's.
+        "type_ii": 9,  # D-135 type (ii) case-level intervals and TOST (Bt vs A1)
+        "mismatched": 10,  # D-134/D-245 pooled real-vs-donor family (D-037 groups)
+        "mismatched_donor": 11,  # D-245 donor-cluster bootstraps (per direction, invariance)
+        "two_level": 12,  # D-126 item 3 two-level (group x seed) sensitivity view
     },
     "permutation": {"sign_flip_confirmatory": 0, "helped_hurt": 1, "mismatched_family": 2, "n5": 3},
     "positive_control": {"injection": 0, "read_sample": 1},  # D-147; 1: D-212 (the D-200 read)
     "power_grid": {"simulation": 0, "d023_label": 1, "d023_seed_shift": 2},  # D-153; 1-2: D-231
     "n5_control": {"draw": 0},  # plan v5 N5 note
     "batchcheck": {"shuffle": 0},  # M5's batch check (D-174 §4.3 (b); M5 spec §3.9)
-    # D-165 R7 (track config-catchup, appended 2026-11-27); a G-15 second-coder use is
-    # appended here only if the user accepts G-15.
-    "reading_set": {"draws": 0},
+    # D-165 R7 (track config-catchup, appended 2026-11-27); coder 2's order (D-243, which
+    # settled G-15) appended 2026-11-30.
+    "reading_set": {"draws": 0, "coder2_order": 1, "strata_ci": 2},  # 1: D-243; 2: D-165 R6
+    # D-255 (plan section 7.7): one use per random step of the image-reliance readouts (track
+    # final-analysis-code, appended 2026-11-30).
+    "ir_analysis": {
+        "placebo": 0,
+        "probe_cv": 1,
+        "perm_p1": 2,
+        "perm_p2": 3,
+        "perm_p3": 4,
+        "boot_main": 5,
+        "boot_donor": 6,
+        "boot_pw": 7,
+    },
 }
 AUX_PURPOSES = tuple(USE_INDEX)
 SPLIT_REDRAW_ATTEMPTS = 10  # D-089 item 4: re-draws with split+1, split+2, ... up to 10 attempts

@@ -29,7 +29,18 @@ def test_repo_seeds_are_the_approved_values(cfg) -> None:
     assert values["split"] == 42
     assert values["main"] == [1000, 2000, 3000, 4000, 5000]
     assert values["pilot"] == [8000, 9000]
-    assert [values[p] for p in USE_INDEX] == [7001, 7002, 7003, 7004, 7005, 7006, 7007, 7008, 7009]
+    assert [values[p] for p in USE_INDEX] == [
+        7001,
+        7002,
+        7003,
+        7004,
+        7005,
+        7006,
+        7007,
+        7008,
+        7009,
+        7010,
+    ]
 
 
 def test_every_purpose_has_a_config_key(cfg) -> None:

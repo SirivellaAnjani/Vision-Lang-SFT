@@ -48,6 +48,7 @@ def minimal_base() -> dict[str, Any]:
             "n5_control": leaf(7007),
             "batchcheck": leaf(7008),
             "reading_set": leaf(7009),
+            "ir_analysis": leaf(7010),
         },
         "thresholds": {"p4_max": leaf(0.5, "candidate")},
         "plain": 3,
