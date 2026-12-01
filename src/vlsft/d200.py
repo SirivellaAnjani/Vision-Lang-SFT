@@ -11,9 +11,15 @@ back in a CSV with **no text**: row number, type, tier, uid, the sheet's SHA-256
     python -m vlsft.d200 blank --sheet <read_sheet.md> --out <answers.csv>
     python -m vlsft.d200 check --sheet <read_sheet.md> --answers <answers.csv> [--out <json>]
 
-``check`` refuses (exit 1) unless the answer file has exactly the sheet's rows, in order, for the
-same sheet (its hash), and every answer is yes / no / unclear. It prints and writes the counts per
-type, per tier and overall. It needs only the Python standard library.
+``check`` refuses (exit 1) unless: the sheet sits in its perturbation run's folder beside that
+run's ``pc_summary.json``; that run is D-212's read (A1 without its image, lowest main seed); the
+sheet holds min(10, achieved) edits of each type; the answer file has exactly the sheet's rows, in
+order, for the same sheet bytes (its SHA-256); and every answer is yes / no / unclear. It prints
+and writes the counts per type, per tier and overall, with the run's ID, arm, seed and hashes.
+
+Where: both commands run in the **container** on the run folder's own ``read_sheet.md`` (the
+sheet's hash binds the answers to those bytes; a laptop copy whose line endings change would not
+match). The filled answer file holds no text, so it can travel by git.
 """
 
 from __future__ import annotations
@@ -36,6 +42,8 @@ READ_ORDER = ("fp1", "fp2", "fn", "lat")
 PER_TYPE = 10  # D-200: 10 per type and tier; a type with fewer edits is read in full (D-212)
 ANSWERS = ("yes", "no", "unclear")
 COLUMNS = ["row", "type", "tier", "uid", "sheet_sha256", "answer"]
+SUMMARY = "pc_summary.json"  # vlsft.perturb's run summary, beside its read_sheet.md
+TYPE_I = ("A1", "no_image")  # vlsft.perturb.TYPE_I_COMPARATOR (D-145 type (i))
 HEADER = "| # | Type | Tier | uid | Output | Reference | Edited | Adds exactly one error? |"
 _CELL_SPLIT = re.compile(r"(?<!\\)\|")
 
@@ -71,8 +79,15 @@ def parse_sheet(text: str) -> list[Row]:
         if len(cells) != 8:
             raise D200Error(f"sheet row has {len(cells)} cells, not 8: {line[:80]!r}")
         n, kind, tier, uid = cells[0], cells[1].lower(), cells[2], cells[3]
+        if not n.isdigit():
+            raise D200Error(f"sheet row number {n!r} is not a number")
         if kind not in TIER or TIER[kind] != tier:
             raise D200Error(f"sheet row {n}: type {cells[1]!r} / tier {tier!r} is not a D-200 pair")
+        if cells[7]:
+            raise D200Error(
+                f"sheet row {n} has an answer typed into the sheet; answers go only in the "
+                "answer file (python -m vlsft.d200 blank)"
+            )
         rows.append(Row(int(n), kind, tier, uid))
     if not rows:
         raise D200Error("the sheet has no rows")
@@ -90,8 +105,53 @@ def parse_sheet(text: str) -> list[Row]:
     return rows
 
 
+def run_summary(sheet: Path, rows: Sequence[Row], lowest_main_seed: int) -> dict[str, Any]:
+    """D-212 item 3: the sheet must come from the perturbation run beside it (its
+    ``pc_summary.json``), that run must be the type (i) comparator (A1 without its image) at the
+    lowest main seed, and the sheet must hold min(10, achieved) edits of every type."""
+    path = sheet.parent / SUMMARY
+    if not path.is_file():
+        raise D200Error(f"no {SUMMARY} beside the sheet ({path}); use the run's own sheet")
+    try:
+        summ = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise D200Error(f"can't read {path}: {e}") from e
+    if not summ.get("read_sheet"):
+        raise D200Error(f"{summ.get('run_id')}: its {SUMMARY} says no read sheet was written")
+    who = (summ.get("arm"), summ.get("input_condition"), summ.get("seed"))
+    if who != (*TYPE_I, lowest_main_seed):
+        raise D200Error(
+            f"{summ.get('run_id')} is {who}; D-212's read is A1 no_image at the lowest main seed "
+            f"{lowest_main_seed}"
+        )
+    achieved = summ.get("achieved") or {}
+    for t in READ_ORDER:
+        want = min(PER_TYPE, int(achieved.get(t, 0)))
+        got = sum(r.kind == t for r in rows)
+        if got != want:
+            raise D200Error(
+                f"{got} {t} rows in the sheet; the run achieved {achieved.get(t, 0)} {t} edits, "
+                f"so the read has {want}"
+            )
+    return {
+        "run_id": summ.get("run_id"),
+        "arm": summ.get("arm"),
+        "seed": summ.get("seed"),
+        "input_condition": summ.get("input_condition"),
+        "checkpoint": summ.get("checkpoint"),
+        "pc_summary_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
+
+
+def _read_sheet_text(sheet: Path) -> str:
+    try:
+        return sheet.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise D200Error(f"can't read the sheet {sheet}: {e}") from e
+
+
 def blank(sheet: Path, out: Path) -> int:
-    rows = parse_sheet(sheet.read_text(encoding="utf-8"))
+    rows = parse_sheet(_read_sheet_text(sheet))
     sha = sheet_sha256(sheet)
     with out.open("x", encoding="utf-8", newline="") as fh:
         w = csv.writer(fh, lineterminator="\n")
@@ -101,29 +161,47 @@ def blank(sheet: Path, out: Path) -> int:
     return len(rows)
 
 
-def check(sheet: Path, answers: Path) -> dict[str, Any]:
-    rows = parse_sheet(sheet.read_text(encoding="utf-8"))
+def read_answers(answers: Path) -> list[dict[str, str]]:
+    try:
+        # utf-8-sig: Excel's "CSV UTF-8" adds a byte-order mark
+        with answers.open(encoding="utf-8-sig", newline="") as fh:
+            reader = csv.DictReader(fh)
+            if reader.fieldnames != COLUMNS:
+                raise D200Error(f"answer file columns {reader.fieldnames} != {COLUMNS}")
+            got = []
+            for g in reader:
+                if None in g or any(v is None for v in g.values()):
+                    raise D200Error(
+                        f"answer file line {reader.line_num}: not exactly {len(COLUMNS)} fields "
+                        "(extra or missing cells; the file must hold no text)"
+                    )
+                got.append(g)
+    except (OSError, UnicodeDecodeError, csv.Error) as e:
+        raise D200Error(f"can't read the answer file {answers}: {e}") from e
+    return got
+
+
+def check(sheet: Path, answers: Path, *, lowest_main_seed: int) -> dict[str, Any]:
+    rows = parse_sheet(_read_sheet_text(sheet))
+    run = run_summary(sheet, rows, lowest_main_seed)
     sha = sheet_sha256(sheet)
-    with answers.open(encoding="utf-8", newline="") as fh:
-        reader = csv.DictReader(fh)
-        if reader.fieldnames != COLUMNS:
-            raise D200Error(f"answer file columns {reader.fieldnames} != {COLUMNS}")
-        got = list(reader)
+    got = read_answers(answers)
     if len(got) != len(rows):
         raise D200Error(f"answer file has {len(got)} rows; the sheet has {len(rows)}")
+    shas = {g["sheet_sha256"].strip() for g in got}
+    if shas != {sha}:
+        raise D200Error(
+            "the answer file was made for another sheet, or the sheet changed since (e.g. line "
+            f"endings on a copy): sheet SHA-256 {sha[:12]}, answer file "
+            f"{sorted(s[:12] for s in shas)}"
+        )
     by_type = {t: dict.fromkeys(ANSWERS, 0) for t in READ_ORDER if any(r.kind == t for r in rows)}
     for r, g in zip(rows, got, strict=True):
-        want = [str(r.row), r.kind, r.tier, r.uid, sha]
-        have = [
-            g["row"].strip(),
-            g["type"].strip().lower(),
-            g["tier"].strip(),
-            g["uid"].strip(),
-            g["sheet_sha256"].strip(),
-        ]
+        want = [str(r.row), r.kind, r.tier, r.uid]
+        have = [g["row"].strip(), g["type"].strip().lower(), g["tier"].strip(), g["uid"].strip()]
         if have != want:
             raise D200Error(f"answer row {r.row}: {have} does not match the sheet's {want}")
-        a = (g["answer"] or "").strip().lower()
+        a = g["answer"].strip().lower()
         if a not in ANSWERS:
             raise D200Error(
                 f"answer row {r.row} ({r.kind}, uid {r.uid}): {g['answer']!r} is not "
@@ -139,6 +217,7 @@ def check(sheet: Path, answers: Path) -> dict[str, Any]:
     n = len(rows)
     return {
         "decision": "D-200 (sample D-212 item 3)",
+        **run,
         "sheet_sha256": sha,
         "answers_sha256": hashlib.sha256(answers.read_bytes()).hexdigest(),
         "n": n,
@@ -167,18 +246,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             n = blank(a.sheet, a.out)
             print(f"D-200 answer file written: {a.out} ({n} rows; fill the answer column)")
             return 0
-        res = check(a.sheet, a.answers)
-    except (D200Error, FileExistsError, FileNotFoundError) as e:
+        from vlsft.train import load_cfg
+
+        res = check(a.sheet, a.answers, lowest_main_seed=min(load_cfg("A1").get("seeds.main")))
+        if a.out:
+            with a.out.open("x", encoding="utf-8") as fh:
+                fh.write(json.dumps(res, indent=2) + "\n")
+    except (D200Error, OSError) as e:
         print(f"D-200 CHECK STOPPED: {e}", file=sys.stderr, flush=True)
         return 1
     o = res["overall"]
     print(
-        f"D-200 read OK: {res['n']} edits; yes {o['yes']}, no {o['no']}, unclear {o['unclear']} "
-        f"(yes share {res['yes_share']:.2f}); per type {json.dumps(res['by_type'])}"
+        f"D-200 read OK: {res['run_id']}: {res['n']} edits; yes {o['yes']}, no {o['no']}, "
+        f"unclear {o['unclear']} (yes share {res['yes_share']:.2f}); per type "
+        f"{json.dumps(res['by_type'])}" + (f"; written to {a.out}" if a.out else "")
     )
-    if a.out:
-        with a.out.open("x", encoding="utf-8") as fh:
-            fh.write(json.dumps(res, indent=2) + "\n")
     return 0
 
 
