@@ -8,7 +8,9 @@
   only new keys, and writes only its new entries to its own file (fail-if-exists).
 - Fingerprint: each file starts with a header holding the hash of every setting that can change a
   cached value. A file with another fingerprint or key rule is refused (T-CACHE-7). Parse settings
-  are not in it: judge texts are re-parsed by every job under its own parse rule.
+  are not hashed directly, but ``judge_with_rerun`` stores 2 texts on a parse failure vs 1 on pass,
+  so changing ``parse_rule``/``none_pattern`` (or an optional metric's cached value) bumps
+  ``SCORING_CODE_VERSION`` (D-283) to keep ``I-C2`` lineages cleanly separated.
 """
 
 from __future__ import annotations

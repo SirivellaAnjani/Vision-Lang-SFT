@@ -174,7 +174,7 @@ def test_repo_configs_load_for_each_arm(arm: str) -> None:
 
 @pytest.mark.parametrize("arm", ["A1", "Bt"])
 def test_repo_config_main_stage_reads_only_decided_training_keys(arm) -> None:
-    # D-262: every key training reads is decided; scoring keys (P2) still refuse when read.
+    # D-262 & D-283: every key training and scoring read is decided; unused candidates still refuse.
     from vlsft.train import require_train_keys
 
     cfg = load_config(
@@ -185,7 +185,9 @@ def test_repo_config_main_stage_reads_only_decided_training_keys(arm) -> None:
     assert (cfg.get("train.per_device_batch"), cfg.get("train.grad_accum")) == (16, 1)
     assert cfg.get("sched.type") == "cosine" and cfg.get("train.epochs") == 5
     assert cfg.get("seeds.main") == [1000, 2000, 3000, 4000, 5000]
-    with pytest.raises(NotFinalError, match=r"scoring\.too_short\.as_missing"):
-        cfg.get("scoring.too_short.as_missing")
+    assert cfg.get("scoring.green.parse_rule") == "strict_template_v2"  # D-283
+    assert cfg.get("scoring.too_short.as_missing") is False  # D-283
+    with pytest.raises(NotFinalError, match=r"prompt\.image_only_user_text"):
+        cfg.get("prompt.image_only_user_text")
     with pytest.raises(MissingValueError):
         cfg.get("split_rule.power_grid.sd_case")

@@ -1,0 +1,1120 @@
+"""Main-run generation and scoring as one job (CLAUDE.md rule 12; track main-gen-score, 2026-11-30).
+
+Each pass is still its own job and run folder (rule 27): ``python -m vlsft.generate`` per pass,
+``score/score.py gen`` per generation run (in ``envs/score``, chained with ``--cache-from``), and
+for the V stage the frozen D-231 read ``python -m vlsft.d023_read --mode final``. This driver
+picks the checkpoints, runs the jobs on both GPUs, writes one report
+``analysis/main-mgen<stage>-<time>/main_gen_summary.txt`` + ``main_gen_result.json``, and pushes.
+
+1. **Models and checkpoints** (D-031, D-141 item 4): for each arm and each seed in ``seeds.main``,
+   the one finished phase-``main`` training run at the arm's decided LR and schedule (D-262), with
+   its F5 job; the checkpoint is the lowest teacher-forced V loss over the half-epoch checkpoints,
+   by P7's own reader (``vlsft.p7.build_runs``; ties -> the earlier checkpoint). D-055's
+   pre-registered merger-1e-4 run (``run_kind`` set) is never picked (D-055: "never used to choose
+   a model"). Every run must have all its half-epoch checkpoints, including the final one (e5,
+   D-238's pre-flight).
+2. **Stage V** (plan §13.2; D-231 item 2: "the final models' five seeds on V, both conditions,
+   before the test set opens"): A1 with its image and without (type (i)), plus D-073's
+   identical-settings rerun of A1's real-image pass on the same card (``--repeat 2``), for ε;
+   and Bt in its own condition, generated (not scored) for D-093's cap read in every arm.
+   If a pass in its arm's trained condition (A1 with image, Bt without; D-113) is above D-093's
+   cap-hit rate, scoring is held until each hit is inspected
+   (``--score-from <ID> --cap-inspected``), so the cap can still change before V is scored;
+   the read is recomputed from the passes on every run, and V is never scored while a gated
+   pass is missing (failed or not run).
+   All passes of a seed, both arms, run on one card (D-073: the rerun on its original's card;
+   no card difference inside a seed's type (i) or type (ii) pair). Seeds go to the card with the
+   fewest passes so far; with 5 seeds on 2 cards one card gets 3 seeds (about 1.5x the other's
+   work: about 20-30 min longer for V), the price of keeping each seed on one card.
+3. **Stage T** (T20 + T10, D-196): only with ``--f6-tag``, the hash of the user's F6 tag of the
+   analysis plan (plan §17: "F6, final tag, before any main-run test output"). A1 real and no
+   image, Bt in its own condition, at the pick and at the final checkpoint e5 (D-238, report-only;
+   not repeated when the pick is e5). The medoid, donor and N5 flip passes are separate jobs
+   whose code is not on ``main`` yet (listed in the report).
+4. **Cap-hit / empty counts** (D-093, D-240): read from each pass's ``gen_summary.json``.
+5. **Scoring** in ``envs/score`` at stage ``main`` (refuses until P2's scoring keys are decided,
+   D-262), one job per generation run, one after another on ONE card (the first of ``--gpus``;
+   M5 spec §3.5, ``scoring.parallel_cards`` false), each with ``--cache-from`` of every earlier
+   score job.
+6. **D-231 read** (V stage only): ``vlsft.d023_read --mode final`` on the ten A1 primary passes'
+   score runs (never the rerun).
+
+Every step runs under the stall watchdog (rule 36, ``vlsft.watchdog``); a stopped or failed step's
+run folders (announced through ``VLSFT_JOB_ANNOUNCE``) are marked ``failed``, never left
+``running``. The in-process model pick (it reads NFS) runs under a warn-only heartbeat. Pushing
+comes after STATUS and the report are final, warns only, and skips folders already in the results
+clone; a job stopped by a signal pushes nothing, and the next ``--score-from`` job pushes them.
+
+    python -m vlsft.main_gen --stage V --gpus 0 1
+    python -m vlsft.main_gen --stage V --gpus 0 1 --no-score          # before P2 has passed
+    python -m vlsft.main_gen --stage V --gpus 0 1 --score-from <that job's analysis ID>
+    python -m vlsft.main_gen --stage T --gpus 0 1 --f6-tag <40-hex hash> --v-from <V job ID>
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import re
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from vlsft import manifest, runs, watchdog
+from vlsft.p2 import _ignore_stop_signals, _restore_signals
+
+REPO = Path(__file__).resolve().parents[2]
+log = logging.getLogger("main_gen")
+SCORE_ENV = "/opt/dlproject/envs/score"  # D-173 (code/CLAUDE.md)
+ARMS = ("A1", "Bt")
+OWN_CONDITION = {"A1": "real", "Bt": "no_image"}
+STAGE_PASSES = {  # per arm: the (condition, repeat) passes of each stage
+    "V": {"A1": (("real", None), ("no_image", None), ("real", 2)), "Bt": (("no_image", None),)},
+    "T": {"A1": (("real", None), ("no_image", None)), "Bt": (("no_image", None),)},
+}
+STAGE_SLICES = {"V": ("V",), "T": ("T20", "T10")}
+NOT_BUILT_T = (
+    "medoid (D-149, D-185; track p8-guards)",
+    "donor opposite/same label + image_grid_thw (D-039, D-245, D-255; track final-analysis-code)",
+    "teacher-forced dlogP and probe features (D-255 §7.10-7.11; track final-analysis-code)",
+    "N5 flip (D-110, D-122; C-2)",
+)
+F6_RE = re.compile(r"^[0-9a-f]{40}$")
+# Every config key the score job reads (score/score.py, score/vlsft_score/; a drift test checks).
+# At stage main a non-final key refuses on read (D-262), so the driver checks them up front: a
+# chain must not generate for hours and then fail at its first scoring job.
+SCORE_KEYS = (
+    "scoring.cache.key",
+    "scoring.device",
+    "scoring.forms",
+    "scoring.green.batch_size",
+    "scoring.green.model_dir",
+    "scoring.green.near_cap_margin",
+    "scoring.green.none_pattern",
+    "scoring.green.num_gpus",
+    "scoring.green.parse_rule",
+    "scoring.green.revision",
+    "scoring.judge.rerun_on_parse_failure",
+    "scoring.judge.rerun_scope",
+    "scoring.metrics.nice_to_have",
+    "scoring.models.pins",
+    "scoring.models.scorers_dir",
+    "scoring.offline",
+    "scoring.parallel_cards",
+    "scoring.radeval.commit",
+    "scoring.radgraph.entity_f1",
+    "scoring.radgraph.relation_conditional_view",
+    "scoring.radgraph.relation_tuple",
+    "scoring.references.name",
+    "scoring.references.sha256",
+    "scoring.references.version",
+    "scoring.text.normalize_refs",
+    "scoring.too_short.as_missing",
+    "scoring.too_short.quantile",
+)
+
+
+class MainGenError(RuntimeError):
+    """A main-run model, pass or step is missing, ambiguous or failed."""
+
+
+def say(msg: str) -> None:
+    text = f"=== {time.strftime('%H:%M:%S')} {msg}"
+    print(text, flush=True)
+    log.info(msg)
+
+
+def check_score_keys(cfg: Any) -> None:
+    """Refuse before any job if a key the score job reads is not final at stage main."""
+    bad = [
+        f"{k} ({leaf.status})"
+        for k in SCORE_KEYS
+        if (leaf := cfg.leaf(k)) is not None and not leaf.is_final
+    ]
+    if bad:
+        raise SystemExit(
+            "STOP: scoring at stage main would refuse on these non-final keys (D-262): "
+            + ", ".join(bad)
+            + ". They are decided after P2. Nothing was run. Generate now with --no-score and "
+            "score later with --score-from <that job's analysis ID>."
+        )
+
+
+GEN_KEYS = (
+    "generation.max_new_tokens",
+    "generation.batch_size",
+    "generation.repetition_penalty",
+    "generation.autocast_bf16",
+)
+
+
+def check_gen_ready(cfg: Any, stage: str) -> None:
+    """Refuse before any job: generation keys final at stage main (D-262), and ``vlsft.generate``
+    takes ``--repeat`` when the stage has a D-073 rerun."""
+    bad = [
+        f"{k} ({leaf.status})"
+        for k in GEN_KEYS
+        if (leaf := cfg.leaf(k)) is not None and not leaf.is_final
+    ]
+    if bad:
+        raise SystemExit(
+            "STOP: generation at stage main would refuse on these non-final keys (D-262): "
+            + ", ".join(bad)
+            + ". Nothing was run."
+        )
+    reruns = any(rep for conds in STAGE_PASSES[stage].values() for _, rep in conds)
+    gen_src = (REPO / "src" / "vlsft" / "generate.py").read_text(encoding="utf-8")
+    if reruns and '"--repeat"' not in gen_src:
+        raise SystemExit(
+            "STOP: vlsft.generate has no --repeat option yet (D-073's rerun needs the -r2 run ID; "
+            "requested from track p8-guards). Nothing was run."
+        )
+
+
+class heartbeat:
+    """Rule 36 for an in-process step: a status line every ``status_s`` and a warning (warn only;
+    stopping its own process would leave no driver to record it) after ``warn_s`` with under one
+    CPU-second of progress in this process."""
+
+    def __init__(
+        self,
+        label: str,
+        *,
+        status_s: float = watchdog.STATUS_S,
+        warn_s: float = watchdog.WARN_S,
+        poll_s: float = watchdog.POLL_S,
+        say_: Callable[[str], None] | None = None,
+    ) -> None:
+        self.label, self.status_s, self.warn_s, self.poll_s = label, status_s, warn_s, poll_s
+        self.say = say_ or say
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        start = last_status = last_change = time.monotonic()
+        last_cpu, warned = time.process_time(), False
+        while not self._stop.wait(self.poll_s):
+            now, cpu = time.monotonic(), time.process_time()
+            if cpu >= last_cpu + watchdog.MIN_PROGRESS_S:
+                last_cpu, last_change, warned = cpu, now, False
+            if now - last_status >= self.status_s:
+                last_status = now
+                self.say(f"[{self.label}] still running: {(now - start) / 60:.0f} min")
+            if now - last_change >= self.warn_s and not warned:
+                warned = True
+                self.say(
+                    f"STALL WARNING [{self.label}]: no CPU progress for "
+                    f"{self.warn_s / 60:.0f} min (an NFS read may hang; warn only)"
+                )
+
+    def __enter__(self) -> heartbeat:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._stop.set()
+        self._thread.join(timeout=5)
+
+
+def _pass_key(x: Any) -> tuple[str, int, str, str, int | None, str]:
+    if isinstance(x, Mapping):
+        return (
+            str(x["arm"]),
+            int(x["seed"]),
+            str(x["slice"]),
+            str(x["condition"]),
+            x.get("repeat"),
+            str(x["view"]),
+        )
+    return (x.arm, x.seed, x.slice, x.condition, x.repeat, x.view)
+
+
+def missing_passes(
+    models: Sequence[Mapping[str, Any]],
+    gens: Sequence[Mapping[str, Any]],
+    stage: str,
+) -> list[str]:
+    """Planned passes of ``stage`` with no finished (``result == 'done'``) pass in ``gens``
+    (re-check 2 M-1)."""
+    done = {_pass_key(g) for g in gens if g.get("result") == "done" and g.get("gen_run")}
+    return [p.label for p in plan_passes(models, stage) if _pass_key(p) not in done]
+
+
+def gated_unread(
+    models: Sequence[Mapping[str, Any]], gens: Sequence[Mapping[str, Any]]
+) -> list[str]:
+    """D-093's read needs every gated V pass (each arm's trained condition): the planned ones
+    with no finished pass (failed, stopped or never run), as labels (re-check C-1)."""
+    done = {_pass_key(g) for g in gens if g.get("result") == "done" and g.get("n")}
+    return [
+        p.label
+        for p in plan_passes(models, "V")
+        if p.slice == "V" and p.condition == OWN_CONDITION[p.arm] and _pass_key(p) not in done
+    ]
+
+
+def check_v_stage(root: Path, v_id: str, *, cap_inspected: bool) -> None:
+    """Stage T needs a finished V stage: scored, D-231 read done, D-093's cap read clean (or its
+    hits inspected) (rule 15 check M-4; tightened re-check 2 m-1)."""
+    folder = root / "analysis" / v_id
+    rec = json.loads((folder / "main_gen_result.json").read_text("utf-8"))
+    if rec.get("stage") != "V" or runs.read_status(folder) != runs.DONE:
+        raise MainGenError(
+            f"--v-from {v_id}: not a finished stage-V job ({runs.read_status(folder)})"
+        )
+    models = rec.get("models", [])
+    gens = rec.get("gens", [])
+    planned = plan_passes(models, "V")
+    missing = missing_passes(models, gens, "V")
+    problems = []
+    if not models or not planned or missing:
+        problems.append(f"{len(planned) - len(missing)} of {len(planned)} planned V passes done")
+    a1_gen_ids = {
+        g["gen_run"]
+        for g in gens
+        if g.get("result") == "done" and g.get("arm") == "A1" and g.get("gen_run")
+    }
+    done_score_gen_ids = {
+        x["gen_run"]
+        for x in rec.get("scores", [])
+        if x.get("result") == "done" and x.get("gen_run")
+    }
+    if (
+        not rec.get("scores")
+        or any(x.get("result") != "done" for x in rec["scores"])
+        or not a1_gen_ids
+        or not a1_gen_ids <= done_score_gen_ids
+    ):
+        problems.append("V passes not (all) scored")
+    if not rec.get("d023_run"):
+        problems.append("no D-231 read")
+    unread = gated_unread(models, gens)
+    if unread:
+        problems.append(f"D-093 cap read lacks {len(unread)} gated V pass(es)")
+    if "cap_read" not in rec:
+        problems.append("no D-093 cap read")
+    if problems:  # re-check M-1: a --no-score or partial V job is not a finished V stage
+        raise MainGenError(f"--v-from {v_id}: not a finished V stage: {'; '.join(problems)}")
+    rate = float(rec.get("cap_rate", 0.01))
+    held = list(
+        dict.fromkeys(
+            [
+                *[c["gen_run"] for c in rec["cap_read"] if c.get("inspect")],
+                *[c["gen_run"] for c in cap_read(gens, rate) if c["inspect"]],
+            ]
+        )
+    )
+    if held and not cap_inspected:
+        raise MainGenError(
+            f"--v-from {v_id}: D-093 cap read above the rate on {held}; inspect each hit, "
+            "then pass --cap-inspected"
+        )
+
+
+# ----- 1. models and checkpoints -----
+
+
+def sensitivity_runs(
+    runs_dir: Path, *, arm: str, seed: int, phase: str, merger_lr: float | None
+) -> list[str]:
+    """Training runs of this arm/seed/phase with a ``run_kind`` (D-055's run) or a merger LR other
+    than the arm's decided one: never picked (D-055: "never used to choose a model")."""
+    out = []
+    for meta_path in sorted(runs_dir.glob("*/train_meta.json")):
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if (meta.get("arm"), int(meta.get("seed", -1)), meta.get("phase")) != (arm, seed, phase):
+            continue
+        other_merger = (
+            merger_lr is not None
+            and meta.get("merger_lr") is not None
+            and float(meta["merger_lr"]) != merger_lr
+        )
+        if meta.get("run_kind") or other_merger:
+            out.append(meta_path.parent.name)
+    return out
+
+
+def expected_checkpoints(meta: Mapping[str, Any]) -> list[str]:
+    save, last = int(meta["save_steps"]), int(meta["max_steps"])
+    if save <= 0 or last % save:
+        raise MainGenError(f"{meta.get('run_id')}: max_steps {last} is not a multiple of {save}")
+    return [f"checkpoint-{s}" for s in range(save, last + 1, save)]
+
+
+def pick_models(
+    cfgs: Mapping[str, Any], root: Path, *, phase: str = "main"
+) -> list[dict[str, Any]]:
+    """One model per arm and seed: its training run, F5 run, picked and final checkpoints."""
+    from vlsft import model as M
+    from vlsft.p7 import build_runs, find_runs, flag_settings, groups_of
+    from vlsft.p8 import checkpoint_name
+
+    runs_dir = root / "runs"
+    out = []
+    for arm in ARMS:
+        cfg = cfgs[arm]
+        lr, sched = float(cfg.get("optim.lr")), cfg.get("sched.type")
+        merger_lr = float(cfg.get("merger.lr")) if arm == "A1" else None
+        v_uids = [u for u, (s, _) in groups_of(M.frozen_split(cfg, root)).items() if s == "V"]
+        for seed in cfg.get("seeds.main"):
+            seed = int(seed)
+            skip = sensitivity_runs(runs_dir, arm=arm, seed=seed, phase=phase, merger_lr=merger_lr)
+            pairs, skipped = find_runs(
+                runs_dir, arm=arm, sched=sched, seed=seed, phase=phase, exclude=skip
+            )
+            hit = [p for p in pairs if float(p.lr) == lr]
+            if len(hit) != 1 or len(pairs) != 1:
+                raise MainGenError(
+                    f"{arm} s{seed}: {len(hit)} finished {phase} run(s) at LR {lr:g} {sched} "
+                    f"(all LRs: {[p.lr for p in pairs]}; skipped: {skipped}); need exactly one"
+                )
+            p = hit[0]
+            saved = json.loads((p.train / "train_summary.json").read_text("utf-8"))["checkpoints"]
+            want = expected_checkpoints(p.meta)
+            if sorted(saved) != sorted(want):
+                raise MainGenError(f"{p.train.name}: checkpoints {sorted(saved)} != {want}")
+            missing = [c for c in want if not (p.train / "checkpoints" / c).is_dir()]
+            if missing:
+                raise MainGenError(f"{p.train.name}: checkpoint folders missing: {missing}")
+            _, _, table, _ = build_runs([p], v_uids, flag_settings(cfg))
+            row = table[0]
+            if row["best_epoch"] is None:
+                raise MainGenError(f"{p.train.name}: no finite V loss at any checkpoint")
+            pick = checkpoint_name(row["best_epoch"], int(p.meta["steps_per_epoch"]), saved)
+            out.append(
+                {
+                    "arm": arm,
+                    "seed": seed,
+                    "train_run": p.train.name,
+                    "nll_run": p.nll.name,
+                    "best_epoch": row["best_epoch"],
+                    "best_loss": row["best_loss"],
+                    "checkpoint": pick,
+                    "final_checkpoint": want[-1],
+                    "excluded_sensitivity_runs": skip,
+                }
+            )
+    return out
+
+
+# ----- 2-3. the passes -----
+
+
+@dataclass(frozen=True)
+class Pass:
+    arm: str
+    seed: int
+    train_run: str
+    checkpoint: str
+    slice: str
+    condition: str
+    repeat: int | None
+    view: str  # "pick" or "e5" (D-238)
+
+    @property
+    def label(self) -> str:
+        r = f" r{self.repeat}" if self.repeat else ""
+        where = f"{self.slice} {self.condition}{r} {self.view} {self.checkpoint}"
+        return f"{self.arm} s{self.seed} {where}"
+
+
+def plan_passes(models: Sequence[Mapping[str, Any]], stage: str) -> list[Pass]:
+    """Every pass of the stage, in a fixed order (seed, slice, view, condition)."""
+    out = []
+    for m in sorted(models, key=lambda m: (m["seed"], ARMS.index(m["arm"]))):
+        conds = STAGE_PASSES[stage].get(m["arm"], ())
+        views = [("pick", m["checkpoint"])]
+        if stage == "T" and m["final_checkpoint"] != m["checkpoint"]:
+            views.append(("e5", m["final_checkpoint"]))  # D-238; not repeated when pick = e5
+        for slice_ in STAGE_SLICES[stage]:
+            for view, ckpt in views:
+                for cond, rep in conds:
+                    out.append(
+                        Pass(m["arm"], m["seed"], m["train_run"], ckpt, slice_, cond, rep, view)
+                    )
+    return out
+
+
+def lanes(passes: Sequence[Pass], gpus: Sequence[str]) -> dict[str, list[Pass]]:
+    """One group per seed, both arms, all on one card (D-073: the rerun on its original's card;
+    no card difference inside a seed's type (i) or type (ii) pair, re-check M-3). Seeds go, in
+    ascending order, to the card with the fewest passes so far (ties: the first card); each card
+    runs its seeds in order."""
+    groups: dict[int, list[Pass]] = {}
+    for p in passes:
+        groups.setdefault(p.seed, []).append(p)
+    load = dict.fromkeys(gpus, 0)
+    out: dict[str, list[Pass]] = {g: [] for g in gpus}
+    for seed in sorted(groups):
+        g = min(gpus, key=lambda x: (load[x], gpus.index(x)))
+        out[g].extend(groups[seed])
+        load[g] += len(groups[seed])
+    return {g: ps for g, ps in out.items() if ps}
+
+
+def gen_cmd(p: Pass, root: Path) -> list[str]:
+    cmd = [sys.executable, "-m", "vlsft.generate", "--train-run", str(root / "runs" / p.train_run)]
+    cmd += ["--checkpoint", p.checkpoint, "--slice", p.slice, "--condition", p.condition]
+    return cmd + (["--repeat", str(p.repeat)] if p.repeat else [])
+
+
+def score_cmd(gen_id: str, cache_from: Sequence[str], out_file: Path, gpu: str) -> list[str]:
+    """One scoring job at stage main (no ``--pilot``); score.py sets CUDA from ``--device``."""
+    from vlsft.p2 import UV_SCORE
+
+    cmd = [*UV_SCORE, "python", str(REPO / "score" / "score.py"), "--stage", "main"]
+    cmd += ["--device", f"cuda:{gpu}", "--out-file", str(out_file), "gen", "--runs", gen_id]
+    return cmd + (["--cache-from", *cache_from] if cache_from else [])
+
+
+# ----- running one watched step -----
+
+STOPPED: list[str] = []  # run folders this driver marked failed
+_STOP_LOCK = threading.Lock()
+ABORT = threading.Event()  # set when the driver is stopped: every lane stops its running step
+
+
+class Aborted(RuntimeError):
+    """The driver was stopped (signal or another lane's stall) while this step ran."""
+
+
+def _probe(pid: int) -> float | None:
+    """The watchdog's CPU probe, which also stops the step when the driver aborts (it runs in
+    ``run_watched``'s loop, whose exception path stops the step's process group)."""
+    if ABORT.is_set():
+        raise Aborted("the driver is stopping")
+    return watchdog.tree_cpu_seconds(pid)
+
+
+def mark_announced(announce: Path, reason: str) -> list[str]:
+    """Mark every folder a stopped step announced as failed, if it still says ``running``."""
+    text = announce.read_text(encoding="utf-8") if announce.is_file() else ""
+    marked = []
+    for line in dict.fromkeys(x.strip() for x in text.splitlines() if x.strip()):
+        folder = Path(line)
+        if (folder / runs.STATUS_FILE).is_file() and runs.read_status(folder) == runs.RUNNING:
+            status = f"failed: {reason}".splitlines()[0][:300]
+            runs.set_status(folder, status)
+            marked.append(folder.name)
+    with _STOP_LOCK:
+        STOPPED.extend(marked)
+    for name in marked:
+        try:
+            say(f"marked {name} failed ({reason})")
+        except OSError:  # a closed terminal
+            pass
+    return marked
+
+
+def run_step(
+    cmd: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    log_file: Path,
+    label: str,
+    watched: Callable[..., tuple[int, float]] = watchdog.run_watched,
+    poll_s: float = watchdog.POLL_S,
+) -> tuple[Path | None, float]:
+    """Run one job watched (rule 36); return the folder it wrote to ``--out-file`` (None on
+    failure) and its seconds. A failed, stalled or interrupted job's folder never stays running."""
+    fd, out = tempfile.mkstemp(prefix="mgen-out-", suffix=".txt")
+    os.close(fd)
+    fd, ann = tempfile.mkstemp(prefix="mgen-ann-", suffix=".txt")
+    os.close(fd)
+    cmd = list(cmd)
+    if "--out-file" not in cmd:
+        cmd += ["--out-file", out]
+    else:
+        cmd[cmd.index("--out-file") + 1] = out
+    try:
+        rc, secs = watched(
+            cmd,
+            env={**env, runs.ANNOUNCE_ENV: ann},
+            log_file=log_file,
+            cwd=REPO,
+            label=label,
+            say=say,
+            cpu_probe=_probe,
+            poll_s=poll_s,
+        )
+        text = Path(out).read_text("utf-8").strip()
+        if rc or not text:
+            mark_announced(Path(ann), f"exit {rc}; the step ended without marking its folder")
+            return None, secs
+        return Path(text), secs
+    except watchdog.StallError:
+        mark_announced(Path(ann), "stalled; stopped by the main_gen watchdog (CLAUDE.md rule 36)")
+        raise
+    except BaseException as exc:  # Ctrl-C, SIGHUP/SIGTERM: run_watched stopped the step
+        mark_announced(Path(ann), f"stopped: {type(exc).__name__} in the main_gen driver")
+        raise
+    finally:
+        Path(out).unlink(missing_ok=True)
+        Path(ann).unlink(missing_ok=True)
+
+
+def run_lanes(
+    work: Mapping[str, Sequence[Any]],
+    one: Callable[[str, Any], dict[str, Any]],
+    sink: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Each card's items in order, the cards in parallel; one item's failure doesn't stop its lane
+    (it is recorded); a stall or interrupt stops everything. Every finished item is appended to
+    ``sink`` at once, so a stop keeps them for the report and the push (review M-2)."""
+    sink = [] if sink is None else sink
+    errors: list[BaseException] = []
+    lock = threading.Lock()
+
+    def lane(gpu: str) -> None:
+        for item in work[gpu]:
+            if errors or ABORT.is_set():
+                return
+            try:
+                r = one(gpu, item)
+            except BaseException as e:  # re-raised in the main thread
+                errors.append(e)
+                return
+            with lock:
+                sink.append(r)
+
+    threads = [threading.Thread(target=lane, args=(g,), daemon=True) for g in work]
+    for t in threads:
+        t.start()
+    try:
+        for t in threads:
+            while t.is_alive():
+                t.join(timeout=1.0)
+                if errors:
+                    ABORT.set()  # a stall in one lane stops the other lane's step too
+    except BaseException:  # Ctrl-C / SIGHUP / SIGTERM in the main thread
+        ABORT.set()
+        old = _ignore_stop_signals()  # a second signal must not cut the abort short (M-3)
+        try:
+            for t in threads:  # each lane's step is stopped at its next poll; folders marked
+                t.join(timeout=watchdog.POLL_S + watchdog.KILL_WAIT_S + 30)
+        finally:
+            _restore_signals(old)
+        raise
+    if errors:
+        ABORT.set()  # also when the other lanes had ended before the error was seen
+        raise errors[0]
+    return sink
+
+
+# ----- the job -----
+
+
+def gen_env(gpu: str) -> dict[str, str]:
+    return {**os.environ, "CUDA_VISIBLE_DEVICES": gpu, "PYTHONDONTWRITEBYTECODE": "1"}
+
+
+def generate_all(
+    passes: Sequence[Pass],
+    root: Path,
+    gpus: Sequence[str],
+    logs: Path,
+    sink: list[dict[str, Any]] | None = None,
+) -> list[dict]:
+    def one(gpu: str, p: Pass) -> dict[str, Any]:
+        say(f"gen {p.label} on cuda:{gpu}")
+        folder, secs = run_step(
+            gen_cmd(p, root), env=gen_env(gpu), log_file=logs / f"gen-cuda{gpu}.log", label=p.label
+        )
+        rec: dict[str, Any] = {**asdict(p), "gpu": gpu, "seconds": round(secs)}
+        if folder is None:
+            rec["gen_run"], rec["result"] = None, "failed (see the lane log)"
+            say(f"gen FAILED: {p.label}")
+            return rec
+        rec["gen_run"] = folder.name
+        summ = json.loads((folder / "gen_summary.json").read_text("utf-8"))
+        rec.update({k: summ.get(k) for k in ("n", "cap_hits", "empty")})
+        rec["result"] = "done"
+        say(f"gen done: {p.label}: {folder.name}, n {rec['n']}, cap {rec['cap_hits']}")
+        return rec
+
+    return run_lanes(lanes(passes, gpus), one, sink)
+
+
+def score_all(
+    gen_ids: Sequence[str],
+    root: Path,
+    gpus: Sequence[str],
+    logs: Path,
+    work_dir: Path,
+    sink: list[dict[str, Any]] | None = None,
+    cache_from: Sequence[str] = (),
+) -> list[dict]:
+    """One scoring job per generation run, one after another on ONE card (the first of
+    ``gpus``), each reading the pair caches of every earlier score job (M5 spec §3.5;
+    ``scoring.parallel_cards`` is false until §3.9's cross-card pass, review C-1): identical
+    texts get one judge answer, and no two jobs share a run-ID second (review M-1)."""
+    from vlsft.p2 import prepare_scorers, score_env
+
+    scorers = prepare_scorers(root, logs / "scorers_copy.log", work_dir)
+    done: list[str] = list(cache_from)
+    lock = threading.Lock()
+    per_gpu = {gpus[0]: list(gen_ids)}
+
+    def one(gpu: str, gid: str) -> dict[str, Any]:
+        with lock:
+            cache = list(done)
+        folder, secs = run_step(
+            score_cmd(gid, cache, Path("PLACEHOLDER"), gpu),
+            env=score_env(root, gpu, scorers),
+            log_file=logs / f"score-cuda{gpu}.log",
+            label=f"score {gid}",
+        )
+        rec = {"gen_run": gid, "gpu": gpu, "seconds": round(secs), "cache_from": len(cache)}
+        if folder is None:
+            rec["score_run"], rec["result"] = None, "failed (see the lane log)"
+            say(f"score FAILED: {gid}")
+            return rec
+        with lock:
+            done.append(folder.name)
+        rec["score_run"], rec["result"] = folder.name, "done"
+        say(f"scored {gid}: {folder.name} ({secs:.0f} s)")
+        return rec
+
+    return run_lanes({g: ids for g, ids in per_gpu.items() if ids}, one, sink)
+
+
+def d023_ids(gens: Sequence[Mapping[str, Any]], scores: Sequence[Mapping[str, Any]]) -> list[str]:
+    """The ten A1 V primary passes' score runs (real and no image, no rerun) for D-231's read."""
+    by_gen = {s["gen_run"]: s.get("score_run") for s in scores}
+    ids = [
+        by_gen.get(g["gen_run"])
+        for g in gens
+        if g["arm"] == "A1" and g["slice"] == "V" and g["view"] == "pick" and not g["repeat"]
+    ]
+    if not ids or any(i is None for i in ids):
+        raise MainGenError(
+            "D-231 read skipped: not every A1 V primary pass was generated and scored"
+        )
+    return ids
+
+
+def cap_read(gens: Sequence[Mapping[str, Any]], cap_rate: float) -> list[dict[str, Any]]:
+    """D-093: more than ``cap_rate`` of a pass's outputs at the cap -> inspect each hit first.
+    Gated (``inspect``) only in each arm's own trained condition and on V (D-113: "the other
+    condition's values are reported, not gated"); an image-withheld pass's cap hits are counted
+    as malformed (D-240) and reported (``above_rate``), never a reason to hold or raise the cap;
+    a test pass never triggers a raise (plan §17 F6)."""
+    out = []
+    for g in gens:
+        if g.get("n"):
+            above = g["cap_hits"] / g["n"] > cap_rate
+            gated = g["slice"] == "V" and g["condition"] == OWN_CONDITION[g["arm"]]
+            out.append(
+                {
+                    "gen_run": g["gen_run"],
+                    "arm": g["arm"],
+                    "condition": g["condition"],
+                    "cap_hits": g["cap_hits"],
+                    "n": g["n"],
+                    "empty": g["empty"],
+                    "above_rate": above,
+                    "gated": gated,
+                    "inspect": above and gated,
+                }
+            )
+    return out
+
+
+def made_by(rec: Mapping[str, Any]) -> list[str]:
+    """Generation, score, D-231 and carried --score-from analysis folders of this job's record
+    (one stopped by a signal pushed nothing, re-check M-2 / re-check 2 m-2). ``unpushed`` drops
+    the ones already in the results clone; training and F5 runs are never listed."""
+    out = [g["gen_run"] for g in rec.get("gens", []) if g.get("gen_run")]
+    out += [x["score_run"] for x in rec.get("scores", []) if x.get("score_run")]
+    if rec.get("d023_run"):
+        out.append(rec["d023_run"])
+    if rec.get("score_from"):
+        out.append(rec["score_from"])
+    return list(dict.fromkeys(out))
+
+
+def unpushed(root: Path, ids: Sequence[str]) -> list[str]:
+    """IDs not yet in the results clone (``push_results.sh`` refuses an ID already pushed)."""
+    res = root / "results"
+    return [
+        i for i in ids if not (res / "runs" / i).is_dir() and not (res / "analysis" / i).is_dir()
+    ]
+
+
+def sources_of(rec: Mapping[str, Any]) -> list[str]:
+    """Every run and analysis this job read or made (SOURCES, R4)."""
+    out = [x for m in rec.get("models", []) for x in (m["train_run"], m["nll_run"])]
+    out += [x for x in (rec.get("v_from"), rec.get("score_from"), rec.get("d023_run")) if x]
+    out += [g["gen_run"] for g in rec.get("gens", []) if g.get("gen_run")]
+    out += [x["score_run"] for x in rec.get("scores", []) if x.get("score_run")]
+    return out
+
+
+def load_earlier(root: Path, prev_id: str, stage: str, this_id: str) -> dict[str, Any]:
+    """An earlier job of the same stage whose passes this job scores. Refused if another job
+    already scores from it (one owner per pass; chain from the latest job instead)."""
+    prev = json.loads((root / "analysis" / prev_id / "main_gen_result.json").read_text("utf-8"))
+    if prev.get("stage") != stage:
+        raise MainGenError(f"--score-from {prev_id}: stage {prev.get('stage')}, not {stage}")
+    if "scores" in prev and runs.read_status(root / "analysis" / prev_id) == runs.DONE:
+        raise MainGenError(f"--score-from {prev_id}: that job finished its scoring; nothing left")
+    for other in sorted((root / "analysis").glob("main-mgen*/main_gen_result.json")):
+        if other.parent.name in (this_id, prev_id):
+            continue
+        try:
+            o = json.loads(other.read_text("utf-8"))
+        except (OSError, ValueError):
+            continue
+        if o.get("score_from") == prev_id and o.get("scores"):  # it scored some of them
+            raise MainGenError(
+                f"--score-from {prev_id}: {other.parent.name} already scores from it; "
+                f"use --score-from {other.parent.name}"
+            )
+    return prev
+
+
+def report(rec: Mapping[str, Any]) -> str:
+    lines = [f"# Main-run generation and scoring, stage {rec['stage']}", ""]
+    if rec.get("f6_tag"):
+        lines.append(f"- F6 tag of the analysis plan: `{rec['f6_tag']}`")
+    lines.append(f"- code: `{rec.get('code', '?')}`")
+    if rec.get("models"):
+        lines += [
+            "",
+            "## Models (D-031 pick; D-238 final)",
+            "| arm | seed | training run | pick | best epoch | final |",
+            "|---|---|---|---|---|---|",
+        ]
+        for m in rec["models"]:
+            lines.append(
+                f"| {m['arm']} | {m['seed']} | `{m['train_run']}` | {m['checkpoint']} | "
+                f"{m['best_epoch']:g} | {m['final_checkpoint']} |"
+            )
+    if rec.get("gens"):
+        lines += [
+            "",
+            "## Generation passes",
+            "| pass | run | n | cap hits | empty | result |",
+            "|---|---|---|---|---|---|",
+        ]
+        for g in rec["gens"]:
+            r = f" r{g['repeat']}" if g["repeat"] else ""
+            lines.append(
+                f"| {g['arm']} s{g['seed']} {g['slice']} {g['condition']}{r} {g['view']} | "
+                f"`{g['gen_run']}` | {g.get('n')} | {g.get('cap_hits')} | {g.get('empty')} | "
+                f"{g['result']} |"
+            )
+    if rec.get("cap_read"):
+        hits = [c for c in rec["cap_read"] if c["inspect"]]
+        other = [c for c in rec["cap_read"] if c["above_rate"] and not c["inspect"]]
+        unread_note = (
+            f" (INCOMPLETE: {len(rec['cap_unread'])} gated pass(es) missing)"
+            if rec.get("cap_unread")
+            else ""
+        )
+        lines += [
+            "",
+            f"**D-093 cap-hit read (> {rec['cap_rate']:g} of a V pass in its arm's trained "
+            "condition at max_new_tokens -> inspect each hit before any score):** "
+            + (
+                ", ".join(f"`{c['gen_run']}` {c['cap_hits']}/{c['n']}" for c in hits)
+                or "no gated pass above"
+            )
+            + unread_note,
+            "",
+            "Above the rate, reported only (image-withheld or test passes; counted malformed, "
+            "D-240; never a reason to change the cap): "
+            + (", ".join(f"`{c['gen_run']}` {c['cap_hits']}/{c['n']}" for c in other) or "none"),
+        ]
+    if rec.get("scores"):
+        lines += ["", "## Score runs", "| gen run | score run | result |", "|---|---|---|"]
+        for s in rec["scores"]:
+            lines.append(f"| `{s['gen_run']}` | `{s['score_run']}` | {s['result']} |")
+    for k, title in (("score_note", "Scoring"), ("d023", "D-231 read")):
+        if k in rec:
+            lines += ["", f"**{title}:** {rec[k]}"]
+    if rec.get("stage") == "T":
+        lines += [
+            "",
+            "**Not run here (code not on main yet; separate jobs):** " + "; ".join(NOT_BUILT_T),
+        ]
+    if rec.get("stopped_folders"):
+        lines += ["", f"Run folders marked failed: {', '.join(rec['stopped_folders'])}"]
+    if rec.get("error"):
+        lines += [
+            "",
+            f"**STOPPED:** {rec['error']}",
+            "Finished passes are kept and pushed; a finished job is never re-run (rule 27). "
+            "Unscored passes of a --no-score job: `python -m vlsft.main_gen --stage <S> "
+            "--gpus 0 1 --score-from <its analysis ID>`.",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> int:
+    cfg = cfgs["A1"]
+    code_pin = runs.pin_code(REPO)  # every job of this chain runs the same commit
+    STOPPED.clear()
+    ABORT.clear()
+    aid = runs.build_analysis_id(phase="main", what=f"mgen{a.stage.lower()}")
+    rec: dict[str, Any] = {"stage": a.stage, "gpus": list(a.gpus), "code": code_pin}
+    if a.f6_tag:
+        rec["f6_tag"] = a.f6_tag
+    folder = runs.create_job_folder(root / "analysis", aid)
+    handler: logging.Handler | None = None
+    code = 1
+    try:
+        handler = manifest.setup_job_logging(folder)
+        manifest.write_manifest(
+            folder,
+            cfg,
+            run_id=aid,
+            repo=REPO,
+            run_seed=None,
+            inputs_sha256={},
+            determinism="driver only",
+        )
+        logs = folder  # lane logs sit in the folder (log names end .log; never pushed)
+        if a.v_from:  # stage T: the V stage must be finished first (rule 15 check M-4)
+            rec["v_from"] = a.v_from
+            check_v_stage(root, a.v_from, cap_inspected=a.cap_inspected)
+        earlier_scores: list[dict[str, Any]] = []
+        if a.score_from:  # score (or finish scoring) an earlier job's passes (review M-4)
+            with heartbeat("load earlier job (NFS reads)"):
+                prev = load_earlier(root, a.score_from, a.stage, aid)
+            rec["score_from"] = a.score_from
+            rec["models"], rec["gens"] = prev.get("models", []), prev.get("gens", [])
+            for k in ("f6_tag", "v_from"):
+                if k in prev:
+                    rec[k] = prev[k]
+            earlier_scores = [x for x in prev.get("scores", []) if x.get("result") == "done"]
+            rec["carried_scores"] = [x["score_run"] for x in earlier_scores]
+        else:
+            with heartbeat("model pick (NFS reads)"):
+                rec["models"] = pick_models(cfgs, root)
+            passes = plan_passes(rec["models"], a.stage)
+            say(f"{len(passes)} passes on cards {list(a.gpus)}")
+            rec["gens"] = []  # filled as passes finish, so a stop keeps them (review M-2)
+            generate_all(passes, root, a.gpus, logs, rec["gens"])
+        planned = plan_passes(rec["models"], a.stage)
+        if not rec["models"] or not planned:
+            raise MainGenError(
+                f"stage {a.stage}: no models or planned passes in record (nothing to score)"
+            )
+        # D-093's read, recomputed from the passes on every run (re-check C-1): never copied
+        rec["cap_rate"] = float(cfg.get("p9_gates.cap_hit_rate"))
+        rec["cap_read"] = cap_read(rec["gens"], rec["cap_rate"])
+        unread = gated_unread(rec["models"], rec["gens"]) if a.stage == "V" else []
+        rec["cap_unread"] = unread
+        missing = missing_passes(rec["models"], rec["gens"], a.stage)
+        rec["missing_gens"] = missing
+        failed = [g for g in rec["gens"] if g["result"] != "done"]
+        # Stage V scores A1's passes only (D-231's read, D-073's rerun); Bt's V pass is made for
+        # D-093's cap read in every arm before test (rule 15 check M-4); no decision reads Bt
+        # V scores.
+        already = {x["gen_run"] for x in earlier_scores}
+        to_score = [
+            g["gen_run"]
+            for g in rec["gens"]
+            if g["gen_run"] and (a.stage == "T" or g["arm"] == "A1") and g["gen_run"] not in already
+        ]
+        held = [c for c in rec.get("cap_read", []) if c["inspect"]]
+        if held:
+            rec["cap_inspected"] = bool(a.cap_inspected)
+        if a.no_score:
+            rec["score_note"] = f"not run (--no-score); score these passes with --score-from {aid}"
+        elif unread:  # D-093 can't be read on a gated pass that doesn't exist (re-check C-1)
+            rec["score_note"] = (
+                f"HELD: D-093's cap read lacks {len(unread)} gated V pass(es): "
+                + "; ".join(unread)
+                + ". Re-generate them (a new stage-V job) before any V score."
+            )
+            raise MainGenError(
+                "D-093 cap read incomplete (a gated V pass is missing): scoring held"
+            )
+        elif held and not a.cap_inspected:  # D-093 before any V score (plan P-4)
+            rec["score_note"] = (
+                f"HELD by D-093: {len(held)} pass(es) above {rec['cap_rate']:g} at the cap. "
+                "Inspect each hit before any score; then score with "
+                f"--score-from {aid} --cap-inspected (or change the cap and re-generate)"
+            )
+            raise MainGenError("D-093 cap-hit read above the rate: scoring held")
+        elif a.score_from and missing:  # re-check 2 M-1: --score-from must cover plan_passes
+            shown = "; ".join(missing[:5]) + (" ..." if len(missing) > 5 else "")
+            rec["score_note"] = (
+                f"HELD: --score-from {a.score_from} lacks {len(missing)} of {len(planned)} "
+                f"planned stage-{a.stage} pass(es): {shown}. Re-generate before scoring."
+            )
+            raise MainGenError(
+                f"--score-from {a.score_from}: {len(missing)} of {len(planned)} planned "
+                f"stage-{a.stage} pass(es) missing; scoring held"
+            )
+        else:
+            work = folder / "work"
+            work.mkdir()
+            rec["scores"] = list(earlier_scores)  # carried over; new ones appended as they end
+            score_all(
+                to_score,
+                root,
+                a.gpus,
+                logs,
+                work,
+                rec["scores"],
+                cache_from=[x["score_run"] for x in earlier_scores],
+            )
+            failed += [x for x in rec["scores"] if x["result"] != "done"]
+            if a.stage == "V" and rec["gens"]:
+                try:
+                    ids = d023_ids(rec["gens"], rec["scores"])
+                    d023, _ = run_step(
+                        [
+                            sys.executable,
+                            "-m",
+                            "vlsft.d023_read",
+                            "--mode",
+                            "final",
+                            "--score",
+                            *ids,
+                        ],
+                        env=gen_env(a.gpus[0]),
+                        log_file=logs / "d023.log",
+                        label="D-231 read",
+                    )
+                    rec["d023_run"] = d023.name if d023 else None
+                    rec["d023"] = f"`{d023.name}`" if d023 else "FAILED (see d023.log)"
+                    if not d023:
+                        failed.append({"step": "d023"})
+                except MainGenError as e:
+                    rec["d023"] = str(e)
+                    failed.append({"step": "d023"})
+        if failed or missing:
+            raise MainGenError(
+                f"{len(failed)} step(s) failed, {len(missing)} planned pass(es) missing; "
+                "the report lists them"
+            )
+        code = 0
+    except Exception as e:
+        rec["error"] = f"{type(e).__name__}: {e}"
+        say(f"main_gen STOPPED: {rec['error']}")
+    except BaseException as e:  # Ctrl-C, SIGHUP/SIGTERM (as SystemExit): record, then re-raise
+        rec["error"] = f"{type(e).__name__}: {e}"
+        log.error("main_gen STOPPED: %s", rec["error"])
+        raise
+    finally:
+        old = _ignore_stop_signals()  # a second signal must not cut the cleanup short
+        try:
+            if STOPPED:
+                rec["stopped_folders"] = list(STOPPED)
+            rec["made"] = made_by(rec)
+            src = sources_of(rec)
+            if src:
+                runs.write_sources(folder, src)
+            (folder / "main_gen_summary.txt").write_text(report(rec), encoding="utf-8")
+            (folder / "main_gen_result.json").write_text(
+                json.dumps(rec, indent=2, default=str) + "\n", "utf-8"
+            )
+        except BaseException as e2:  # a failed report write is never `done`
+            code = 1
+            rec["error"] = f"{rec.get('error') or 'finished'}; then the report write failed: {e2}"
+            raise
+        finally:
+            runs.set_status(
+                folder,
+                runs.DONE
+                if code == 0
+                else f"failed: {rec.get('error') or 'unknown'}".splitlines()[0][:300],
+            )
+            manifest.finalize_manifest(folder, cfg)
+            if handler is not None:
+                logging.getLogger().removeHandler(handler)
+                handler.close()
+            _restore_signals(old)
+    if not a.no_push:  # never training or F5 runs (main-run's); already-pushed ones skipped
+        push_all(root, unpushed(root, [*rec.get("made", []), aid]))
+    print(report(rec), flush=True)
+    print(f"main_gen {'done' if code == 0 else 'STOPPED'}: analysis/{aid}", flush=True)
+    return code
+
+
+def push_all(root: Path, ids: Sequence[str]) -> None:
+    """Push each folder watched; warns only (STATUS and the report are already final)."""
+    push = REPO / "scripts" / "push_results.sh"
+    push_log = root / "scratch" / f"main-gen-push-{time.strftime('%Y%m%d-%H%M%S')}.log"
+    push_log.parent.mkdir(parents=True, exist_ok=True)
+    for rid in ids:
+        try:
+            prc, _ = watchdog.run_watched(
+                ["bash", str(push), rid],
+                env=dict(os.environ),
+                log_file=push_log,
+                cwd=REPO,
+                label=f"push {rid}",
+                say=say,
+                kill_s=float("inf"),
+            )
+        except Exception as e:  # one failed push never skips the rest
+            say(f"push of {rid}: {type(e).__name__}: {e}")
+            prc = -1
+        if prc:
+            say(f"push of {rid} failed: push it alone with bash scripts/push_results.sh {rid}")
+
+
+def _exit_on_signal(signum: int, _frame: object) -> None:
+    raise SystemExit(f"signal {signum}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(
+        prog="python -m vlsft.main_gen", description=__doc__.splitlines()[0]
+    )
+    p.add_argument("--stage", choices=sorted(STAGE_PASSES), required=True)
+    p.add_argument("--gpus", nargs="+", default=["0", "1"], help="cards; seeds alternate over them")
+    p.add_argument("--f6-tag", default=None, help="stage T only: the analysis plan's F6 tag hash")
+    p.add_argument("--no-score", action="store_true", help="generate only (before P2 has passed)")
+    p.add_argument("--score-from", default=None, help="score an earlier --no-score job's passes")
+    p.add_argument("--v-from", default=None, help="stage T: the finished stage-V job's ID")
+    p.add_argument(
+        "--cap-inspected",
+        action="store_true",
+        help="D-093: every cap hit of the V passes was inspected (scoring/stage T may go on)",
+    )
+    p.add_argument("--no-push", action="store_true")
+    a = p.parse_args(argv)
+    if a.stage == "T" and not (a.f6_tag and F6_RE.match(a.f6_tag)):
+        raise SystemExit(
+            "stage T writes main-run test outputs: it needs --f6-tag <40-hex hash of the user's F6 "
+            "tag> (analysis plan §17: 'F6, final tag, before any main-run test output')"
+        )
+    if a.stage != "T" and (a.f6_tag or a.v_from):
+        raise SystemExit("--f6-tag and --v-from are for stage T only")
+    if a.stage == "T" and not a.v_from:
+        raise SystemExit("stage T needs --v-from <the finished stage-V job's analysis ID>")
+    if a.no_score and a.score_from:
+        raise SystemExit("--no-score and --score-from exclude each other")
+    if len(set(a.gpus)) != len(a.gpus):
+        raise SystemExit(f"--gpus repeats a card: {a.gpus}")
+    import signal
+
+    for name in ("SIGHUP", "SIGTERM"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), _exit_on_signal)
+    from vlsft.train import load_cfg
+
+    cfgs = {arm: load_cfg(arm, "main", False) for arm in ARMS}
+    if not a.no_score:
+        check_score_keys(cfgs["A1"])
+    if not a.score_from:
+        check_gen_ready(cfgs["A1"], a.stage)
+    root = Path(cfgs["A1"].get("paths.server_root"))  # the child jobs read the same key
+    return main_gen_job(cfgs, root, a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
