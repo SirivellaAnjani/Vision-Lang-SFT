@@ -5,11 +5,10 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 
 ## Arm A1
 
-10 value(s) not final.
+9 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
-| `generation.max_new_tokens` | 128 | candidate | P1 | user | guide §3 row 18 (>99% of impressions); D-093 cap-hit rule |
 | `prompt.image_only_user_text` | 'impression:' | candidate | P2 | user | D-081 as amended by D-116; P2 plumbing only (D-168); TA Q2 |
 | `scoring.green.fallback_trigger_hours` | 48 | candidate | after P2 timing | user | M5 spec §5 C1: projected main-run GREEN wall-clock on one card; our judgement; a fallback to batch 8 needs the user's OK (D-072 style) |
 | `scoring.green.near_cap_margin` | 8 | candidate | P2 | Claude (rule 19) | M5 spec §3.3 (descriptive guard only; [inferred]) |
@@ -22,11 +21,10 @@ Regenerate: `python -m vlsft.placeholders --write PLACEHOLDERS.md` (M0 spec §2.
 
 ## Arm Bt
 
-10 value(s) not final.
+9 value(s) not final.
 
 | Key | Value | Status | Needed by | Decides | Source |
 |---|---|---|---|---|---|
-| `generation.max_new_tokens` | 128 | candidate | P1 | user | guide §3 row 18 (>99% of impressions); D-093 cap-hit rule |
 | `prompt.image_only_user_text` | 'impression:' | candidate | P2 | user | D-081 as amended by D-116; P2 plumbing only (D-168); TA Q2 |
 | `scoring.green.fallback_trigger_hours` | 48 | candidate | after P2 timing | user | M5 spec §5 C1: projected main-run GREEN wall-clock on one card; our judgement; a fallback to batch 8 needs the user's OK (D-072 style) |
 | `scoring.green.near_cap_margin` | 8 | candidate | P2 | Claude (rule 19) | M5 spec §3.3 (descriptive guard only; [inferred]) |

@@ -748,13 +748,14 @@ def test_gen_preflight_refuses_before_any_job(cfgs, monkeypatch, tmp_path) -> No
     from vlsft.config import Leaf
 
     cfg = cfgs["A1"]
-    assert cfg.leaf("generation.max_new_tokens").status == "candidate"
+    leaf = cfg.leaf("generation.max_new_tokens")
+    assert (leaf.status, leaf.decision) == ("decided", "D-271")
+    cfg.entries[leaf.key] = Leaf(
+        **{**leaf.as_dict(), "key": leaf.key, "status": "candidate", "decision": None}
+    )
     with pytest.raises(SystemExit, match=r"generation\.max_new_tokens \(candidate\)"):
         MG.check_gen_ready(cfg, "V")
-    leaf = cfg.leaf("generation.max_new_tokens")
-    cfg.entries[leaf.key] = Leaf(
-        **{**leaf.as_dict(), "key": leaf.key, "status": "decided", "decision": "D-999"}
-    )
+    cfg.entries[leaf.key] = leaf  # D-271
     fake_repo = tmp_path / "repo"
     (fake_repo / "src" / "vlsft").mkdir(parents=True)
     (fake_repo / "src" / "vlsft" / "generate.py").write_text("p.add_argument('--slice')\n")
@@ -936,7 +937,7 @@ def tiny_cases(tmp_path: Path) -> list[Any]:
 
 
 @pytest.mark.train_env
-def test_main_stage_generation_waits_only_for_max_new_tokens(tmp_path, hf_assets, tiny_cases):
+def test_main_stage_generation_reads_only_decided_keys(tmp_path, hf_assets, tiny_cases):
     """D-262: a generation job at stage main refuses while ``generation.max_new_tokens`` is
     ``candidate``; with that one key decided it runs and every key it read is final (so
     ``prompt.image_only_user_text`` is not needed by main-run generation)."""
@@ -990,13 +991,15 @@ def test_main_stage_generation_waits_only_for_max_new_tokens(tmp_path, hf_assets
         "device": "cpu",
         "extra": info,
     }
-    assert jcfg.leaf("generation.max_new_tokens").status == "candidate"
+    leaf = jcfg.leaf("generation.max_new_tokens")
+    assert (leaf.status, leaf.decision, leaf.value) == ("decided", "D-271", 128)
+    # the guard: were it still candidate, the job would refuse on reading it (D-262)
+    jcfg.entries[leaf.key] = Leaf(
+        **{**leaf.as_dict(), "key": leaf.key, "status": "candidate", "decision": None}
+    )
     with pytest.raises(NotFinalError, match=r"generation\.max_new_tokens"):
         G.gen_job(jcfg, root, **kw)
-    leaf = jcfg.leaf("generation.max_new_tokens")  # as if the user decided it (test only)
-    jcfg.entries[leaf.key] = Leaf(
-        **{**leaf.as_dict(), "key": leaf.key, "status": "decided", "decision": "D-999"}
-    )
+    jcfg.entries[leaf.key] = leaf  # D-271
     override(jcfg, "generation.max_new_tokens", 8, "tiny CPU test")
     gen_folder, rows = G.gen_job(jcfg, root, **kw)
     assert gen_folder.name.startswith("main-gen-A1-s1000-img-c4-") and len(rows) == 2

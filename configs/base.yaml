@@ -54,7 +54,7 @@ train:
 
 generation:
   batch_size: {value: 1, status: decided, decision: D-072, source: "D-072", proposed_by: ours, decides: user, needed_by: P1}
-  max_new_tokens: {value: 128, status: candidate, source: "guide §3 row 18 (>99% of impressions); D-093 cap-hit rule", proposed_by: ours, decides: user, needed_by: P1}
+  max_new_tokens: {value: 128, status: decided, decision: D-271, source: "D-271 (research/main_gen_max_new_tokens.md v1.1): 128 unchanged from the pilot; D-093's cap-hit rule re-read on the main run's V passes in each arm's trained condition before any V score (raise to 256 for every arm only for legitimately long Impressions); image-withheld cap hits counted as malformed (D-240)", proposed_by: ours, decides: user, needed_by: P1}
   repetition_penalty: {value: 1.0, status: decided, decision: D-086, source: "D-086: passed as a keyword", proposed_by: ours, decides: user, needed_by: P1}
   autocast_bf16: {value: true, status: decided, decision: D-187, source: "D-187; research/generation_autocast_choice.md (every generation pass and F5 under bf16 autocast, as training and eval_loss)", proposed_by: Claude, decides: user, needed_by: P1}
 
