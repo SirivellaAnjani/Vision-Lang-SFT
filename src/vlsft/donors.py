@@ -123,6 +123,9 @@ def _assign(
         return [], 0, 0, False
     if not pool_sorted:
         raise DonorError("empty donor pool")
+    if max_tries < 1:
+        raise DonorError(f"max_tries must be >= 1, got {max_tries}")
+    barred_set = frozenset((min(int(a), int(b)), max(int(a), int(b))) for a, b in barred)
     cap = 1 if derange else math.ceil(len(rec_sorted) / len(pool_sorted))
     best = None
     tries = 0
@@ -130,15 +133,18 @@ def _assign(
         rec = [rec_sorted[i] for i in rng.permutation(len(rec_sorted))]
         dealt = [pool_sorted[i] for _ in range(cap) for i in rng.permutation(len(pool_sorted))]
         don = dealt[: len(rec)]
-        hard, soft = _violations(rec, don, barred)
+        hard, soft = _violations(rec, don, barred_set)
         if best is None or (hard, soft) < best[0]:
             best = ((hard, soft), rec, don)
         if hard == 0 and soft == 0:
             return list(zip(rec, don, strict=True)), cap, tries, False
     _, rec, don = best  # type: ignore[misc]
     rec, don = list(rec), list(don)
-    _repair(rec, don, barred, rng)
-    return list(zip(rec, don, strict=True)), cap, tries, True
+    swaps = _repair(rec, don, barred_set, rng)
+    hard_after, _ = _violations(rec, don, barred_set)
+    if hard_after:
+        raise DonorError(f"{hard_after} hard violation(s) remained after donor repair")
+    return list(zip(rec, don, strict=True)), cap, tries, swaps > 0
 
 
 @dataclass(frozen=True)

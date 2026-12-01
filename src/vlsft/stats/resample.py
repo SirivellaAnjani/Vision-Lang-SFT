@@ -148,12 +148,20 @@ def bootstrap_draws(sums: ClusterSums, idx: np.ndarray) -> Draws:
         S, N = sums.S[:, j], sums.N[:, j]
         se_hat[j] = _se(ones, S, N, m_hat[j : j + 1], tot_N[j : j + 1])[0]
         sestar[:, j] = _se(W, S, N, np.nan_to_num(rstar[:, j]), den[:, j])
-        # exact zero spread, judged on the cases themselves: every drawn case has the same value
-        # (I-I4). Cluster ratios can differ in the last bit when cases are equal (review F-2).
+        # exact zero spread, judged on the cases themselves (I-I4) and on cluster-level ratios
+        # (prevents ~1e-17 IEEE-754 sestar blowup when all drawn clusters share an equal mean).
         lo, hi = sums.lo[:, j], sums.hi[:, j]
         finite = np.isfinite(lo)
         tol = SAME_VALUE_RTOL * max(1.0, float(np.abs(np.r_[lo[finite], hi[finite]]).max()))
-        flat = (hi[idx].max(axis=1) - lo[idx].min(axis=1) <= tol) & ~zero[:, j]
+        has_n = N > 0
+        with np.errstate(invalid="ignore", divide="ignore"):
+            c_ratio = S / np.where(has_n, N, 1.0)
+        c_lo = np.where(has_n, c_ratio, np.inf)
+        c_hi = np.where(has_n, c_ratio, -np.inf)
+        flat = (
+            (hi[idx].max(axis=1) - lo[idx].min(axis=1) <= tol)
+            | (c_hi[idx].max(axis=1) - c_lo[idx].min(axis=1) <= tol)
+        ) & ~zero[:, j]
         sestar[flat, j] = 0.0
         sestar[zero[:, j], j] = np.nan
         degenerate[j] = bool(hi[finite].max() - lo[finite].min() <= tol)
