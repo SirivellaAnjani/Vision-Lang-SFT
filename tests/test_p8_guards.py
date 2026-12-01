@@ -80,7 +80,7 @@ def test_d209_image_input_failures_are_bugs(kw: dict[str, Any], match: str) -> N
         G.check_input_ids(ids, **args)
 
 
-def test_d209_equal_with_and_without_image_inputs_fail() -> None:
+def test_d209_an_image_withheld_input_that_still_has_image_tokens_fails() -> None:
     G = gen()
     same = ids_with(6)
     with pytest.raises(G.InputCheckError, match="image-withheld input has image tokens"):
@@ -204,6 +204,17 @@ def test_repetition_penalty_override_is_only_d086s_105() -> None:
     assert G.rp_variant(1.05) == "-rp105"
 
 
+def test_repeat_suffix_and_refusals() -> None:
+    G = gen()
+    assert G.repeat_variant(None) == ""
+    assert G.repeat_variant(2) == "-r2"
+    for bad in (0, 1):
+        with pytest.raises(SystemExit, match="2 or more"):
+            G.repeat_variant(bad)
+    with pytest.raises(SystemExit, match="2 or more"):
+        G.main(["--train-run", "x", "--checkpoint", "checkpoint-1", "--repeat", "1"])
+
+
 def test_a_105_run_id_fits_the_64_character_limit() -> None:
     G = gen()
     from vlsft import runs
@@ -213,10 +224,10 @@ def test_a_105_run_id_fits_the_64_character_limit() -> None:
         stage="gen",
         arm="A1",
         seed=9000,
-        variant="noimg-c1200" + G.rp_variant(1.05),
+        variant="noimg-c1200" + G.rp_variant(1.05) + G.repeat_variant(2),
         cfg6="abcdef",
     )
-    assert len(rid) <= 64 and "noimg-c1200-rp105" in rid
+    assert len(rid) <= 64 and "noimg-c1200-rp105-r2" in rid
 
 
 # ----- P8 wiring -----
@@ -595,3 +606,115 @@ def test_the_training_seed_sets_the_step0_lora_init(tmp_path: Path, hf_assets, m
     assert seen[0] != seen[1]  # 8000 vs 9000
     assert seen[0] == seen[2]  # 8000 twice
     M.check_distinct_lora_inits({8000: seen[0], 9000: seen[1]})
+
+
+# ----- review fixes (2026-12-01): extras as their own job, Bt's 1.0 pass scored, watchdog -----
+
+REC = {
+    "models": [
+        {
+            "arm": "A1",
+            "conditions": ["real", "no_image"],
+            "seed": s,
+            "train_run": f"a{s}",
+            "checkpoint": "checkpoint-120",
+        }
+        for s in (9000, 8000)
+    ],
+    "bt_models": [
+        {
+            "arm": "Bt",
+            "conditions": ["no_image"],
+            "seed": 9000,
+            "train_run": "b9",
+            "checkpoint": "checkpoint-240",
+        }
+    ],
+    "gens": ["g1", "g2", "g3", "g4"],
+    "bt_gens": ["gb"],
+}
+
+
+def test_the_extras_job_generates_only_the_extra_passes() -> None:
+    from vlsft import p8extras as X
+
+    whats = [w for _, _, w in X.extra_cmds(REC, Path("/srv"), medoid=True)]
+    assert whats == [
+        "gen A1 s9000 medoid",
+        "gen A1 s9000 real rp1.05",
+        "gen A1 s9000 no_image rp1.05",
+        "gen A1 s8000 medoid",
+        "gen A1 s8000 real rp1.05",
+        "gen A1 s8000 no_image rp1.05",
+        "gen Bt s9000 no_image rp1.05",
+    ]
+    no_medoid = [w for _, _, w in X.extra_cmds(REC, Path("/srv"), medoid=False)]
+    assert not any("medoid" in w for w in no_medoid) and len(no_medoid) == 5
+
+
+def test_bt_10_is_scored_apart_from_the_extras() -> None:
+    from vlsft import p8extras as X
+
+    heads = [
+        {"gen": "m9", "arm": "A1", "seed": 9000, "condition": "medoid"},
+        {"gen": "r9", "arm": "A1", "seed": 9000, "condition": "real"},
+        {"gen": "b9", "arm": "Bt", "seed": 9000, "condition": "no_image"},
+    ]
+    assert X.score_groups(heads, ["gb"]) == [
+        ("score extras", ["m9", "r9", "b9"]),
+        ("score Bt 1.0", ["gb"]),
+    ]
+    assert X.score_groups(heads, []) == [("score extras", ["m9", "r9", "b9"])]
+    with pytest.raises(X.P8ExtrasError, match="repeats"):
+        X.score_groups([*heads, {**heads[0], "gen": "m9b"}], [])
+
+
+def test_a_missing_contrast_is_reported_not_skipped() -> None:
+    pytest.importorskip("scipy")
+    from vlsft import p8extras as X
+
+    n = 12
+    keys = [
+        ("A1", 9000, "real", 1.0),
+        ("A1", 9000, "no_image", 1.0),
+        ("A1", 9000, "real", 1.05),
+        ("A1", 9000, "no_image", 1.05),
+        ("Bt", 9000, "no_image", 1.05),
+    ]
+    cells = _cells(n, dict.fromkeys(keys, 0.2))
+    outputs = {k: {str(i): "x" for i in range(1, n + 1)} for k in keys}
+    outputs[("Bt", 9000, "no_image", 1.0)] = {str(i): "x" for i in range(1, n + 1)}
+    res = X.rp_readout(
+        cells,
+        outputs,
+        {str(i): i for i in range(1, n + 1)},
+        np.random.default_rng(0),
+        1.0,
+        1.05,
+        copy_of=None,
+    )
+    assert "type (ii) s9000: A1 real - Bt" in res["not_computed"]
+    assert "NOT COMPUTED" in X.report({"triad": {"medoid_uid": 1, "seeds": {}}, "rp": res})
+
+
+def test_p8_report_points_to_the_extras_job() -> None:
+    from vlsft import p8
+
+    gates = {"empty_pass": True, "s4_fires": False, "cap_inspect": False, "gated_arms": ["A1"]}
+    assert "vlsft.p8extras" in p8.report({"p7": "x", "gates_result": gates})
+
+
+def test_stage_jobs_run_under_the_watchdog_with_a_log(tmp_path: Path) -> None:
+    import sys
+
+    from vlsft import p8
+
+    rc = p8.run_cmd(
+        [sys.executable, "-c", "print('hello from the step')"],
+        "D-113 gates",
+        env=None,
+        log_dir=tmp_path,
+    )
+    assert rc == 0
+    (log,) = tmp_path.glob("step-*.log")
+    assert "hello from the step" in log.read_text("utf-8")

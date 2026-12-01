@@ -60,6 +60,18 @@ def rp_variant(repetition_penalty: float | None) -> str:
     return "-rp" + f"{repetition_penalty:g}".replace(".", "")
 
 
+def repeat_variant(repeat: int | None) -> str:
+    """An intentional repeat pass's run-ID suffix ``-r<N>`` (code/CLAUDE.md "Names"; D-073's
+    identical-settings rerun). ``None`` for the first pass; a repeat number is >= 2."""
+    if repeat is None:
+        return ""
+    if repeat < 2:
+        raise SystemExit(
+            f"--repeat {repeat}: a repeat number is 2 or more (the first pass has none)"
+        )
+    return f"-r{repeat}"
+
+
 def effective_generation_config(model: Any, dec: Mapping[str, Any]) -> dict[str, Any]:
     """D-086: the config ``generate`` actually runs with (the shipped one merged with our
     keywords, transformers 4.57.6), checked against the keywords for the settings that count."""
@@ -458,8 +470,15 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="D-086's V comparison only: 1.05 (default: the config's 1.0)",
     )
+    p.add_argument(
+        "--repeat",
+        type=int,
+        default=None,
+        help="intentional repeat number (>= 2, e.g. D-073's rerun): run-ID variant gets -r<N>",
+    )
     p.add_argument("--out-file", type=Path, default=None, help="write the job folder path here")
     a = p.parse_args(argv)
+    variant_tail = rp_variant(a.repetition_penalty) + repeat_variant(a.repeat)  # refuses early
     import torch
 
     from vlsft.train import job_config, require_one_gpu
@@ -489,8 +508,7 @@ def main(argv: list[str] | None = None) -> int:
         cases=todo,
         slice_=a.slice,
         condition=condition,
-        variant=f"{schema.CONDITION_TO_VARIANT[condition]}-c{step}"
-        + rp_variant(a.repetition_penalty),
+        variant=f"{schema.CONDITION_TO_VARIANT[condition]}-c{step}{variant_tail}",
         inputs=inputs,
         parent_run=a.train_run.name,
         checkpoint=a.checkpoint,

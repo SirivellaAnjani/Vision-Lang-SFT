@@ -15,6 +15,14 @@ alone with its own command (printed in the report).
    at P9 (D-068), but scoring still runs.
 4. **Scoring** (``score/score.py gen``) in ``envs/score``: the V spread for D-023's pilot read.
 
+**Extras apart (track p8-guards, 2026-12-01):** the medoid pass (D-149, D-185) and D-086's 1.05
+comparison are not P8 stages: ``python -m vlsft.p8extras --p8 <this P8's ID>`` runs them as their
+own job on P8's models, so an extra pass that fails never costs P8's primary results (rule 27).
+
+**Stall check (rule 36):** every stage job runs under ``vlsft.watchdog`` with a status line about
+every 5 min and a diagnosis after 10 min with no CPU progress; warn only (a stopped generation
+job couldn't mark its own folder, so this driver never stops one).
+
 **D-196 (2026-11-26):** P8 no longer chooses the split (60/10/30 is fixed), so rule S-1 is not a
 stage here. ``vlsft.s1`` stays for ablation A20 (report-only) and runs alone on P8's folders.
 
@@ -121,14 +129,41 @@ def pick_models(
     return out
 
 
-def run_step(cmd: list[str], what: str, *, env: Mapping[str, str] | None = None) -> Path:
+def run_cmd(
+    cmd: list[str], what: str, *, env: Mapping[str, str] | None, log_dir: Path | None
+) -> int:
+    """One stage job. With ``log_dir`` (every real driver run): under ``vlsft.watchdog``, warn
+    only (rule 36), its output on screen and in ``log_dir/<what>.log``."""
+    if log_dir is None:
+        return subprocess.run(cmd, cwd=REPO, env=env).returncode
+    from vlsft import watchdog
+
+    rc, _secs = watchdog.run_watched(
+        cmd,
+        env=dict(env if env is not None else os.environ),
+        log_file=log_dir / ("step-" + "".join(ch if ch.isalnum() else "-" for ch in what) + ".log"),
+        cwd=REPO,
+        label=what,
+        say=say,
+        kill_s=float("inf"),  # warn only: a stopped job could not mark its own run folder
+    )
+    return rc
+
+
+def run_step(
+    cmd: list[str],
+    what: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    log_dir: Path | None = None,
+) -> Path:
     """Run one stage job; it writes its folder path to a private temp file (container /tmp)."""
     fd, tmp = tempfile.mkstemp(prefix="p8-", suffix=".txt")
     os.close(fd)
     out = Path(tmp)
     try:
         say(f"{what}: {' '.join(cmd)}")
-        code = subprocess.run([*cmd, "--out-file", str(out)], cwd=REPO, env=env).returncode
+        code = run_cmd([*cmd, "--out-file", str(out)], what, env=env, log_dir=log_dir)
         if code:
             raise P8Error(f"{what} failed (exit {code})")
         return Path(out.read_text("utf-8").strip())
@@ -202,22 +237,57 @@ def is_primary(head: Mapping[str, Any], primary_rp: float) -> bool:
     return head["condition"] in ("real", "no_image") and head["repetition_penalty"] == primary_rp
 
 
-def run_gens(cmds: Sequence[tuple[int, list[str], str]], gpus: Sequence[str]) -> list[str]:
+def run_gens(
+    cmds: Sequence[tuple[int, list[str], str]],
+    gpus: Sequence[str],
+    log_dir: Path | None = None,
+) -> list[str]:
     """One seed per GPU in parallel when two GPUs are given; sequential otherwise."""
     seeds = sorted({s for s, _, _ in cmds}, reverse=True)
     lanes = {s: gpus[i % len(gpus)] for i, s in enumerate(seeds)}
     if len(set(lanes.values())) == 1:
         env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpus[0]}
-        return [run_step(c, w, env=env).name for _, c, w in cmds]
+        return [run_step(c, w, env=env, log_dir=log_dir).name for _, c, w in cmds]
     from concurrent.futures import ThreadPoolExecutor
 
     def lane(seed: int) -> list[str]:
         env = {**os.environ, "CUDA_VISIBLE_DEVICES": lanes[seed]}
-        return [run_step(c, w, env=env).name for s, c, w in cmds if s == seed]
+        return [run_step(c, w, env=env, log_dir=log_dir).name for s, c, w in cmds if s == seed]
 
     with ThreadPoolExecutor(len(seeds)) as ex:
         results = list(ex.map(lane, seeds))
     return [g for r in results for g in r]
+
+
+def score_runs(gen_ids: Sequence[str], what: str, *, gpu: str, log_dir: Path | None) -> str:
+    """One M5 scoring job (``score/score.py gen``, pilot stage) in envs/score; its run ID."""
+    env = {**os.environ, "UV_PROJECT_ENVIRONMENT": SCORE_ENV, "PYTHONDONTWRITEBYTECODE": "1"}
+    cmd = [
+        "uv",
+        "run",
+        "--project",
+        "score",
+        "python",
+        "score/score.py",
+        "--stage",
+        "pilot",
+        "--pilot",
+        "--device",
+        f"cuda:{gpu}",
+    ]
+    # --out-file goes before the mode (score.py's top-level option), so build it here
+    fd, tmp = tempfile.mkstemp(prefix="p8-score-", suffix=".txt")
+    os.close(fd)
+    try:
+        say(f"{what}: {' '.join(cmd)} gen --runs {' '.join(gen_ids)}")
+        rc = run_cmd(
+            [*cmd, "--out-file", tmp, "gen", "--runs", *gen_ids], what, env=env, log_dir=log_dir
+        )
+        if rc:
+            raise P8Error(f"{what} failed (exit {rc})")
+        return Path(Path(tmp).read_text("utf-8").strip()).name
+    finally:
+        Path(tmp).unlink(missing_ok=True)
 
 
 def report(rec: Mapping[str, Any]) -> str:
@@ -232,7 +302,7 @@ def report(rec: Mapping[str, Any]) -> str:
             f"- Bt (gate only) seed {m['seed']}: `{m['train_run']}` at `{m['checkpoint']}` "
             f"(best epoch {m['best_epoch']:g})"
         )
-    for k in ("gens", "bt_gens", "extra_gens", "gates", "score", "score_extra"):
+    for k in ("gens", "bt_gens", "gates", "score"):
         if k in rec:
             v = rec[k]
             lines.append(
@@ -254,10 +324,12 @@ def report(rec: Mapping[str, Any]) -> str:
             ),
             "",
             "Split: 60/10/30, fixed by D-196 (no S-1 at P8).",
+            "",
+            "Medoid triad and D-086's 1.05 comparison: `python -m vlsft.p8extras --p8 <this ID>`.",
         ]
     if "error" in rec:
         lines += ["", f"**STOPPED:** {rec['error']}"]
-        done = [k for k in ("gens", "gates", "score", "score_extra") if k in rec]
+        done = [k for k in ("gens", "gates", "score") if k in rec]
         lines.append(
             f"Stages finished before the stop: {done or 'none'}. Re-run only the failed stage "
             "with its own command (e.g. `score/score.py ... gen --runs <gen IDs>` in envs/score); "
@@ -288,76 +360,35 @@ def p8_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
         if a.bt_p7:  # D-113 under A1+Bt: Bt's gate at seed 9000 in its trained condition
             rec["bt_models"] = pick_models(cfg, root, a.bt_p7, a.exclude, arm="Bt", seeds=[9000])
         n_a1 = sum(len(m["conditions"]) for m in rec["models"])
-        cmds = gen_cmds(
-            rec["models"] + rec.get("bt_models", []),
-            root,
-            medoid=bool(cfg.get("passes.medoid")),
-            rp_compare=RP_COMPARE,
-        )
-        gens = run_gens(cmds, a.gpus)
+        cmds = gen_cmds(rec["models"] + rec.get("bt_models", []), root)
+        gens = run_gens(cmds, a.gpus, log_dir=folder)
         if len(gens) != len(cmds):
             raise P8Error(f"expected {len(cmds)} passes, got {len(gens)}")
         heads = [gen_head(root, g) for g in gens]
         primary_rp = float(cfg.get("generation.repetition_penalty"))
+        bad = [h["gen"] for h in heads if not is_primary(h, primary_rp)]
+        if bad:  # medoid and 1.05 passes belong to vlsft.p8extras, never to the gates or D-023
+            raise P8Error(f"non-primary passes in P8: {bad}")
         a1_names = {m["train_run"] for m in rec["models"]}
-        prim = [h for h in heads if is_primary(h, primary_rp)]
-        extra = [h for h in heads if not is_primary(h, primary_rp)]
-        rec["gens"] = [h["gen"] for h in prim if h["parent_run"] in a1_names]
-        rec["bt_gens"] = [h["gen"] for h in prim if h["parent_run"] not in a1_names]
-        rec["extra_gens"] = [h["gen"] for h in extra]
-        rec["extra_heads"] = extra
+        rec["gens"] = [h["gen"] for h in heads if h["parent_run"] in a1_names]
+        rec["bt_gens"] = [h["gen"] for h in heads if h["parent_run"] not in a1_names]
         if len(rec["gens"]) != n_a1:
             raise P8Error(f"expected {n_a1} A1 passes, got {len(rec['gens'])}")
         gates = run_step(
-            [py, "-m", "vlsft.p9gates", "--gen", *rec["gens"], *rec["bt_gens"]], "D-113 gates"
+            [py, "-m", "vlsft.p9gates", "--gen", *rec["gens"], *rec["bt_gens"]],
+            "D-113 gates",
+            log_dir=folder,
         )
         rec["gates"] = gates.name
         rec["gates_result"] = json.loads((gates / "gates.json").read_text("utf-8"))
-        env = {**os.environ, "UV_PROJECT_ENVIRONMENT": SCORE_ENV, "PYTHONDONTWRITEBYTECODE": "1"}
-        score_cmd = [
-            "uv",
-            "run",
-            "--project",
-            "score",
-            "python",
-            "score/score.py",
-            "--stage",
-            "pilot",
-            "--pilot",
-            "--device",
-            f"cuda:{a.gpus[0]}",
-        ]
-        # --out-file goes before the mode (score.py's top-level option), so build it here
-        fd, tmp = tempfile.mkstemp(prefix="p8-score-", suffix=".txt")
-        os.close(fd)
-        say(f"score: {' '.join(score_cmd)} gen --runs ...")
-        rc = subprocess.run(
-            [*score_cmd, "--out-file", tmp, "gen", "--runs", *rec["gens"]], cwd=REPO, env=env
-        ).returncode
-        if rc:
-            raise P8Error(f"scoring failed (exit {rc})")
-        rec["score"] = Path(Path(tmp).read_text("utf-8").strip()).name
-        Path(tmp).unlink(missing_ok=True)
-        # the extra passes (medoid triad, D-086's 1.05) in their own scoring job
-        fd, tmp = tempfile.mkstemp(prefix="p8-score-extra-", suffix=".txt")
-        os.close(fd)
-        say(f"score extras: {' '.join(score_cmd)} gen --runs ...")
-        rc = subprocess.run(
-            [*score_cmd, "--out-file", tmp, "gen", "--runs", *rec["extra_gens"]], cwd=REPO, env=env
-        ).returncode
-        if rc:
-            raise P8Error(f"scoring the medoid and 1.05 passes failed (exit {rc})")
-        rec["score_extra"] = Path(Path(tmp).read_text("utf-8").strip()).name
-        Path(tmp).unlink(missing_ok=True)
+        rec["score"] = score_runs(rec["gens"], "score", gpu=a.gpus[0], log_dir=folder)
         runs.write_sources(
             folder,
             [
                 *rec["gens"],
                 *rec["bt_gens"],
-                *rec["extra_gens"],
                 rec["gates"],
                 rec["score"],
-                rec["score_extra"],
                 a.p7,
                 *([a.bt_p7] if a.bt_p7 else []),
             ],
@@ -377,15 +408,7 @@ def p8_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
         handler.close()
     if code == 0 and not a.no_push:
         push = REPO / "scripts" / "push_results.sh"
-        for rid in [
-            *rec["gens"],
-            *rec["bt_gens"],
-            *rec["extra_gens"],
-            rec["gates"],
-            rec["score"],
-            rec["score_extra"],
-            aid,
-        ]:
+        for rid in [*rec["gens"], *rec["bt_gens"], rec["gates"], rec["score"], aid]:
             if subprocess.run(["bash", str(push), rid]).returncode:
                 say(f"push of {rid} failed: push it alone with bash scripts/push_results.sh {rid}")
     print(report(rec), flush=True)
