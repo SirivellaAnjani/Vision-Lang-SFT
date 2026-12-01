@@ -380,10 +380,15 @@ def plan_gens(
     reused: Sequence[Mapping[str, Any]],
     train_runs: Iterable[str],
     primary_rp: float,
+    *,
+    checkpoints: Mapping[str, str] | None = None,
+    expected_n: int | None = None,
 ) -> list[tuple[int, list[str], str]]:
     """Resume (rule 27): the extra commands still to run, given finished passes (heads) passed
     back with ``--gens``. A reused pass must be one of this P8's extras, on one of its models,
-    and appear once."""
+    at the expected checkpoint/split/row-count, not a ``-r<N>`` repeat, and appear once."""
+    import re
+
     wanted = {w for _, _, w in cmds}
     models = set(train_runs)
     have: set[str] = set()
@@ -393,6 +398,18 @@ def plan_gens(
             raise P8ExtrasError(f"--gens {h['gen']} ({lab}) is not one of this P8's extra passes")
         if h["parent_run"] not in models:
             raise P8ExtrasError(f"--gens {h['gen']}: trained by {h['parent_run']}, not this P8")
+        if re.search(r"-r\d+-\d{8}-\d{6}-", str(h["gen"])):
+            raise P8ExtrasError(f"--gens {h['gen']}: repeat pass (-rN) is not a P8 extra pass")
+        if checkpoints is not None and h.get("checkpoint") is not None:
+            want_ckpt = checkpoints.get(h["parent_run"])
+            if want_ckpt is not None and h["checkpoint"] != want_ckpt:
+                raise P8ExtrasError(
+                    f"--gens {h['gen']}: checkpoint {h['checkpoint']}, expected {want_ckpt}"
+                )
+        if h.get("split") is not None and h["split"] != "V":
+            raise P8ExtrasError(f"--gens {h['gen']}: split {h['split']}, expected V")
+        if expected_n is not None and h.get("n") is not None and int(h["n"]) != expected_n:
+            raise P8ExtrasError(f"--gens {h['gen']}: n={h['n']}, expected {expected_n}")
         if lab in have:
             raise P8ExtrasError(f"--gens: two passes for {lab}")
         have.add(lab)
@@ -517,12 +534,34 @@ def _extras_job(
             inputs_sha256={"medoid/SHA256SUMS": pin["sha256"]},
             determinism="bootstrap stream bootstrap/p8_extras (D-158)",
         )
-        for g in [*reuse_gens, *reuse_scores]:
-            if runs.read_status(root / "runs" / g) != runs.DONE:
-                raise P8ExtrasError(f"reused {g}: STATUS is not done")
-        reused = [p8.gen_head(root, g) for g in reuse_gens]
-        train_runs = [m["train_run"] for m in [*rec["models"], *rec.get("bt_models", [])]]
-        todo = plan_gens(cmds, reused, train_runs, primary_rp)
+        with p8.heartbeat("p8extras resume reads"):
+            for g in [*reuse_gens, *reuse_scores]:
+                if runs.read_status(root / "runs" / g) != runs.DONE:
+                    raise P8ExtrasError(f"reused {g}: STATUS is not done")
+            reused = [p8.gen_head(root, g) for g in reuse_gens]
+            scored = {
+                sid: {str(r["run_id"]) for r in _rows(root / "runs" / sid / "scores.jsonl")}
+                for sid in reuse_scores
+            }
+            expected_n = p8.gen_head(root, rec["gens"][0])["n"] if rec.get("gens") else None
+        all_models = [*rec["models"], *rec.get("bt_models", [])]
+        train_runs = [m["train_run"] for m in all_models]
+        checkpoints = {m["train_run"]: m["checkpoint"] for m in all_models}
+        todo = plan_gens(
+            cmds,
+            reused,
+            train_runs,
+            primary_rp,
+            checkpoints=checkpoints,
+            expected_n=expected_n,
+        )
+        known_for_scores = set(reuse_gens) | set(rec.get("bt_gens", []))
+        for sid, s_ids in scored.items():
+            if not s_ids.issubset(known_for_scores):
+                missing = sorted(s_ids - known_for_scores)
+                raise P8ExtrasError(
+                    f"--scores {sid} covers runs not in --gens / P8 bt_gens: {missing}"
+                )
         job["extra_gens"] = list(reuse_gens)
         if todo:
             p8.run_gens(todo, gpus, done=job["extra_gens"])
@@ -534,10 +573,6 @@ def _extras_job(
         if got != sorted(w for _, _, w in cmds):
             raise P8ExtrasError(f"extra passes {got}, expected {sorted(w for _, _, w in cmds)}")
         groups = score_groups(heads, rec.get("bt_gens", []))
-        scored = {
-            sid: {str(r["run_id"]) for r in _rows(root / "runs" / sid / "scores.jsonl")}
-            for sid in reuse_scores
-        }
         job["scores"], todo_scores = plan_scores(groups, scored)
         for what, ids in todo_scores:
             job["scores"].append(p8.score_runs(ids, what, gpu=gpus[0], log_dir=None))

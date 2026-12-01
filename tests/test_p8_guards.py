@@ -296,6 +296,9 @@ def test_gen_head_reads_the_pass_identity(tmp_path: Path) -> None:
         "arm": "A1",
         "seed": 9000,
         "parent_run": "t",
+        "checkpoint": None,
+        "split": None,
+        "n": 1,
         "condition": "real",
         "repetition_penalty": 1.05,
     }
@@ -835,7 +838,7 @@ def test_stop_all_stops_a_live_job_and_no_new_one_starts() -> None:
             if p8._LIVE:
                 break
             threading.Event().wait(0.05)
-        p8.stop_all(wait_s=20)
+        p8.stop_all(wait_s=20, grace_s=0.1)
         t.join(timeout=30)
         assert not t.is_alive() and rc and rc[0] != 0
         with pytest.raises(p8.P8Error, match="not started"):
@@ -927,3 +930,280 @@ def test_no_bt_pass_is_said_not_skipped() -> None:
         copy_of=None,
     )
     assert "no Bt pass" in res["not_computed"]["type (ii): A1 real - Bt"]
+
+
+# ----- third re-check fixes (2026-11-30, gem/p8-guards): M1 + m-1..m-5 -----
+
+
+def test_stop_all_waits_grace_before_terminate_so_child_writes_status(tmp_path: Path) -> None:
+    """M1: a child that is already unwinding and writing STATUS finishes during grace_s
+    without receiving a second SIGTERM that could truncate STATUS."""
+    import sys
+    import threading
+
+    from vlsft import p8
+
+    status_file = tmp_path / "STATUS"
+    status_file.write_text("running\n", encoding="utf-8")
+    script = (
+        "import pathlib, signal, sys, time; "
+        "p = pathlib.Path(sys.argv[1]); "
+        "got = []; "
+        "signal.signal(signal.SIGTERM, lambda s, f: got.append(s)); "
+        "time.sleep(0.35); "
+        "p.write_text('failed: stopped cleanly' if not got else 'failed: hit by sigterm', "
+        "encoding='utf-8')"
+    )
+    rc: list[int] = []
+    t = threading.Thread(
+        target=lambda: rc.append(
+            p8.run_cmd([sys.executable, "-c", script, str(status_file)], "grace", env=None)
+        )
+    )
+    t.start()
+    try:
+        for _ in range(100):
+            if p8._LIVE:
+                break
+            threading.Event().wait(0.02)
+        p8.stop_all(wait_s=5.0, grace_s=5.0)
+        t.join(timeout=10)
+        assert not t.is_alive() and rc == [0]
+        assert status_file.read_text("utf-8") == "failed: stopped cleanly"
+    finally:
+        p8.STOP.clear()
+
+
+def test_run_gens_two_lanes_error_does_not_kill_sibling_and_interrupt_calls_stop_all(
+    monkeypatch,
+) -> None:
+    """m-1 & M1: normal lane P8Error lets sibling lane finish cleanly in either order;
+    KeyboardInterrupt calls stop_all."""
+    import threading
+
+    from vlsft import p8
+
+    # Part 1: normal exception in lane 1 (or lane 2) never calls stop_all; sibling finishes.
+    for fail_seed in (9000, 8000):
+        stopped: list[bool] = []
+        done: list[str] = []
+        started = threading.Barrier(2)
+
+        def fake_step(
+            cmd: list[str],
+            what: str,
+            *,
+            env: Any,
+            log_dir: Any,
+            _started: threading.Barrier = started,
+            _fail_seed: int = fail_seed,
+        ) -> Path:
+            del cmd, env, log_dir
+            _started.wait(timeout=5)
+            if f"s{_fail_seed}" in what:
+                raise p8.P8Error(f"boom {what}")
+            threading.Event().wait(0.15)
+            return Path(f"ok-{what}")
+
+        monkeypatch.setattr(p8, "run_step", fake_step)
+        monkeypatch.setattr(p8, "stop_all", lambda *_a, _s=stopped, **_k: _s.append(True))
+        cmds = [(9000, ["x"], "gen A1 s9000 real"), (8000, ["x"], "gen A1 s8000 real")]
+        with pytest.raises(p8.P8Error, match="boom"):
+            p8.run_gens(cmds, ["0", "1"], done=done)
+        assert stopped == []
+        other = 8000 if fail_seed == 9000 else 9000
+        assert done == [f"ok-gen A1 s{other} real"]
+
+    # Part 2: KeyboardInterrupt triggers stop_all.
+    stopped2: list[bool] = []
+
+    def fake_interrupt(cmd: list[str], what: str, *, env: Any, log_dir: Any) -> Path:
+        del cmd, env, log_dir
+        if "s9000" in what:
+            raise KeyboardInterrupt("ctrl-c")
+        threading.Event().wait(0.05)
+        return Path("ok")
+
+    monkeypatch.setattr(p8, "run_step", fake_interrupt)
+    monkeypatch.setattr(p8, "stop_all", lambda *_a, **_k: stopped2.append(True))
+    cmds2 = [(9000, ["x"], "gen A1 s9000 real"), (8000, ["x"], "gen A1 s8000 real")]
+    with pytest.raises(KeyboardInterrupt):
+        p8.run_gens(cmds2, ["0", "1"])
+    assert stopped2 == [True]
+
+
+def test_plan_gens_refuses_wrong_checkpoint_split_n_or_repeat() -> None:
+    """m-4: reused passes must match checkpoint, split V, full row count, and not be -rN."""
+    from vlsft import p8extras as X
+
+    cmds = X.extra_cmds(REC, Path("/srv"), medoid=True)
+    runs_ = ["a9000", "a8000", "b9"]
+    ckpts = {"a9000": "checkpoint-240", "a8000": "checkpoint-240", "b9": "checkpoint-240"}
+    base_id = "pilot-gen-A1-s9000-med-c240-20261130-120000-abcdef"
+    base = {
+        **_head(base_id, "A1", 9000, "medoid", 1.0, "a9000"),
+        "checkpoint": "checkpoint-240",
+        "split": "V",
+        "n": 320,
+    }
+    assert len(X.plan_gens(cmds, [base], runs_, 1.0, checkpoints=ckpts, expected_n=320)) == 6
+    with pytest.raises(X.P8ExtrasError, match="checkpoint"):
+        X.plan_gens(cmds, [{**base, "checkpoint": "checkpoint-600"}], runs_, 1.0, checkpoints=ckpts)
+    with pytest.raises(X.P8ExtrasError, match="split"):
+        X.plan_gens(cmds, [{**base, "split": "T"}], runs_, 1.0, checkpoints=ckpts)
+    with pytest.raises(X.P8ExtrasError, match="n=50"):
+        X.plan_gens(cmds, [{**base, "n": 50}], runs_, 1.0, checkpoints=ckpts, expected_n=320)
+    with pytest.raises(X.P8ExtrasError, match="repeat"):
+        X.plan_gens(
+            cmds,
+            [{**base, "gen": "pilot-gen-A1-s9000-med-c240-r2-20261130-120000-abcdef"}],
+            runs_,
+            1.0,
+            checkpoints=ckpts,
+        )
+
+
+def test_p8extras_refuses_mismatched_scores_before_running_gens(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """m-3: --scores without matching --gens fails before any GPU generation runs."""
+    pytest.importorskip("PIL")
+    from vlsft import frozen, manifest, p7, p7monitor, p8, p8extras, runs
+    from vlsft import model as M
+
+    (tmp_path / "analysis").mkdir()
+    (tmp_path / "runs").mkdir()
+    p8_dir = tmp_path / "analysis" / "p8-test"
+    p8_dir.mkdir()
+    runs.set_status(p8_dir, runs.DONE)
+    rec = {**REC, "gens": ["g1"], "bt_gens": ["gb"], "score": "sc0"}
+    (p8_dir / "p8_record.json").write_text(json.dumps(rec), encoding="utf-8")
+    g1 = tmp_path / "runs" / "g1"
+    g1.mkdir()
+    runs.set_status(g1, runs.DONE)
+    (g1 / "generations.jsonl").write_text(
+        json.dumps(
+            {
+                "case_id": "1",
+                "arm": "A1",
+                "seed": 9000,
+                "parent_run": "a9000",
+                "checkpoint": "checkpoint-240",
+                "split": "V",
+                "input_condition": "real",
+                "decoding": {"repetition_penalty": 1.0},
+                "output": "ok",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    sc = tmp_path / "runs" / "sc_old"
+    sc.mkdir()
+    runs.set_status(sc, runs.DONE)
+    (sc / "scores.jsonl").write_text(
+        json.dumps({"run_id": "unpassed_gen"}) + "\n", encoding="utf-8"
+    )
+    med = tmp_path / "med"
+    med.mkdir()
+    (med / "medoid.json").write_text(json.dumps({"uid": 3347}), encoding="utf-8")
+
+    class _Cfg:
+        def get(self, key: str) -> Any:
+            return {
+                "generation.repetition_penalty": 1.0,
+                "scoring.forms": {"primary": "raw"},
+                "frozen.medoid": {"name": "medoid", "version": 1, "sha256": "abc"},
+                "passes.medoid": True,
+            }[key]
+
+    ran_gens: list[bool] = []
+    monkeypatch.setattr(p8, "run_gens", lambda *_a, **_k: ran_gens.append(True))
+    monkeypatch.setattr(runs, "pin_code", lambda *_a: "x")
+    monkeypatch.setattr(manifest, "write_manifest", lambda *_a, **_k: None)
+    monkeypatch.setattr(manifest, "finalize_manifest", lambda *_a, **_k: None)
+    monkeypatch.setattr(M, "frozen_split", lambda *_a, **_k: tmp_path / "split.csv")
+    monkeypatch.setattr(p7, "groups_of", lambda *_a, **_k: {1: ("V", 1)})
+    monkeypatch.setattr(frozen, "load_frozen", lambda *_a, **_k: med)
+    monkeypatch.setattr(p7monitor, "read_findings", lambda *_a, **_k: {"1": "normal"})
+
+    with pytest.raises(p8extras.P8ExtrasError, match="not in --gens"):
+        p8extras.extras_job(
+            _Cfg(),
+            tmp_path,
+            "p8-test",
+            gpus=["0"],
+            push=False,
+            tokenizer_factory=lambda: lambda s: s.split(),
+            reuse_gens=[],
+            reuse_scores=["sc_old"],
+        )
+    assert ran_gens == []
+
+
+def test_gen_job_masks_signals_during_failed_status_write(tmp_path: Path, monkeypatch) -> None:
+    """M1 part b: gen_job ignores SIGINT/SIGTERM while writing failed STATUS."""
+    pytest.importorskip("PIL")
+    import signal
+
+    from vlsft import generate as G
+    from vlsft import manifest, runs
+
+    class _Cfg:
+        def cfg6(self) -> str:
+            return "abcdef"
+
+        def get(self, key: str) -> Any:
+            return {
+                "generation.batch_size": 1,
+                "generation.repetition_penalty": 1.0,
+                "generation.max_new_tokens": 128,
+                "generation.autocast_bf16": True,
+                "model.max_pixels": 500000,
+                "model.min_pixels": 3136,
+            }[key]
+
+    seen_sigterm: list[Any] = []
+    orig_set = runs.set_status
+
+    def spy_set(folder: Path, status: str) -> None:
+        if status.startswith("failed"):
+            seen_sigterm.append(signal.getsignal(signal.SIGTERM))
+        orig_set(folder, status)
+
+    monkeypatch.setattr(runs, "set_status", spy_set)
+    monkeypatch.setattr(runs, "pin_code", lambda *_a: "x")
+    monkeypatch.setattr(manifest, "write_manifest", lambda *_a, **_k: None)
+    monkeypatch.setattr(manifest, "finalize_manifest", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        G, "decoding", lambda *_a, **_k: {"repetition_penalty": 1.0, "do_sample": False}
+    )
+    monkeypatch.setattr(
+        G, "effective_generation_config", lambda *_a, **_k: {"repetition_penalty": 1.0}
+    )
+
+    def _boom(*_a: Any, **_k: Any) -> Any:
+        raise KeyboardInterrupt("sig")
+
+    monkeypatch.setattr(G, "generate", _boom)
+
+    (tmp_path / "runs").mkdir()
+    with pytest.raises(KeyboardInterrupt):
+        G.gen_job(
+            _Cfg(),
+            tmp_path,
+            arm="A1",
+            seed=9000,
+            phase="pilot",
+            model=object(),
+            proc=object(),
+            cases=[],
+            slice_="V",
+            condition="real",
+            variant="img-c60",
+            inputs={},
+            parent_run="t1",
+            checkpoint="checkpoint-60",
+        )
+    assert seen_sigterm == [signal.SIG_IGN]
+    assert signal.getsignal(signal.SIGTERM) is not signal.SIG_IGN

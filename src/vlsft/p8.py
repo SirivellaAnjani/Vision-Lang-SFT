@@ -151,10 +151,10 @@ def run_cmd(
     from vlsft import watchdog
 
     del log_dir
-    if STOP.is_set():
-        raise P8Error(f"{what}: not started, the driver is stopping")
-    proc = subprocess.Popen(cmd, cwd=REPO, env=None if env is None else dict(env))
     with _LIVE_LOCK:
+        if STOP.is_set():
+            raise P8Error(f"{what}: not started, the driver is stopping")
+        proc = subprocess.Popen(cmd, cwd=REPO, env=None if env is None else dict(env))
         _LIVE.add(proc)
     stall = watchdog.Stall(watchdog.WARN_S, float("inf"))
     start = last_status = time.monotonic()
@@ -192,18 +192,38 @@ def run_cmd(
             _LIVE.discard(proc)
 
 
-def stop_all(wait_s: float = 60.0) -> None:
-    """Stop every live stage job (a signal only the driver got, e.g. ``kill <driver>``): no new
-    job starts; each live one gets SIGTERM, which its own handler turns into a failed STATUS."""
+def stop_all(wait_s: float = 60.0, grace_s: float | None = None) -> None:
+    """Stop every live stage job cleanly: no new job starts; wait up to ``grace_s`` (default
+    ``watchdog.KILL_WAIT_S``) for jobs that already received a foreground process-group signal
+    to mark their own folder and exit; then send SIGTERM only to survivors (e.g. ``kill <driver>``),
+    wait up to ``wait_s``, and kill any still alive (p8-guards recheck3 M1)."""
+    from vlsft import watchdog
+
     STOP.set()
     with _LIVE_LOCK:
         live = list(_LIVE)
+    if not live:
+        return
+    grace = watchdog.KILL_WAIT_S if grace_s is None else grace_s
+    deadline = time.monotonic() + max(0.0, grace)
     for proc in live:
-        if proc.poll() is None:
-            proc.terminate()
-    for proc in live:
+        if proc.poll() is not None:
+            continue
+        rem = max(0.0, deadline - time.monotonic())
         try:
-            proc.wait(timeout=wait_s)
+            proc.wait(timeout=rem)
+        except subprocess.TimeoutExpired:
+            pass
+    survivors = [proc for proc in live if proc.poll() is None]
+    for proc in survivors:
+        proc.terminate()
+    kill_deadline = time.monotonic() + max(0.0, wait_s)
+    for proc in survivors:
+        if proc.poll() is not None:
+            continue
+        rem = max(0.0, kill_deadline - time.monotonic())
+        try:
+            proc.wait(timeout=rem)
         except subprocess.TimeoutExpired:
             proc.kill()
 
@@ -334,15 +354,21 @@ def gen_cmds(
 
 
 def gen_head(root: Path, gen_id: str) -> dict[str, Any]:
-    """The first generation row's identity fields (every row of a pass shares them)."""
+    """The first generation row's identity fields plus row count (every row of a pass shares
+    the identity fields)."""
     path = root / "runs" / gen_id / "generations.jsonl"
     with path.open(encoding="utf-8") as fh:
-        row = json.loads(fh.readline())
+        first = fh.readline()
+        row = json.loads(first)
+        n = 1 + sum(1 for line in fh if line.strip())
     return {
         "gen": gen_id,
         "arm": row["arm"],
         "seed": row["seed"],
         "parent_run": row["parent_run"],
+        "checkpoint": row.get("checkpoint"),
+        "split": row.get("split"),
+        "n": n,
         "condition": row["input_condition"],
         "repetition_penalty": float(row["decoding"]["repetition_penalty"]),
     }
@@ -376,7 +402,7 @@ def run_gens(
     if len(set(lanes.values())) == 1:
         env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpus[0]}
         return [one(c, w, env) for _, c, w in cmds]
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 
     def lane(seed: int) -> list[str]:
         env = {**os.environ, "CUDA_VISIBLE_DEVICES": lanes[seed]}
@@ -385,8 +411,14 @@ def run_gens(
     ex = ThreadPoolExecutor(len(seeds))
     try:
         futures = [ex.submit(lane, s) for s in seeds]
+        done_f, _ = wait(futures, return_when=FIRST_EXCEPTION)
+        for f in done_f:
+            if f.exception() is not None:
+                f.result()
         results = [f.result() for f in futures]
-    except BaseException:  # stop the other lane's job too, before waiting for its thread
+    except Exception:  # normal lane failure: let the healthy sibling lane finish cleanly (m-1)
+        raise
+    except BaseException:  # interrupt (Ctrl-C/SIGTERM): stop sibling jobs after grace (M1)
         stop_all()
         raise
     finally:

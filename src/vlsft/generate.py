@@ -446,7 +446,22 @@ def gen_job(
         (folder / "gen_summary.json").write_text(json.dumps(summary, indent=2) + "\n", "utf-8")
         runs.set_status(folder, runs.DONE)
     except BaseException as e:
-        runs.set_status(folder, f"failed: {type(e).__name__}: {e}".splitlines()[0][:300])
+        import signal
+        import threading
+
+        # Mask termination signals during failed-STATUS write so a second signal cannot truncate
+        # STATUS or leave the folder at running (p8-guards recheck3 M1 / m-a).
+        saved_handlers: list[tuple[int, Any]] = []
+        if threading.current_thread() is threading.main_thread():
+            for name in ("SIGINT", "SIGHUP", "SIGTERM"):
+                sig = getattr(signal, name, None)
+                if sig is not None:
+                    saved_handlers.append((sig, signal.signal(sig, signal.SIG_IGN)))
+        try:
+            runs.set_status(folder, f"failed: {type(e).__name__}: {e}".splitlines()[0][:300])
+        finally:
+            for sig, prev in saved_handlers:
+                signal.signal(sig, prev)
         raise
     finally:
         manifest.finalize_manifest(folder, cfg)
