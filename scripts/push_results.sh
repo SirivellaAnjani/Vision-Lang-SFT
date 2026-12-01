@@ -63,6 +63,7 @@ NEVER_PUSH=(
   monitor_ids.csv spacy_tokenizer_check.json stop_check_samples.json
   p1_rendered_prompt.txt
   medoid_ranking.csv medoid_look_sheet.html medoid.json
+  pair_cache.jsonl judge_texts.jsonl radgraph_annotations.jsonl score_inputs.json
 )
 REQUIRED_IGNORES=(checkpoints/ secrets/ 'id_ecdsa*' '*_deploy' .netrc data/)
 

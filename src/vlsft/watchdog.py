@@ -209,7 +209,8 @@ def run_watched(
             while True:
                 try:
                     rc = proc.wait(timeout=poll_s)  # sleeps; never spins once output ends
-                    _stop(proc)  # no surviving child/grandchild in the process group may live on
+                    if rc:
+                        _stop(proc)  # R4: no child of a failed step may live on
                     break
                 except subprocess.TimeoutExpired:
                     pass
@@ -252,4 +253,8 @@ def run_watched(
             reader.join(timeout=5)
             raise
         reader.join(timeout=30)
+        if reader.is_alive():
+            # Leader exited 0, but a surviving grandchild still holds stdout open: reap the group.
+            _stop(proc)
+            reader.join(timeout=5)
     return rc, time.perf_counter() - start

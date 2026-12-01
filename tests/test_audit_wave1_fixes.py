@@ -47,7 +47,16 @@ def test_push_results_allowlist_covers_all_wave1_job_payloads() -> None:
 
 
 def test_push_results_never_pushes_protected_files() -> None:
-    for name in ("references.jsonl", "split.csv", "p1_rendered_prompt.txt", "medoid.json"):
+    for name in (
+        "references.jsonl",
+        "split.csv",
+        "p1_rendered_prompt.txt",
+        "medoid.json",
+        "pair_cache.jsonl",
+        "judge_texts.jsonl",
+        "radgraph_annotations.jsonl",
+        "score_inputs.json",
+    ):
         assert not _would_push(name)
 
 
