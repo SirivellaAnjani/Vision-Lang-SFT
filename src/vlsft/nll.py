@@ -13,6 +13,12 @@ and writes ``nll.csv`` (step, case_id, nll_sum, n_tokens) in its own job folder.
 ``--condition no_image`` scores an A1 run with the X-ray withheld (D-056; D-220 item 4 (c)): the
 same ``no_image`` rows as ``vlsft.generate --condition no_image`` and P8 (D-116 prompt, D-145
 type (i)). Its run ID carries ``noimg`` and its manifest the condition; P7 ignores it (report-only).
+
+``--condition opposite_label`` / ``same_label`` (D-255 item 2, plan §7.10) score an A1 run with
+each test case's D-039 donor X-ray (``--donor-map``: the ``vlsft.donor_maps`` run folder), the
+recipient's own prompt and target (``vlsft.donor_rows``); ``--slice T`` = T20 + T10 (D-196).
+Every job also writes ``grid.csv``: each row's ``image_grid_thw`` and image-token count (D-255
+item 3), read once at the first scored step.
 """
 
 from __future__ import annotations
@@ -34,7 +40,9 @@ from vlsft import model as M
 from vlsft import noimg_template as NT
 
 REPO = Path(__file__).resolve().parents[2]
-CONDITIONS = ("real", "no_image")  # the F5 input conditions (D-056)
+CONDITIONS = ("real", "no_image", "opposite_label", "same_label")  # D-056; donors: D-255
+DONOR_CONDITIONS = ("opposite_label", "same_label")
+SLICES = {"V": ("V",), "R": ("R",), "T10": ("T10",), "T20": ("T20",), "T": ("T20", "T10")}
 log = logging.getLogger("nll")
 
 
@@ -51,9 +59,27 @@ def resolve_condition(arm: str, condition: str | None) -> str:
     cond = condition or own_condition(arm)
     if cond not in CONDITIONS:
         raise SystemExit(f"--condition {cond!r}: F5 supports {CONDITIONS}")
-    if cond == "real" and not M.arm_has_image(arm):
-        raise SystemExit(f"--condition real: arm {arm} has no image input (D-054)")
+    if cond in ("real", *DONOR_CONDITIONS) and not M.arm_has_image(arm):
+        raise SystemExit(f"--condition {cond}: arm {arm} has no image input (D-054)")
     return cond
+
+
+def variant_code(cond: str) -> str:
+    """Run-ID code of a condition: noimg, mism-opp, mism-same (schema R9 + the donor pass)."""
+    if cond in DONOR_CONDITIONS:
+        tag = "opp" if cond == "opposite_label" else "same"
+        return f"{schema.CONDITION_TO_VARIANT['donor']}-{tag}"
+    return schema.CONDITION_TO_VARIANT[cond]
+
+
+def grid_record(row: Any, batch: Mapping[str, Any], image_pad_id: int) -> list[Any]:
+    """D-255 item 3: the batch's ``image_grid_thw`` (t, h, w) and its image-token count."""
+    g = batch.get("image_grid_thw")
+    n_tok = int((batch["input_ids"] == image_pad_id).sum())
+    if g is None:
+        return [row["case_id"], "", "", "", n_tok]
+    t, h, w = (int(x) for x in g.reshape(-1, 3)[0].tolist())
+    return [row["case_id"], t, h, w, n_tok]
 
 
 def check_image_content(batch: Mapping[str, Any], n_images: int, image_pad_id: int) -> None:
@@ -82,6 +108,7 @@ def per_case_nll(
     *,
     amp: bool = True,
     check: Callable[[Mapping[str, Any], Mapping[str, Any]], None] | None = None,
+    grid: list[list[Any]] | None = None,
 ) -> list[tuple[float, int]]:
     """(summed NLL in nats, target-token count) per row, in row order, model in eval mode.
     ``check(row, batch)`` runs on each collated batch before the model (C-1 for no-image)."""
@@ -99,6 +126,8 @@ def per_case_nll(
             check_image_content(batch, len(r["images"]), pad_id)
             if check is not None:
                 check(r, batch)
+            if grid is not None:
+                grid.append(grid_record(r, batch, pad_id))
             labels = batch.pop("labels").to(device)
             batch = {k: v.to(device) if hasattr(v, "to") else v for k, v in batch.items()}
             with torch.no_grad(), autocast(device, amp):
@@ -188,6 +217,9 @@ def nll_job(
     device: str = "cuda",
     dtype: Any = None,
     condition: str | None = None,
+    donor_of: Mapping[str, str] | None = None,
+    donor_pool: Mapping[str, Any] | None = None,
+    donor_map_sha: str | None = None,
 ) -> Path:
     """One F5 job: per-case NLL at step 0 (base) and at each checkpoint, in its own folder.
 
@@ -199,7 +231,10 @@ def nll_job(
     amp = True  # matches the Trainer's eval forward (bf16 autocast; generation_autocast_choice.md)
     cond = resolve_condition(arm, condition)
     own = cond == own_condition(arm)
-    base = slice_ if own else f"{slice_}-{schema.CONDITION_TO_VARIANT[cond]}"
+    base = slice_ if own else f"{slice_}-{variant_code(cond)}"
+    donor = cond in DONOR_CONDITIONS
+    if donor and (donor_of is None or donor_pool is None or donor_map_sha is None):
+        raise SystemExit(f"--condition {cond} needs --donor-map (D-039 map, D-255 item 2)")
     tag = train_meta.get("variant")
     run_id = runs.build_run_id(
         phase=train_meta["phase"],
@@ -222,6 +257,9 @@ def nll_job(
     try:
         if noimg:  # inside try: a bad golden file still ends in STATUS failed
             inputs = {**inputs, **NT.golden_input_hash()}
+        if donor:
+            inputs = {**inputs, f"donor_map_{cond}.csv": donor_map_sha}
+            summary["donor_map_sha256"] = donor_map_sha
         manifest.write_manifest(
             folder,
             cfg,
@@ -248,6 +286,15 @@ def nll_job(
             ckpts = [c for c in ckpts if int(c.name.split("-")[1]) in set(steps)]
         todo: list[tuple[int, Path | None]] = [(0, None)] if step0 else []
         todo += [(int(c.name.split("-")[1]), c) for c in ckpts]
+
+        def rows() -> Any:
+            if donor:
+                from vlsft.donor_rows import iter_donor_rows
+
+                return iter_donor_rows(cases, arm, donor_of, donor_pool)
+            return M.iter_rows(cases, arm, cond)
+
+        grid: list[list[Any]] = []
         with (folder / "nll.csv").open("x", encoding="utf-8", newline="") as fh:
             w = csv.writer(fh, lineterminator="\n")
             w.writerow(["step", "case_id", "nll_sum", "n_tokens"])
@@ -261,8 +308,19 @@ def nll_job(
                 else:
                     model, _ = M.load_trained(model_dir, ckpt, cfg, dtype, device)
                 pairs = per_case_nll(
-                    model, proc, M.iter_rows(cases, arm, cond), device, amp=amp, check=check
+                    model,
+                    proc,
+                    rows(),
+                    device,
+                    amp=amp,
+                    check=check,
+                    grid=grid if not grid else None,
                 )
+                if grid and not (folder / "grid.csv").exists():
+                    with (folder / "grid.csv").open("x", encoding="utf-8", newline="") as gh:
+                        gw = csv.writer(gh, lineterminator="\n")
+                        gw.writerow(["case_id", "t", "h", "w", "n_image_tokens"])
+                        gw.writerows(grid)
                 for c, (x, tok) in zip(cases, pairs, strict=True):
                     w.writerow([step, c.uid, repr(x), tok])
                 fh.flush()
@@ -290,14 +348,18 @@ def nll_job(
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m vlsft.nll", description=__doc__.splitlines()[0])
     p.add_argument("--train-run", type=Path, required=True, help="runs/<train run ID> folder")
-    p.add_argument("--slice", default="V", choices=("V", "R", "T10", "T20"))
+    p.add_argument("--slice", default="V", choices=tuple(SLICES), help="T = T20 + T10 (D-196)")
     p.add_argument("--steps", type=int, nargs="*", help="checkpoint steps (default: all + 0)")
     p.add_argument("--no-step0", action="store_true", help="skip the base-model reference")
     p.add_argument(
         "--condition",
         default=None,
         choices=CONDITIONS,
-        help="default: the arm's own (A1 real, Bt no_image); no_image on A1 = D-056 pass",
+        help="default: the arm's own (A1 real, Bt no_image); no_image on A1 = D-056 pass; "
+        "opposite_label / same_label = D-039 donor X-ray (D-255), with --donor-map",
+    )
+    p.add_argument(
+        "--donor-map", type=Path, default=None, help="the vlsft.donor_maps run folder (runs/<ID>)"
     )
     p.add_argument("--out-file", type=Path, default=None, help="write the job folder path here")
     a = p.parse_args(argv)
@@ -306,7 +368,23 @@ def main(argv: list[str] | None = None) -> int:
     require_one_gpu()
     cfg, root, arm, seed, train_meta = job_config(a.train_run)
     resolve_condition(arm, a.condition)  # refuse before loading data
-    cases, inputs = M.load_cases(cfg, root, [a.slice])
+    slices = SLICES[a.slice]
+    loaded, inputs = M.load_cases(cfg, root, list(slices))
+    cases = sorted((c for s in slices for c in loaded[s]), key=lambda c: c.uid)
+    donor_of = pool = sha = None
+    if a.condition in DONOR_CONDITIONS:
+        if a.donor_map is None:
+            raise SystemExit(f"--condition {a.condition} needs --donor-map")
+        import hashlib
+
+        from vlsft.donor_maps import FILES, read_map
+
+        path = a.donor_map / FILES[a.condition]
+        donor_of = {r: row["donor_uid"] for r, row in read_map(path).items()}
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        if slices != ("T20", "T10"):
+            raise SystemExit("donor conditions run on the test slice (--slice T, D-255)")
+        pool = {str(c.uid): c for c in cases}
     folder = nll_job(
         cfg,
         root,
@@ -315,12 +393,15 @@ def main(argv: list[str] | None = None) -> int:
         train_meta=train_meta,
         train_run=a.train_run,
         model_dir=root / "models" / M.MODEL_NAME,
-        cases=cases[a.slice],
+        cases=cases,
         slice_=a.slice,
         inputs=inputs,
         steps=a.steps,
         step0=not a.no_step0,
         condition=a.condition,
+        donor_of=donor_of,
+        donor_pool=pool,
+        donor_map_sha=sha,
     )
     if a.out_file:
         a.out_file.write_text(str(folder) + "\n", encoding="utf-8")
