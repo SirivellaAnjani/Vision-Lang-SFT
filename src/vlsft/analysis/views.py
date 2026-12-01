@@ -230,13 +230,24 @@ def conditional_tost(
     """Both TOST legs (studentized, percentile; D-038) on the conditional case set, at ``level``,
     on the family's shared index draw."""
     x = np.where(np.asarray(cond, dtype=bool), dbar, np.nan)
+    ok = np.isfinite(x)
+    n_cond = int(ok.sum())
+    if n_cond < 2:
+        return {
+            "n": n_cond,
+            "mean": float(x[ok][0]) if n_cond == 1 else float("nan"),
+            "degenerate": True,
+            "passed": False,
+            "p": {"studentized": 1.0, "percentile": 1.0},
+            "level": level,
+        }
     sums = cluster_sums(x, None, groups)
     dr = bootstrap_draws(sums, idx)
     m, se = float(dr.m_hat[0]), float(dr.se_hat[0])
     alpha = (1 - level) / 2
     if dr.degenerate[0]:
         return {
-            "n": int(np.isfinite(x).sum()),
+            "n": n_cond,
             "mean": m,
             "degenerate": True,
             "passed": False,
@@ -249,7 +260,7 @@ def conditional_tost(
     }
     si = studentized_interval(m, se, dr.rstar[:, 0], dr.sestar[:, 0], level)
     return {
-        "n": int(np.isfinite(x).sum()),
+        "n": n_cond,
         "mean": m,
         "degenerate": False,
         "level": level,
@@ -276,6 +287,19 @@ def zero_entity_condition(
     (``gate_fn(case_mask, level)``); ``holds`` False -> the pass reads ZERO_ENTITY_TEXT."""
     t = conditional_tost(dbar, cond, groups, idx, delta, level)
     case_mask = np.asarray(cond, dtype=bool) & np.isfinite(dbar)
+    if int(case_mask.sum()) < 2:
+        g = (
+            {"passed": False, "n_cases": int(case_mask.sum()), "fail_wording": ZERO_ENTITY_TEXT}
+            if gate_fn is not None
+            else None
+        )
+        return {
+            "tost": t,
+            "gate": g,
+            "holds": False,
+            "gate_run": False,
+            "override": ZERO_ENTITY_TEXT,
+        }
     g = gate_fn(case_mask, level) if gate_fn is not None else None
     # D-242 needs both TOST legs AND D-147's gate on the conditional set; no gate = not shown
     holds = bool(t["passed"] and g is not None and g.get("passed"))

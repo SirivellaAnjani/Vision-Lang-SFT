@@ -19,6 +19,7 @@ from vlsft.analysis import mismatch as Mm
 from vlsft.analysis import table as AT
 from vlsft.analysis import typei as T1
 from vlsft.analysis import typeii as T2
+from vlsft.analysis import verdicts as VD
 from vlsft.analysis import views as VW
 from vlsft.analysis import worst_case as WC
 from vlsft.analysis.table import BT, DONOR_OPP, IMAGE, NO_IMAGE, Cases, Table
@@ -837,3 +838,425 @@ def test_d283_score_schema_compatibility(tmp_path: Path):
     assert mc["1000"]["cap_hit"] == 0
     ret = MF.retention(loaded, "rougeL_f1", [IMAGE, NO_IMAGE])
     assert ret["A1/real/None"]["missing_values"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for Rule 15 review fixes (M-1, M-2, N-C2, N-M1, m-3..m-5)
+# ---------------------------------------------------------------------------
+
+
+def _real_masked_gate_for_table(
+    table: Table, cases: Cases, cell: tuple[str, str, str | None], idx: np.ndarray
+):
+    arm = cell[0]
+    cond = cell[1]
+    dpass = cell[2]
+    prefix = f"text {arm} {cond}"
+    del dpass
+    assign = {}
+    prows = []
+    for seed in SEEDS:
+        assign[seed] = []
+        for idx_i, uid in enumerate(cases.ids):
+            if idx_i % 2 == 0:
+                kind = ("fp1", "fn", "lat", "fp2")[(idx_i // 2) % 4]
+                assign[seed].append(
+                    {"uid": uid, "type": kind, "original": f"{prefix} {uid} s{seed}"}
+                )
+                prows.append(
+                    {
+                        "arm": arm,
+                        "form": "stripped",
+                        "label": f"d147-{kind}",
+                        "case_id": uid,
+                        "seed": seed,
+                        "rougeL_f1": 0.1,
+                        "radgraph_partial": 0.1,
+                        "green_sig_count": 8.0,
+                    }
+                )
+    sums = {seed: {"pools": {"fp1": 12, "fn": 12, "lat": 12, "fp2": 12}} for seed in SEEDS}
+    originals = {m: table.values(m, cell) for m in METRICS}
+    perturbed = {
+        m: G.perturbed_from_rows(
+            table,
+            prows,
+            m,
+            rate=0.5,
+            form="stripped",
+            comparator=cell,
+            assignments=assign,
+            summaries=sums,
+        )
+        for m in METRICS
+    }
+    return G.make_masked_gate_fn(
+        originals,
+        perturbed,
+        cases.group,
+        idx,
+        MARGINS,
+        rate=0.5,
+    )
+
+
+@pytest.mark.parametrize("mode", ["normal_all_zero", "all_none", "all_pass"])
+def test_m1_real_masked_gate_empty_and_populated_conditional_sets(mode: str):
+    cases = _make_cases(12)  # 12 normal, 12 abnormal
+    n, s = cases.n, len(SEEDS)
+    rng = np.random.default_rng(101)
+    tiny = rng.normal(0.0, 0.001, (n, s))
+    img = {"rougeL_f1": 0.5 + tiny, "radgraph_partial": 0.5 + tiny, "green_sig_count": 1.0 + tiny}
+    don = {
+        "rougeL_f1": 0.5 + 0 * tiny,
+        "radgraph_partial": 0.5 + 0 * tiny,
+        "green_sig_count": 1.0 + 0 * tiny,
+    }
+    if mode == "normal_all_zero":
+        zero_ent = np.array([True] * 12 + [False] * 12, dtype=object)
+    elif mode == "all_none":
+        zero_ent = np.full(n, None, dtype=object)
+    else:
+        zero_ent = np.array([i in (0, 12) for i in range(n)], dtype=object)
+
+    sr, gr = _score_matrix_to_rows(cases, {IMAGE: img, DONOR_OPP: don}, zero_entity_flags=zero_ent)
+    table = Table.build(cases, SEEDS, sr, gr)
+    rb, rp, _, rd = _rngs(102)
+    idx = T1.family_indices(rb, cases.n_groups, 1000)
+    real_gate = _real_masked_gate_for_table(table, cases, DONOR_OPP, idx)
+
+    res = Mm.mismatched(
+        table,
+        METRICS,
+        margins=MARGINS,
+        epsilon=None,
+        alpha=0.05,
+        n_boot=1000,
+        n_perm=1000,
+        rng_boot=rb,
+        rng_donor=rd,
+        rng_perm=rp,
+        gate_fn=real_gate,
+        strict=STRICT,
+        grids=GRIDS,
+        perm_batch=1000,
+    )
+    rg = res["metrics"]["radgraph_partial"]
+    cond_m = rg["condition"]["these_models"]
+    if mode == "normal_all_zero":
+        assert cond_m["holds"] is False
+        assert cond_m["failing_sets"] == ["normal<-abnormal"]
+        assert cond_m["sets"]["normal<-abnormal"]["n"] == 0
+        assert cond_m["sets"]["normal<-abnormal"]["gate"]["passed"] is False
+        assert rg["wording"]["row"] == "overridden"
+    elif mode == "all_none":
+        assert cond_m["holds"] is False
+        assert cond_m["failing_sets"] == ["pooled", "normal<-abnormal", "abnormal<-normal"]
+        assert rg["wording"]["row"] == "overridden"
+    else:
+        assert cond_m["holds"] is True
+        assert rg["wording"]["row"] == "equiv_both"
+        assert cond_m["sets"]["normal<-abnormal"]["gate"]["pools_per_seed"][1000]["fp1"] == 12
+
+
+def test_m1_make_entity_condition_fn_absent_flags_no_crash_and_real_gate():
+    cases = _make_cases(12)
+    n, s = cases.n, len(SEEDS)
+    rng = np.random.default_rng(103)
+    tiny = rng.normal(0.0, 0.001, (n, s))
+    img = {"rougeL_f1": 0.5 + tiny, "radgraph_partial": 0.5 + tiny, "green_sig_count": 1.0 + tiny}
+    cmp_m = {
+        "rougeL_f1": 0.5 + 0 * tiny,
+        "radgraph_partial": 0.5 + 0 * tiny,
+        "green_sig_count": 1.0 + 0 * tiny,
+    }
+    # Absent rg_ref_zero_entities -> all unknown -> all-False mask must not crash cluster_sums/gate
+    sr, gr = _score_matrix_to_rows(cases, {IMAGE: img, NO_IMAGE: cmp_m})
+    table = Table.build(cases, SEEDS, sr, gr)
+    rb, rp, rt, _ = _rngs(104)
+    idx = T1.family_indices(rb, cases.n_groups, 1000)
+    deltas_2d = {
+        m: (cmp_m[m] - img[m]) if m == "green_sig_count" else (img[m] - cmp_m[m]) for m in METRICS
+    }
+    originals = {m: table.values(m, NO_IMAGE) for m in METRICS}
+    assign = {
+        seed: [
+            {
+                "uid": cases.ids[i],
+                "type": ("fp1", "fn", "lat", "fp2")[i % 4],
+                "original": f"text A1 no_image {cases.ids[i]} s{seed}",
+            }
+            for i in range(0, n, 2)
+        ]
+        for seed in SEEDS
+    }
+    prows = [
+        {
+            "arm": "A1",
+            "form": "stripped",
+            "label": f"d147-{('fp1', 'fn', 'lat', 'fp2')[i % 4]}",
+            "case_id": cases.ids[i],
+            "seed": seed,
+            "rougeL_f1": 0.1,
+            "radgraph_partial": 0.1,
+            "green_sig_count": 8.0,
+        }
+        for seed in SEEDS
+        for i in range(0, n, 2)
+    ]
+    pert = {
+        m: G.perturbed_from_rows(
+            table,
+            prows,
+            m,
+            rate=0.5,
+            form="stripped",
+            comparator=NO_IMAGE,
+            assignments=assign,
+        )
+        for m in METRICS
+    }
+    comp = {m: np.ones(n, dtype=bool) for m in METRICS}
+    real_gate = G.make_gate_fn(originals, pert, comp, cases.group, idx, MARGINS)
+    cond_gate = lambda mask, lv: G.gate(  # noqa: E731
+        "radgraph_partial",
+        originals["radgraph_partial"],
+        pert["radgraph_partial"],
+        mask,
+        cases.group,
+        idx,
+        delta=MARGINS["radgraph_partial"],
+        level=lv,
+    )
+    cond_fn = VW.make_entity_condition_fn(
+        table, deltas_2d, cases.group, idx, margins=MARGINS, gate_fn=cond_gate
+    )
+    res = T1.type_i(
+        table,
+        METRICS,
+        margins=MARGINS,
+        strict=STRICT,
+        grids=GRIDS,
+        alpha=0.05,
+        n_boot=1000,
+        n_perm=1000,
+        rng_boot=rb,
+        rng_perm=rp,
+        rng_two_level=rt,
+        gate_fn=real_gate,
+        condition_fn=cond_fn,
+        perm_batch=1000,
+    )
+    rg = res["metrics"]["radgraph_partial"]
+    assert rg["condition"]["models"]["holds"] is False
+    assert rg["wording"]["text"] == VW.ZERO_ENTITY_TEXT
+
+
+@pytest.mark.parametrize("contrast", ["type_i", "mismatched"])
+def test_m2_sig_within_voided_by_wc_superiority_reversal_unclaims_d268(contrast: str):
+    cases = _make_cases(16)
+    n, s = cases.n, len(SEEDS)
+    rng = np.random.default_rng(111)
+    # Complete cases: cmp-img = +0.5 -> sig_within on δ = 10.0!
+    # Missing image on cases 0..2 in seed 0 (comparator=1.0), while cases 3..5 have 120.0 in BOTH
+    # arms -> p95 fill = 120.0 flips wc mean negative (same_dir=False, p_combined=1.0) while
+    # worst-case mean stays within +/-10.0 so both CC and WC TOSTs pass!
+    wide_margins = {**MARGINS, "green_sig_count": 10.0}
+    wide_strict = {**STRICT, "green_sig_count": 1.0}
+    wide_grids = {**GRIDS, "green_sig_count": (5.0, 10.0)}
+
+    g_img = np.full((n, s), 1.0) + rng.normal(0.0, 0.02, (n, s))
+    g_cmp = g_img + 0.5 + rng.normal(0.0, 0.02, (n, s))
+    # Moderate high errors on 2 normal + 2 abnormal complete cases so p95=12.0, while 5 normal + 5
+    # abnormal cases missing in image seed 0 -> each wc case shifts by -2.2, giving mean_wc < 0
+    # with tiny SE so both CC & WC studentized/percentile TOSTs easily pass within ±10.0 at 95%!
+    g_img[5:7, :] = 12.0
+    g_cmp[5:7, :] = 12.5 + rng.normal(0.0, 0.02, (2, s))
+    g_img[21:23, :] = 12.0
+    g_cmp[21:23, :] = 12.5 + rng.normal(0.0, 0.02, (2, s))
+    g_img[:5, 0] = np.nan
+    g_img[16:21, 0] = np.nan
+
+    tiny = rng.normal(0.0, 0.001, (n, s))
+    img = {"rougeL_f1": 0.5 + tiny, "radgraph_partial": 0.5 + tiny, "green_sig_count": g_img}
+    cmp_m = {
+        "rougeL_f1": 0.5 + 0 * tiny,
+        "radgraph_partial": 0.5 + 0 * tiny,
+        "green_sig_count": g_cmp,
+    }
+    cell = NO_IMAGE if contrast == "type_i" else DONOR_OPP
+    sr, gr = _score_matrix_to_rows(cases, {IMAGE: img, cell: cmp_m})
+    table = Table.build(cases, SEEDS, sr, gr)
+    rb, rp, rt, rd = _rngs(112)
+    if contrast == "type_i":
+        res = T1.type_i(
+            table,
+            METRICS,
+            margins=wide_margins,
+            strict=wide_strict,
+            grids=wide_grids,
+            alpha=0.05,
+            n_boot=1000,
+            n_perm=2000,
+            rng_boot=rb,
+            rng_perm=rp,
+            rng_two_level=rt,
+            gate_fn=_always_pass_gate,
+            perm_batch=1000,
+        )
+    else:
+        res = Mm.mismatched(
+            table,
+            METRICS,
+            margins=wide_margins,
+            epsilon=None,
+            alpha=0.05,
+            n_boot=1000,
+            n_perm=2000,
+            rng_boot=rb,
+            rng_donor=rd,
+            rng_perm=rp,
+            gate_fn=_always_pass_gate,
+            strict=wide_strict,
+            grids=wide_grids,
+            perm_batch=1000,
+        )
+    g = res["metrics"]["green_sig_count"]
+    assert g["worst_case"]["complete_case_verdict"]["row"] == "sig_within"
+    assert g["worst_case"]["same_direction"] is False
+    assert g["these_models"]["significant"] is False
+    assert g["wording"]["row"] == "overridden"
+    assert g["wording"]["text"] == WC.MISSING_ROBUST_TEXT
+    # M-2: must NOT emit a claimed cell!
+    assert (
+        g["d268_95_column"]["these_models"]["cell"] == "within ±δ at 95% (description, not a claim)"
+    )
+    assert g["d268_95_column"]["procedure"]["cell"] == "within ±δ at 95% (description, not a claim)"
+
+
+def test_nc2_differing_steps_in_mismatched():
+    cases = _make_cases(24)
+    n, s = cases.n, len(SEEDS)
+    rng = np.random.default_rng(130)
+    # Give rougeL_f1 small pooled case variance (models step 1, 96.67%) vs large between-seed
+    # variance (MoM TOST p larger than radgraph/green -> procedure step 3, 90.0%!), and
+    # radgraph_partial at models step 3 (90%) and procedure step 1 (96.67%).
+    rl_d = np.repeat(np.array([0.008, -0.008, 0.008, -0.008, 0.0])[None, :], n, axis=0)
+    rl_d += rng.normal(0.0, 0.0002, (n, s))
+    rg_d = rng.normal(0.0, 0.005, (n, s))
+    g_d = rng.normal(0.0, 0.01, (n, s))
+    # Nudge rg case mean on 1 donor cluster while keeping seed means tightly centered at 0.
+    rg_d[:2, :] = 0.018
+    img = {"rougeL_f1": 0.5 + rl_d, "radgraph_partial": 0.5 + rg_d, "green_sig_count": 1.0 + g_d}
+    don = {
+        "rougeL_f1": 0.5 + 0 * rl_d,
+        "radgraph_partial": 0.5 + 0 * rg_d,
+        "green_sig_count": 1.0 + 0 * g_d,
+    }
+    sr, gr = _score_matrix_to_rows(cases, {IMAGE: img, DONOR_OPP: don})
+    table = Table.build(cases, SEEDS, sr, gr)
+    rb, rp, _, rd = _rngs(131)
+
+    def step_sensitive_gate(metric: str, level: float, *_a: Any) -> dict[str, Any]:
+        # Fail only at the strict 96.67% step (> 0.96), pass at 95% and 90%!
+        if metric == "radgraph_partial" and level > 0.96:
+            return {
+                "passed": False,
+                "dose_shortfall": False,
+                "fail_wording": "undetermined: insensitive at δ",
+            }
+        return _always_pass_gate(metric, level)
+
+    res = Mm.mismatched(
+        table,
+        METRICS,
+        margins=MARGINS,
+        epsilon=None,
+        alpha=0.05,
+        n_boot=1000,
+        n_perm=1000,
+        rng_boot=rb,
+        rng_donor=rd,
+        rng_perm=rp,
+        gate_fn=step_sensitive_gate,
+        strict=STRICT,
+        grids=GRIDS,
+        perm_batch=1000,
+    )
+    rg = res["metrics"]["radgraph_partial"]
+    assert rg["these_models"]["tost"]["level"] < rg["procedure"]["tost"]["level"]
+    assert rg["these_models"]["gates"]["pooled"]["passed"] is True
+    assert rg["procedure"]["gates"]["pooled"]["passed"] is False
+    assert rg["wording"]["row"] == "equiv_models"
+    assert (
+        rg["d268_95_column"]["procedure"]["cell"] == "within ±δ at 95% (description, not a claim)"
+    )
+
+
+def test_minor_fixes_m3_m4_m5_nm1():
+    # m-5: verdicts.wording sig_within checks within_procedure & gate_procedure for level wording
+    w = VD.wording(
+        "radgraph_partial",
+        delta=0.01,
+        sig_models=True,
+        sig_procedure=True,
+        tost_models="equivalent",
+        within_procedure=False,
+        gate_models={"passed": True},
+        gate_procedure={"passed": True},
+    )
+    assert w["row"] == "sig_within"
+    assert "undetermined for the procedure" in w["text"]
+
+    # N-M1 / m-6: zero_entity_condition with PASSING TOST and gate_fn=None must NOT hold!
+    groups = np.arange(12)
+    idx = T1.family_indices(np.random.default_rng(1), 12, 1000)
+    dbar = np.linspace(-0.002, 0.002, 12)
+    z = VW.zero_entity_condition(
+        dbar, np.ones(12, dtype=bool), groups, idx, delta=0.02, level=0.90, gate_fn=None
+    )
+    assert z["tost"]["passed"] is True
+    assert z["gate_run"] is False
+    assert z["holds"] is False
+    assert z["override"] == VW.ZERO_ENTITY_TEXT
+
+    # m-3 & m-4: constant nonzero degenerate GREEN with D-279 reversal, strict=None, D-209 note
+    cases = _make_cases(12)
+    n, s = cases.n, len(SEEDS)
+    g_img = np.full((n, s), 1.0)
+    g_cmp = np.full((n, s), 1.5)  # constant +0.5 -> degenerate & sig
+    g_img[3:6, :] = 30.0
+    g_cmp[3:6, :] = 30.5
+    g_img[:3, 0] = np.nan
+    rng = np.random.default_rng(140)
+    tiny = rng.normal(0.0, 0.001, (n, s))
+    img = {"rougeL_f1": 0.5 + tiny, "radgraph_partial": 0.5 + tiny, "green_sig_count": g_img}
+    don = {
+        "rougeL_f1": 0.5 + 0 * tiny,
+        "radgraph_partial": 0.5 + 0 * tiny,
+        "green_sig_count": g_cmp,
+    }
+    sr, gr = _score_matrix_to_rows(cases, {IMAGE: img, DONOR_OPP: don})
+    table = Table.build(cases, SEEDS, sr, gr)
+    rb, rp, _, rd = _rngs(141)
+    res = Mm.mismatched(
+        table,
+        METRICS,
+        margins=MARGINS,
+        epsilon=None,
+        alpha=0.05,
+        n_boot=1000,
+        n_perm=1000,
+        rng_boot=rb,
+        rng_donor=rd,
+        rng_perm=rp,
+        gate_fn=_always_pass_gate,
+        strict=None,
+        perm_batch=1000,
+    )
+    assert "strict tier: not computed" in res["metrics"]["rougeL_f1"]["wording"]["text"]
+    assert "string-identical output pairs" in res["metrics"]["green_sig_count"]["degenerate_note"]
+    assert any(
+        "superiority statement removed" in n_
+        for n_ in res["metrics"]["green_sig_count"]["wording"]["notes"]
+    )

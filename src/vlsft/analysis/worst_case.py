@@ -111,13 +111,16 @@ def reconcile_verdict(
     sig_proc_cc: bool,
     within_proc_cc: bool,
     same_dir: bool,
+    sig_models_cc: bool = False,
 ) -> dict[str, Any]:
     """Reconcile complete-case vs D-279 combined wording (G-32 O3+s).
 
     If complete-case alone would claim superiority or equivalence and the combined/worst-case check
     does not preserve that models-level claim, emit ``MISSING_ROBUST_TEXT`` (counted as not
     rejected). For P-6 ``sig_within``, keep superiority when superiority remains robust in both
-    views and only the ``< delta`` part drops out.
+    views and only the ``< delta`` part drops out. For a D-209 ``degenerate`` metric whose
+    constant nonzero superiority fails worst-case, keep the D-209 degenerate row (without the
+    superiority clause) and note the withdrawal under D-279.
     """
     cc_row = cc_words["row"]
     comb_row = comb_words["row"]
@@ -155,6 +158,11 @@ def reconcile_verdict(
             return {"row": "overridden", "text": MISSING_ROBUST_TEXT, "notes": notes}
         if cc_row == "equiv_both" and comb_row == "equiv_models":
             notes.append("procedure equivalence claim not robust to missing outputs")
+        return {"row": comb_row, "text": comb_words["text"], "notes": notes}
+
+    if cc_row == "degenerate" and sig_models_cc and not sig_models_comb:
+        reason = "worst-case direction reversed" if not same_dir else "under D-279 worst-case check"
+        notes.append(f"superiority statement removed ({reason}): {MISSING_ROBUST_TEXT}")
         return {"row": comb_row, "text": comb_words["text"], "notes": notes}
 
     return {"row": comb_row, "text": comb_words["text"], "notes": notes}

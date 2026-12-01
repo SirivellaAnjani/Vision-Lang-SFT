@@ -352,22 +352,6 @@ def contrast_core(
             comp_proc = comp_models | {"mom": p3_cc[m]["mom"], "worst_case_mom": w["tost_mom"]}
         else:
             comp_proc = comp_models | {"mom": p3_cc[m]["mom"]}
-        claimed_models = (
-            tost_verdict_m == "equivalent"
-            and bool(gate_models and gate_models.get("passed"))
-            and (cond_m is None or cond_m["holds"])
-        )
-        claimed_proc = (
-            claimed_models and within_proc and bool(gate_proc and gate_proc.get("passed"))
-        )
-        d268 = {
-            "these_models": V.d268_cell(
-                comp_models, claimed=claimed_models, level=level_models, degenerate=row.degenerate
-            ),
-            "procedure": V.d268_cell(
-                comp_proc, claimed=claimed_proc, level=level_proc, degenerate=row.degenerate
-            ),
-        }
         note = (degenerate_notes or {}).get(m) or row.degenerate_note
         sig_models = bool(sup_models.rejected[j]) and trust[m]
         sig_proc = bool(sup_proc.rejected[j]) and trust[m]
@@ -388,6 +372,16 @@ def contrast_core(
             untrusted=not trust[m],
             override=cond_override,
         )
+        if (
+            cond_m is not None
+            and cond_m["holds"]
+            and cond_p is not None
+            and not cond_p["holds"]
+            and pt["verdict"] == "equivalent"
+        ):
+            words = dict(words) | {
+                "notes": [*words["notes"], "procedure margin not robust to zero-entity references"]
+            }
         wc_report = None
         if m in wc_arms:
             w = wc_arms[m]
@@ -461,9 +455,6 @@ def contrast_core(
             wc_iv_m, _ = _tost_interval_at(
                 w["dbar"], groups, idx_shared, wc_tost_m.level, degenerate=wrow.degenerate
             )
-            wc_comb_iv_m, _ = _tost_interval_at(
-                w["dbar"], groups, idx_shared, level_models, degenerate=wrow.degenerate
-            )
             wc_gate_m = gate_fn(m, wc_tost_m.level) if gate_fn else None
             wc_gate_p = gate_fn(m, wc_proc_tost["level"]) if gate_fn else None
             wc_margin = _margin_rows(wc_iv_m, margins[m], strict[m], grids[m])
@@ -490,6 +481,7 @@ def contrast_core(
                 sig_proc_cc=sig_p_cc,
                 within_proc_cc=within_p_cc,
                 same_dir=w["same_dir"],
+                sig_models_cc=sig_m_cc,
             )
             wc_report = {
                 "n": wrow.n_complete,
@@ -509,7 +501,7 @@ def contrast_core(
                     "tost_p": wrow.tost_p,
                     "tost_step": wc_tost_m.step,
                     "tost_level": wc_tost_m.level,
-                    "tost_interval": {k: list(v) for k, v in wc_comb_iv_m.items()},
+                    "tost_interval": {k: list(v) for k, v in wc_iv_m.items()},
                     "tost_verdict": wc_tv,
                 },
                 "procedure": {
@@ -518,20 +510,49 @@ def contrast_core(
                     "p_holm_adjusted": float(wc_sup_p.adjusted[j]),
                     "significant": bool(wc_sup_p.rejected[j]) and trust[m] and not wrow.degenerate,
                     "tost_mom": w["tost_mom"],
+                    "tost_step": wc_proc_tost["step"],
+                    "tost_level": wc_proc_tost["level"],
                     "tost_verdict": wc_proc_tost["verdict"],
-                    "mom_interval": list(mom.interval(w["mom"], level_proc)),
+                    "mom_interval": list(mom.interval(w["mom"], wc_proc_tost["level"])),
                 },
                 "verdict": wc_words,
                 "complete_case_verdict": cc_words,
             }
-        borderline = (
-            row.p_perm_borderline
-            if not wc_arms
-            else bool(
-                abs(p_models_comb[m] - alpha / (len(metrics) - sup_models.step[j] + 1))
-                <= 2 * (0.0 if models_p is not None else row.p_perm_mc_se)
-            )
+        claimed_models = (
+            tost_verdict_m == "equivalent"
+            and bool(gate_models and gate_models.get("passed"))
+            and (cond_m is None or cond_m["holds"])
+            and words["row"] != "overridden"
         )
+        claimed_proc = (
+            claimed_models
+            and within_proc
+            and bool(gate_proc and gate_proc.get("passed"))
+            and (words["row"] != "sig_within" or (sig_proc and not row.degenerate))
+        )
+        d268 = {
+            "these_models": V.d268_cell(
+                comp_models, claimed=claimed_models, level=level_models, degenerate=row.degenerate
+            ),
+            "procedure": V.d268_cell(
+                comp_proc, claimed=claimed_proc, level=level_proc, degenerate=row.degenerate
+            ),
+        }
+        if not wc_arms:
+            borderline = row.p_perm_borderline
+        else:
+            if m in wc_arms:
+                w = wc_arms[m]
+                if models_p is not None or not w["same_dir"]:
+                    mc_se = 0.0
+                elif w["p_models_raw"] >= p_models_cc[m]:
+                    mc_se = w["row"].p_perm_mc_se
+                else:
+                    mc_se = row.p_perm_mc_se
+            else:
+                mc_se = 0.0 if models_p is not None else row.p_perm_mc_se
+            cut = alpha / (len(metrics) - sup_models.step[j] + 1)
+            borderline = bool(abs(p_models_comb[m] - cut) <= 2 * mc_se)
         out[m] = {
             "n_complete": row.n_complete,
             "n_cases": int(np.asarray(groups).size),

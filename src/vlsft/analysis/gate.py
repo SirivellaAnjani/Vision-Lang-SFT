@@ -395,6 +395,7 @@ def restrict(pert: Perturbed, mask: np.ndarray, *, rate: float) -> Perturbed:
         kind=np.where(keep, pert.kind, None),
         n_inj=n_inj,
         N=n,
+        pools=pert.pools,
     )
 
 

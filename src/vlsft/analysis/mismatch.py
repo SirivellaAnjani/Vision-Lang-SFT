@@ -50,6 +50,7 @@ from vlsft.analysis.typei import (
     PERM_BATCH,
     _margin_rows,
     _tost_interval_at,
+    degenerate_notes_for,
     family_indices,
     seed_averaged,
 )
@@ -332,21 +333,31 @@ def _eval_mismatched_entity_condition(
     sets_out: dict[str, Any] = {}
 
     pooled_cond = cond_mask & np.isfinite(dbar_rg)
-    if int(pooled_cond.sum()) < 2:
+    n_pool_cond = int(pooled_cond.sum())
+    if n_pool_cond < 2:
         pool_tost = {
-            "n": int(pooled_cond.sum()),
-            "mean": float("nan"),
+            "n": n_pool_cond,
+            "mean": float(dbar_rg[pooled_cond][0]) if n_pool_cond == 1 else float("nan"),
             "degenerate": True,
             "p": {"studentized": 1.0, "percentile": 1.0},
             "interval": None,
             "passed": False,
         }
+        g_pool = (
+            {
+                "passed": False,
+                "n_cases": n_pool_cond,
+                "fail_wording": f"{VW.ZERO_ENTITY_TEXT}: insufficient entity-bearing cases",
+            }
+            if gate_fn
+            else None
+        )
     else:
         pool_tost = VW.conditional_tost(dbar_rg, pooled_cond, groups, idx_pooled, margin_rg, level)
+        g_pool = gate_fn("radgraph_partial", level, pooled_cond, None) if gate_fn else None
     pool_tost_ok = (not pool_tost["degenerate"]) and all(
         float(v) <= alpha_step for v in pool_tost["p"].values()
     )
-    g_pool = gate_fn("radgraph_partial", level, pooled_cond, None) if gate_fn else None
     pool_entry: dict[str, Any] = {
         "n": pool_tost["n"],
         "mean_delta": pool_tost["mean"],
@@ -374,8 +385,18 @@ def _eval_mismatched_entity_condition(
     for direction, normal in DIRECTIONS["opposite_label"]:
         dir_mask = table.cases.label_normal == normal
         dir_cond = cond_mask & dir_mask & np.isfinite(dbar_rg)
+        n_dir_cond = int(dir_cond.sum())
         dc = _dir_conditional_tost(dbar_rg, dir_cond, donors, margin_rg, level, rng_donor, n_boot)
-        g_dir = gate_fn("radgraph_partial", level, dir_cond, dir_mask) if gate_fn else None
+        if gate_fn is None:
+            g_dir = None
+        elif n_dir_cond < 2:
+            g_dir = {
+                "passed": False,
+                "n_cases": n_dir_cond,
+                "fail_wording": f"{VW.ZERO_ENTITY_TEXT}: insufficient entity-bearing cases",
+            }
+        else:
+            g_dir = gate_fn("radgraph_partial", level, dir_cond, dir_mask)
         dir_ok = bool(dc["tost_passed"] and g_dir and g_dir.get("passed"))
         sets_out[direction] = {
             "n": dc["n"],
@@ -434,6 +455,7 @@ def mismatched(
     trust_list = [trust[m] for m in metrics]
     donors = donor_clusters(table, DONOR_OPP)
     deltas = {m: oriented_delta(table, m, IMAGE, DONOR_OPP) for m in metrics}
+    notes = degenerate_notes_for(table, deltas, IMAGE, DONOR_OPP)
     dbar = {m: seed_averaged(deltas[m]) for m in metrics}
     pooled = paired_contrast(
         dbar,
@@ -638,6 +660,7 @@ def mismatched(
         gate_case_mask: np.ndarray,
         cond_override: str | None = None,
         cond_within_proc_ok: bool = True,
+        degenerate_note: str | None = None,
     ) -> dict[str, Any]:
         def gates_at(level: float) -> dict[str, Any]:
             if gate_fn is None:
@@ -657,8 +680,12 @@ def mismatched(
             intervals |= {
                 f"{d}_{k}": tuple(v) for k, v in _interval(r["draws"], fm_item["level"]).items()
             }
+        has_strict = strict is not None and m in strict
         margin_v = _margin_rows(
-            intervals, margins[m], (strict or {}).get(m, float("nan")), (grids or {}).get(m, ())
+            intervals,
+            margins[m],
+            strict[m] if has_strict else float("nan"),
+            (grids or {}).get(m, ()),
         )
         margin_v["strict"]["label"] = "analogy"  # D-245: the 0.0025 tier is "analogy" here
         pooled_disagree = (
@@ -695,8 +722,8 @@ def mismatched(
             within_procedure=within_p,
             gate_models=gate_models,
             gate_procedure={"passed": ok_p},
-            strict=margin_v["strict"],
-            degenerate_note=row.degenerate_note,
+            strict=margin_v["strict"] if has_strict else None,
+            degenerate_note=degenerate_note or row.degenerate_note,
             untrusted=not trust[m],
             override=cond_override,
         )
@@ -762,6 +789,7 @@ def mismatched(
                 n_boot=n_boot,
             )
 
+        note_m = notes.get(m) or row.degenerate_note
         ev = _gates_and_words(
             m=m,
             j=j,
@@ -775,6 +803,7 @@ def mismatched(
             gate_case_mask=pooled_cases,
             cond_override=(cond_m["override"] if cond_m and not cond_m["holds"] else None),
             cond_within_proc_ok=(cond_p is None or cond_p["holds"]),
+            degenerate_note=note_m,
         )
         words = ev["words"]
         if (
@@ -814,6 +843,7 @@ def mismatched(
                 dir_map=dirs[m],
                 pooled_iv_map=pooled_iv_cc,
                 gate_case_mask=pooled_cases,
+                degenerate_note=note_m,
             )
             sup_wc = holm(
                 [wc_info["p_perm_raw"] if k == m else pooled.rows[k].p_perm for k in metrics],
@@ -843,13 +873,6 @@ def mismatched(
                 fam_m_wc[j]["level"],
                 degenerate=wrow.degenerate,
             )[0]
-            wc_comb_iv = _tost_interval_at(
-                wc_info["dbar"],
-                groups,
-                idx_shared,
-                fm["level"],
-                degenerate=wrow.degenerate,
-            )[0]
             ev_wc = _gates_and_words(
                 m=m,
                 j=j,
@@ -871,6 +894,7 @@ def mismatched(
                 sig_proc_cc=ev_cc["sig_proc"],
                 within_proc_cc=ev_cc["within_proc"],
                 same_dir=wc_info["same_dir"],
+                sig_models_cc=ev_cc["sig_models"],
             )
             wc_per_dir = {
                 d: {
@@ -878,7 +902,7 @@ def mismatched(
                     "n_donor_clusters": r["n_clusters"],
                     "mean_delta": r["m"],
                     "tost_p": r["p"],
-                    "tost_interval": _interval(r["draws"], fm["level"]),
+                    "tost_interval": _interval(r["draws"], fam_m_wc[j]["level"]),
                     "degenerate": r["degenerate"],
                 }
                 for d, r in wc_info["dirs"].items()
@@ -899,7 +923,7 @@ def mismatched(
                     "p_holm_adjusted": float(sup_wc.adjusted[j]),
                     "significant": ev_wc["sig_models"],
                     "tost_pooled_p": wrow.tost_p,
-                    "tost_pooled_interval": {k: list(v) for k, v in wc_comb_iv.items()},
+                    "tost_pooled_interval": {k: list(v) for k, v in wc_pooled_iv.items()},
                     "tost": fam_m_wc[j],
                 },
                 "procedure": {
@@ -909,7 +933,7 @@ def mismatched(
                     "significant": ev_wc["sig_proc"],
                     "tost_mom": wc_info["tost_mom"],
                     "tost": fam_p_wc[j],
-                    "mom_interval": list(mom.interval(wc_info["mom"], fp["level"])),
+                    "mom_interval": list(mom.interval(wc_info["mom"], fam_p_wc[j]["level"])),
                 },
                 "per_direction": wc_per_dir,
                 "verdict": ev_wc["words"],
@@ -945,9 +969,17 @@ def mismatched(
                 for k, v in sd["tost_p"].items()
             } | {"entity_view_pooled_mom": cond_p["sets"]["pooled"]["mom_p"]}
         claimed_models = (
-            ev["tost_models"] == "equivalent" and ev["ok_m"] and (cond_m is None or cond_m["holds"])
+            ev["tost_models"] == "equivalent"
+            and ev["ok_m"]
+            and (cond_m is None or cond_m["holds"])
+            and words["row"] != "overridden"
         )
-        claimed_proc = claimed_models and ev["within_proc"] and ev["ok_p"]
+        claimed_proc = (
+            claimed_models
+            and ev["within_proc"]
+            and ev["ok_p"]
+            and (words["row"] != "sig_within" or ev["sig_proc"])
+        )
         d268 = {
             "these_models": V.d268_cell(
                 comp_models,
@@ -962,14 +994,20 @@ def mismatched(
                 degenerate=row.degenerate,
             ),
         }
-        borderline = (
-            row.p_perm_borderline
-            if wc_info is None
-            else bool(
-                abs(p_perm_comb[j] - alpha / (len(metrics) - sup.step[j] + 1))
-                <= 2 * row.p_perm_mc_se
-            )
-        )
+        if wc_info is None:
+            borderline = row.p_perm_borderline
+        else:
+            if m == GREEN_METRIC:
+                if not wc_info["same_dir"]:
+                    mc_se = 0.0
+                elif wc_info["p_perm_raw"] >= row.p_perm:
+                    mc_se = wc_info["pooled_row"].p_perm_mc_se
+                else:
+                    mc_se = row.p_perm_mc_se
+            else:
+                mc_se = row.p_perm_mc_se
+            cut = alpha / (len(metrics) - sup.step[j] + 1)
+            borderline = bool(abs(p_perm_comb[j] - cut) <= 2 * mc_se)
         out[m] = {
             "d268_95_column": d268,
             "n_complete": row.n_complete,
@@ -1001,7 +1039,7 @@ def mismatched(
             "margins": ev["margins"],
             "wording": words,
             "degenerate": row.degenerate,
-            "degenerate_note": row.degenerate_note,
+            "degenerate_note": note_m,
             "condition": (
                 {
                     "entity_mask": {

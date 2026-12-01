@@ -83,9 +83,10 @@ def wording(
         # P-6 row (planning/analysis_plan.md §1.4 P-6 & §7.2a; D-211): replaces the plain
         # significance rows when the margin test also passes; the claim level and the D-147 /
         # D-199 additions are kept.
+        proc_ok = sig_procedure and within_procedure and gp
         level = (
             "for these five models and for the procedure"
-            if sig_procedure
+            if proc_ok
             else "for these five models; undetermined for the procedure"
         )
         row = "sig_within"
