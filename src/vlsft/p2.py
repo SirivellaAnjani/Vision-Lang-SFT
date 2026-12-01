@@ -492,7 +492,8 @@ def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
         log.error("P2 STOPPED: %s", rec["error"])  # R6: the stop is in log.txt too
         raise
     finally:
-        _ignore_stop_signals()  # R1: a second Ctrl-C/SIGHUP must not cut the cleanup short
+        # R1: a second Ctrl-C/SIGHUP must not cut the cleanup short; N2: undone at its end
+        old_handlers = _ignore_stop_signals()
         try:
             rec.setdefault("score_runs", [j["score_run"] for j in rec.get("jobs", [])])
             if STOPPED_FOLDERS:
@@ -503,6 +504,12 @@ def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
             (folder / "p2_result.json").write_text(
                 json.dumps(rec, indent=2, default=str) + "\n", "utf-8"
             )
+        except BaseException as e2:  # N1: a failed report write is never a `done`
+            code = 1
+            rec["error"] = (
+                f"{rec.get('error') or 'P2 finished'}; then the report write failed: {e2}"
+            )
+            raise
         finally:
             # R1: always reached, even if a report write raised: never leave `running`
             runs.set_status(folder, runs.DONE if code == 0 else failed_status(rec.get("error")))
@@ -510,21 +517,27 @@ def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
             if handler is not None:
                 logging.getLogger().removeHandler(handler)
                 handler.close()
+            _restore_signals(old_handlers)  # N2: Ctrl-C works again during the push
     if not a.no_push:
         push = REPO / "scripts" / "push_results.sh"
         refc = [rec["refcheck_run"]] if "refcheck_run" in rec else []
         for rid in [*refc, *rec["score_runs"], aid]:
-            # B-R1: `git push` over the network can hang; it runs watched like every step
+            # B-R1: `git push` over the network can hang, so it runs watched. B-N1: it comes
+            # after P2's STATUS and report are final, so it warns only and is never stopped.
             try:
+                push_log = root / "scratch" / f"p2-push-{aid}.log"
+                push_log.parent.mkdir(parents=True, exist_ok=True)  # N5
                 prc, _s = watchdog.run_watched(
                     ["bash", str(push), rid],
                     env=dict(os.environ),
-                    log_file=root / "scratch" / f"p2-push-{aid}.log",
+                    log_file=push_log,
                     cwd=REPO,
                     label=f"push {rid}",
                     say=say,
+                    kill_s=float("inf"),
                 )
-            except watchdog.StallError:
+            except Exception as e:  # N5: one failed push never skips the rest
+                say(f"push of {rid}: {type(e).__name__}: {e}")
                 prc = -1
             if prc:
                 say(f"push of {rid} failed: push it alone with bash scripts/push_results.sh {rid}")
@@ -537,15 +550,30 @@ def _exit_on_signal(signum: int, _frame: object) -> None:
     raise SystemExit(f"signal {signum}")
 
 
-def _ignore_stop_signals() -> None:
-    """Once cleanup starts, further Ctrl-C/SIGHUP/SIGTERM are ignored (re-check R1)."""
+def _ignore_stop_signals() -> dict[int, Any]:
+    """Ignore Ctrl-C/SIGHUP/SIGTERM during cleanup (re-check R1); returns the old handlers."""
     import signal
 
+    old: dict[int, Any] = {}
     for name in ("SIGINT", "SIGHUP", "SIGTERM"):
         if hasattr(signal, name):
+            num = getattr(signal, name)
             try:
-                signal.signal(getattr(signal, name), signal.SIG_IGN)
-            except ValueError:  # not the main thread (tests)
+                old[num] = signal.signal(num, signal.SIG_IGN)
+            except ValueError:  # not the main thread
+                pass
+    return old
+
+
+def _restore_signals(old: Mapping[int, Any]) -> None:
+    """Undo ``_ignore_stop_signals`` (re-check N2)."""
+    import signal
+
+    for num, handler in old.items():
+        if handler is not None:
+            try:
+                signal.signal(num, handler)
+            except ValueError:
                 pass
 
 

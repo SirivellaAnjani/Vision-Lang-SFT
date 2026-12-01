@@ -446,3 +446,43 @@ def test_a_second_interrupt_during_cleanup_still_marks_the_folder(tmp_path, monk
 def test_signals_become_system_exit() -> None:
     with pytest.raises(SystemExit, match="signal 15"):
         p2._exit_on_signal(15, None)
+
+
+def test_a_failed_report_write_on_success_is_never_done_and_signals_come_back(
+    tmp_path, monkeypatch
+) -> None:
+    """Re-check N1: a report-write error after a clean run ends `failed`, not `done`.
+    N2: the cleanup's signal ignore is undone afterwards."""
+    import signal
+
+    from vlsft import runs
+    from vlsft.config import load_config
+
+    monkeypatch.delenv("VLSFT_CODE_PIN", raising=False)
+    monkeypatch.setattr(p2, "prepare_scorers", lambda root, *_a: root / "local-scorers")
+    (tmp_path / "analysis").mkdir()
+    _gen(tmp_path / "runs", GEN.format(60, 1))
+
+    def fake_run(cmd, _env, _log_file, _cwd):
+        if "gen" in cmd:
+            job = _fake_score_job(tmp_path / "runs", 1, GEN.format(60, 1), pairs=4, cases=8)
+            Path(cmd[cmd.index("--out-file") + 1]).write_text(str(job) + "\n", "utf-8")
+        return 0, 1.0
+
+    def broken_report(_rec):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(p2, "run_logged", fake_run)
+    monkeypatch.setattr(p2, "report", broken_report)
+    cfg = load_config(
+        p2.REPO / "configs" / "base.yaml",
+        p2.REPO / "configs" / "arms" / "Bt.yaml",
+        stage="pilot",
+        pilot=True,
+    )
+    before = signal.getsignal(signal.SIGINT)
+    with pytest.raises(OSError, match="disk full"):
+        p2.p2_job(cfg, tmp_path, _job_args(select=["pilot-gen-Bt-"]))
+    folder = next((tmp_path / "analysis").iterdir())
+    assert runs.read_status(folder).startswith("failed: P2 finished; then the report write failed")
+    assert signal.getsignal(signal.SIGINT) == before
