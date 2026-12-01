@@ -56,13 +56,18 @@ def read_outputs(folders: Sequence[Path]) -> tuple[dict[str, Any], dict[str, str
         if runs.read_status(f) != runs.DONE:
             raise PerturbError(f"{f.name} is not done ({runs.read_status(f)})")
         for r in schema.read_generations(f / "generations.jsonl"):
-            h = {k: r[k] for k in ("arm", "seed", "input_condition", "checkpoint", "split")}
+            h = {
+                k: r[k]
+                for k in ("arm", "seed", "input_condition", "donor_pass", "checkpoint", "split")
+            }
             if head is None:
                 head = h
             elif h != head:
                 raise PerturbError(f"{f.name}: rows differ in arm/seed/condition/checkpoint/split")
-            if r["donor_pass"] is not None:
-                raise PerturbError("donor passes are not a D-147 comparator")
+            if r["donor_pass"] not in (None, "opposite_label"):
+                # D-245: the gate of the mismatched TOST family runs on the opposite-label donor
+                # outputs (one perturbation run, restricted per direction in the analysis)
+                raise PerturbError(f"donor pass {r['donor_pass']!r} is not a D-147 comparator")
             uid = str(r["case_id"])
             if uid in outs:
                 raise PerturbError(f"case {uid} appears twice across the runs")
@@ -119,8 +124,9 @@ def perturb_job(
         read = (arm, head["input_condition"]) == TYPE_I_COMPARATOR and seed == min(
             cfg.get("seeds.main")
         )
+    variant = "d147-mismopp" if head["donor_pass"] == "opposite_label" else "d147"
     run_id = runs.build_run_id(
-        phase=phase, stage="pc", arm=arm, seed=seed, variant="d147", cfg6=cfg.cfg6()
+        phase=phase, stage="pc", arm=arm, seed=seed, variant=variant, cfg6=cfg.cfg6()
     )
     folder = runs.create_job_folder(root / "runs", run_id)
     handler = manifest.setup_job_logging(folder)
@@ -172,6 +178,7 @@ def perturb_job(
             "arm": arm,
             "seed": seed,
             "input_condition": head["input_condition"],
+            "donor_pass": head["donor_pass"],
             "checkpoint": head["checkpoint"],
             **summary,
             "achieved_by_tier": {

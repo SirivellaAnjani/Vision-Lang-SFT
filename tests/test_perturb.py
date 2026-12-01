@@ -17,7 +17,13 @@ REFS = {u: (GOLDEN[i % len(GOLDEN)][3] or GOLDEN[i % len(GOLDEN)][2]) for i, u i
 
 
 def gen_run(
-    root: Path, name: str, uids: list[str], *, seed: int = 1000, cond: str = "no_image"
+    root: Path,
+    name: str,
+    uids: list[str],
+    *,
+    seed: int = 1000,
+    cond: str = "no_image",
+    donor: str | None = None,
 ) -> str:
     folder = root / "runs" / name
     folder.mkdir(parents=True)
@@ -32,8 +38,8 @@ def gen_run(
             "case_id": u,
             "split": "T",
             "input_condition": cond,
-            "donor_pass": None,
-            "donor_case_id": None,
+            "donor_pass": donor,
+            "donor_case_id": UIDS[(UIDS.index(u) + 1) % len(UIDS)] if donor else None,
             "frontal_image_id": None,
             "flipped": False,
             "medoid_id": None,
@@ -95,3 +101,14 @@ def test_no_read_sheet_for_other_seeds_and_same_edits(tmp_path: Path) -> None:
 def test_refuses_a_partial_test_set_or_a_non_test_split(tmp_path: Path) -> None:
     with pytest.raises(perturb.PerturbError, match="expected test cases"):
         job(tmp_path, [gen_run(tmp_path, "main-gen-A1-s1000-noimg-a", UIDS[:100])])
+
+
+def test_opposite_label_donor_outputs_are_a_comparator_same_label_is_not(tmp_path: Path) -> None:
+    """D-245 / C-3: the mismatched TOST family's gate perturbs the opposite-label donor outputs."""
+    g = gen_run(tmp_path, "main-gen-A1-s1000-mism-a", UIDS, cond="donor", donor="opposite_label")
+    folder, res = job(tmp_path, [g])
+    assert res["donor_pass"] == "opposite_label" and res["edits"] == 16
+    assert "-d147-mismopp-" in folder.name
+    g2 = gen_run(tmp_path, "main-gen-A1-s1000-mism-b", UIDS, cond="donor", donor="same_label")
+    with pytest.raises(perturb.PerturbError, match="same_label"):
+        job(tmp_path, [g2])

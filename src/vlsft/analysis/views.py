@@ -128,12 +128,15 @@ def bertscore_views(
     for name, e, cell in (("image", e_img, image), ("comparator", e_cmp, comparator)):
         per_seed = [float(np.nanmean(e[:, j])) for j in range(e.shape[1])]
         vals = table.values(BERTSCORE, cell, form)
-        neg = (e == 0.0) & np.isfinite(vals) & (vals < 0)
+        nonempty = (e == 0.0) & np.isfinite(vals)
+        neg = nonempty & (vals < 0)
         rates[name] = {
             "cell": list(cell),
             "empty_rate_pooled": float(np.nanmean(e)),
             "empty_rate_max_seed": max(per_seed),
             "n_nonempty_below_0": int(neg.sum()),
+            "share_nonempty_below_0": float(neg.sum() / nonempty.sum()) if nonempty.any() else None,
+            "cases_dropped_by_complete_case": int(np.any(e == 1.0, axis=1).sum()),
             "min_nonempty": float(np.min(vals[neg])) if neg.any() else None,
         }
     out: dict[str, Any] = {"form": form, "any_empty": any_empty, "empty_rates": rates}
@@ -274,7 +277,8 @@ def zero_entity_condition(
     t = conditional_tost(dbar, cond, groups, idx, delta, level)
     case_mask = np.asarray(cond, dtype=bool) & np.isfinite(dbar)
     g = gate_fn(case_mask, level) if gate_fn is not None else None
-    holds = bool(t["passed"] and (g is None or g.get("passed")))
+    # D-242 needs both TOST legs AND D-147's gate on the conditional set; no gate = not shown
+    holds = bool(t["passed"] and g is not None and g.get("passed"))
     return {
         "tost": t,
         "gate": g,

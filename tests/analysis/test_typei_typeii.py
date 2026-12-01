@@ -293,3 +293,47 @@ def test_family_size_is_three_and_degenerate_nonzero_spills_nothing() -> None:
     )
     assert "100.0% string-identical output pairs" in x["degenerate_note"]
     assert x["d268_95_column"]["these_models"]["cell"] == "— (degenerate)"
+
+
+def test_condition_fn_removes_a_pass_but_never_a_difference() -> None:
+    t = _table(shift=(0.0, 0.0, 0.0), noise=0.002)
+    ms = ["rougeL_f1", "radgraph_partial"]
+    kw = KW | {"margins": {m: MARGINS[m] for m in ms}}
+
+    def cond(m, _family, _level):
+        if m != "radgraph_partial":
+            return None
+        return {
+            "holds": False,
+            "override": "undetermined: not robust to zero-entity references",
+            "tost": {"p": {"studentized": 0.5, "percentile": 0.5}},
+        }
+
+    b, p, tl = _rngs()
+    r = type_i(
+        t,
+        ms,
+        rng_boot=b,
+        rng_perm=p,
+        rng_two_level=tl,
+        gate_fn=_gate(True),
+        condition_fn=cond,
+        **kw,
+    )
+    x = r["metrics"]["radgraph_partial"]
+    assert x["wording"]["text"] == "undetermined: not robust to zero-entity references"
+    assert not x["d268_95_column"]["these_models"]["within_95"]  # entity view named as failing
+    assert r["metrics"]["rougeL_f1"]["wording"]["row"] == "equiv_both"
+    # a significant difference keeps its significance row (D-242: superiority unchanged)
+    w = V.wording(
+        "radgraph_partial",
+        delta=0.01,
+        sig_models=True,
+        sig_procedure=False,
+        tost_models="equivalent",
+        within_procedure=True,
+        gate_models={"passed": True},
+        gate_procedure={"passed": True},
+        override="undetermined: not robust",
+    )
+    assert w["row"] == "sig_models" and "margin statement removed" in w["notes"][0]

@@ -44,7 +44,7 @@ from vlsft.analysis.table import (
     complete_cases,
     oriented_delta,
 )
-from vlsft.analysis.typei import FAMILY_SIZE, PERM_BATCH, seed_averaged
+from vlsft.analysis.typei import FAMILY_SIZE, PERM_BATCH, _margin_rows, seed_averaged
 from vlsft.stats import mom
 from vlsft.stats.contrast import paired_contrast
 from vlsft.stats.errors import StatsError
@@ -221,6 +221,8 @@ def mismatched(
     rng_perm: np.random.Generator,
     trusted: Mapping[str, bool] | None = None,
     gate_fn: GateFn | None = None,
+    strict: Mapping[str, float] | None = None,
+    grids: Mapping[str, Sequence[float]] | None = None,
     family_size: int | None = FAMILY_SIZE,
     perm_batch: int = PERM_BATCH,
 ) -> dict[str, Any]:
@@ -303,28 +305,76 @@ def mismatched(
     for j, m in enumerate(metrics):
         row = pooled.rows[m]
         fm, fp = fam_models[j], fam_proc[j]
-        gates = {}
-        if gate_fn is not None:
-            pooled_cases = np.isfinite(dbar[m])
-            gates["pooled"] = gate_fn(m, fm["level"], pooled_cases, None)
+        pooled_cases = np.isfinite(dbar[m])
+
+        def gates_at(level: float, m: str = m, pooled_cases=pooled_cases) -> dict[str, Any]:
+            if gate_fn is None:
+                return {}
+            g = {"pooled": gate_fn(m, level, pooled_cases, None)}
             for d, r in dirs[m].items():
-                gates[d] = gate_fn(m, fm["level"], pooled_cases & r["mask"], r["mask"])
-        gate_ok = bool(gates) and all(g.get("passed") for g in gates.values())
-        if fm["verdict"] == "equivalent" and gate_ok:
-            tost_text = TOST_WORDING.format(metric=m, delta=margins[m])
-            if fp["verdict"] != "equivalent":
-                tost_text += "; undetermined for the procedure"
-        elif fm["verdict"] == "equivalent":
-            failing = [k for k, g in gates.items() if not g.get("passed")]
-            dose = [
-                g["fail_wording"]
-                for g in gates.values()
-                if not g.get("passed") and g.get("dose_shortfall")
-            ]
-            tost_text = dose[0] if dose else f"undetermined: insensitive at δ = {margins[m]:g}"
-            tost_text += f" (gate failed: {', '.join(failing) or 'not run'})"
+                g[d] = gate_fn(m, level, pooled_cases & r["mask"], r["mask"])
+            return g
+
+        gates_m = gates_at(fm["level"])
+        # the procedure claim has its own Holm step, so its own gate level (R-3 as for type (i))
+        gates_p = gates_m if fp["level"] == fm["level"] else gates_at(fp["level"])
+        ok_m = bool(gates_m) and all(g.get("passed") for g in gates_m.values())
+        ok_p = bool(gates_p) and all(g.get("passed") for g in gates_p.values())
+        intervals = {f"pooled_{k}": v for k, v in row.tost_interval.items()}
+        for d, r in dirs[m].items():
+            intervals |= {
+                f"{d}_{k}": tuple(v) for k, v in _interval(r["draws"], fm["level"]).items()
+            }
+        margin = _margin_rows(
+            intervals, margins[m], (strict or {}).get(m, float("nan")), (grids or {}).get(m, ())
+        )
+        margin["strict"]["label"] = "analogy"  # D-245: the 0.0025 tier is "analogy" here
+        pooled_disagree = (
+            row.tost_p["studentized"] <= fm["alpha_step"] < row.tost_p["percentile"]
+            or row.tost_p["percentile"] <= fm["alpha_step"] < row.tost_p["studentized"]
+        )
+        if row.degenerate:
+            tost_models = "degenerate_undetermined"
+        elif fm["verdict"] == "not_shown_equivalent" and pooled_disagree:
+            tost_models = "undetermined_method_disagreement"
         else:
-            tost_text = None
+            tost_models = fm["verdict"]
+        failing_m = [k for k, g in gates_m.items() if not g.get("passed")]
+        dose = [
+            g["fail_wording"]
+            for g in gates_m.values()
+            if not g.get("passed") and g.get("dose_shortfall")
+        ]
+        gate_models = {
+            "passed": ok_m,
+            "pass_wording": gates_m.get("pooled", {}).get("pass_wording") if ok_m else None,
+            "fail_wording": (dose[0] if dose else None) if gates_m else None,
+            "failing": failing_m or (["not run"] if not gates_m else []),
+        }
+        words = V.wording(
+            m,
+            delta=margins[m],
+            sig_models=bool(sup.rejected[j]) and trust[m],
+            sig_procedure=bool(sup_proc.rejected[j]) and trust[m],
+            tost_models=tost_models,
+            within_procedure=fp["verdict"] == "equivalent",
+            gate_models=gate_models,
+            gate_procedure={"passed": ok_p},
+            strict=margin["strict"],
+            degenerate_note=row.degenerate_note,
+            untrusted=not trust[m],
+        )
+        name = V.metric_name(m)
+        text = words["text"].replace(
+            f"mean {name} changes by",
+            f"with another patient's opposite-label X-ray, mean {name} changes by",
+        )
+        text = text.replace(
+            f"{name} differed with vs without the image", f"{name}: {SUPERIORITY_WORDING}"
+        )
+        if words["row"] == "gate_fail" and failing_m:
+            text += f" (gate failed: {', '.join(failing_m)})"
+        words = words | {"text": text}
         per_dir = {}
         for d, r in dirs[m].items():
             per_dir[d] = {
@@ -335,17 +385,21 @@ def mismatched(
                 "tost_interval": _interval(r["draws"], fm["level"]),
                 "ci95_percentile": list(percentile_interval(r["draws"].rstar[:, 0], 0.95)),
                 "degenerate": r["degenerate"],
-                "gate": gates.get(d),
+                "gate": gates_m.get(d),
+                "gate_procedure_step": gates_p.get(d),
+                "label": "descriptive (D-134); its TOST is part of the pass rule (D-245)",
             }
-        comp_models = dict(p_all(m, False))
-        claimed_models = fm["verdict"] == "equivalent" and gate_ok
+        claimed_models = tost_models == "equivalent" and ok_m
         d268 = {
             "these_models": V.d268_cell(
-                comp_models, claimed=claimed_models, level=fm["level"], degenerate=row.degenerate
+                dict(p_all(m, False)),
+                claimed=claimed_models,
+                level=fm["level"],
+                degenerate=row.degenerate,
             ),
             "procedure": V.d268_cell(
                 p_all(m, True),
-                claimed=claimed_models and fp["verdict"] == "equivalent",
+                claimed=claimed_models and fp["verdict"] == "equivalent" and ok_p,
                 level=fp["level"],
                 degenerate=row.degenerate,
             ),
@@ -363,19 +417,20 @@ def mismatched(
                 "significant": bool(sup.rejected[j]) and trust[m],
                 "tost_pooled_p": row.tost_p,
                 "tost": fm,
+                "gates": gates_m or None,
             },
             "procedure": {
                 "p_mom": mom.p_value(moms[m]),
                 "p_holm_adjusted": float(sup_proc.adjusted[j]),
-                "significant": bool(sup_proc.rejected[j]) and trust[m],
+                "significant": bool(sup_proc.rejected[j]) and trust[m] and not row.degenerate,
                 "tost": fp,
                 "mom_interval": list(mom.interval(moms[m], fp["level"])),
+                "gates": gates_p or None,
             },
             "mom": moms[m].as_dict(),
             "per_direction": per_dir,
-            "gates": gates or None,
-            "superiority_wording": SUPERIORITY_WORDING if bool(sup.rejected[j]) else None,
-            "tost_wording": tost_text,
+            "margins": margin,
+            "wording": words,
             "degenerate": row.degenerate,
             "degenerate_note": row.degenerate_note,
         }

@@ -55,10 +55,10 @@ def _table(n_half=60, shift_abn=0.0, identical_normals=0, seed=0):
     )
 
 
-def _run(t, gate_pass=True):
+def _run(t, gate_pass=True, fail_above=None):
     def gate_fn(_m, level, case_mask, direction):
         return {
-            "passed": gate_pass,
+            "passed": gate_pass and (fail_above is None or level <= fail_above),
             "level": level,
             "n": int(case_mask.sum()),
             "direction": direction is not None,
@@ -88,14 +88,27 @@ def test_equivalent_needs_pooled_and_both_directions() -> None:
     x = r["metrics"]["rougeL_f1"]
     assert x["these_models"]["tost"]["verdict"] == "equivalent"
     assert set(x["per_direction"]) == {"normal<-abnormal", "abnormal<-normal"}
-    assert x["tost_wording"].startswith(
-        "with another patient's opposite-label X-ray, mean rougeL_f1 changes by < δ = 0.01"
+    assert x["wording"]["text"].startswith(
+        "with another patient's opposite-label X-ray, mean ROUGE-L F1 changes by < δ = 0.01"
     )
+    assert "a lexical statement only" in x["wording"]["text"]
+    assert x["margins"]["strict"]["label"] == "analogy"
     # the gate ran pooled and per direction on the TOST's case sets
-    assert x["gates"]["pooled"]["n"] == 120 and x["gates"]["normal<-abnormal"]["n"] == 60
-    assert x["gates"]["normal<-abnormal"]["direction"] and not x["gates"]["pooled"]["direction"]
+    g = x["these_models"]["gates"]
+    assert g["pooled"]["n"] == 120 and g["normal<-abnormal"]["n"] == 60
+    assert g["normal<-abnormal"]["direction"] and not g["pooled"]["direction"]
     r2 = _run(_table(), gate_pass=False)
-    assert r2["metrics"]["rougeL_f1"]["tost_wording"].startswith("undetermined: insensitive at δ")
+    assert r2["metrics"]["rougeL_f1"]["wording"]["text"].startswith(
+        "undetermined: insensitive at δ = 0.01"
+    )
+
+
+def test_procedure_claim_needs_its_own_step_gate() -> None:
+    r = _run(_table(), fail_above=0.89)  # the gate fails at every step level here
+    x = r["metrics"]["rougeL_f1"]
+    assert x["procedure"]["gates"]["pooled"]["level"] == x["procedure"]["tost"]["level"]
+    assert x["d268_95_column"]["procedure"]["cell"] != "within ±δ at 95%"
+    assert x["wording"]["row"] == "gate_fail"
 
 
 def test_one_direction_failing_blocks_the_pass() -> None:
@@ -103,7 +116,10 @@ def test_one_direction_failing_blocks_the_pass() -> None:
     t = r["metrics"]["rougeL_f1"]["these_models"]["tost"]
     assert t["verdict"] == "not_shown_equivalent"
     assert any(k.startswith("abnormal<-normal") for k in t["failed"])
-    assert r["metrics"]["rougeL_f1"]["tost_wording"] is None
+    w = r["metrics"]["rougeL_f1"]["wording"]
+    # the pooled Delta moved (abnormal recipients by 0.05): a difference row, in D-134's words
+    assert w["row"] in ("sig_both", "sig_models")
+    assert "the donor X-ray changes the scores" in w["text"]
 
 
 def test_invariance_shares_and_sentence() -> None:

@@ -123,7 +123,19 @@ def wording(
     else:
         row = "neither"
         text = "neither a difference nor a change smaller than δ could be shown (undetermined)"
-    if override and row in ("sig_within", "equiv_both", "equiv_models"):
+    if override and row == "sig_within":
+        # D-242: "Superiority is unchanged": only the margin part goes; the significance row
+        # stays, and the removed margin statement is named in a note (review N-C1).
+        notes.append(f"margin statement removed: {override}")
+        row = "sig_both" if sig_procedure else "sig_models"
+        text = (
+            f"{name} differed with vs without the image, for these five models and for the "
+            "procedure"
+            if sig_procedure
+            else f"{name} differed with vs without the image for these five models; "
+            "undetermined for the procedure"
+        )
+    elif override and row in ("equiv_both", "equiv_models"):
         notes.append(f"re-worded from '{text}' by a pre-specified condition")
         row, text = "overridden", override
     text = text.replace("δ", f"δ = {delta:g}")
