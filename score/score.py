@@ -47,7 +47,9 @@ GEN_FILE = "generations.jsonl"
 JUDGE_FILE = "judge_texts.jsonl"
 PASSES = {"B1a": 1, "B1b": 1, "B1c": 1, "B8-in": 8, "B8-sh": 8}
 # Bump when our wrapper code changes a cached value (cache fingerprint; S4 F-9).
-SCORING_CODE_VERSION = 1
+# v2 (D-283): strict_template_v2 changes judge_with_rerun cached list lengths (1 vs 2 texts)
+# and radeval_run.optional("ratescore") returns NaN on empty strings instead of raising IndexError.
+SCORING_CODE_VERSION = 2
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:

@@ -64,3 +64,70 @@ def test_scoring_reads_the_local_copy_and_checks_the_canonical_hash(tmp_path, mo
     assert sha == tmp_path / "data" / "models" / "scorers-v1.sha256"
     monkeypatch.setenv(frozen.LOCAL_MODELS_ENV, "off")
     assert entry._scorers(cfg, tmp_path / "data")[0] == canonical
+
+
+def test_d283_scoring_code_version_and_all_scoring_keys_decided() -> None:
+    """D-283: SCORING_CODE_VERSION = 2 (I-C2 lineage isolation) & all scoring.* keys decided."""
+    from vlsft_score.green_parse import PARSE_RULE
+
+    from vlsft.config import load_config
+
+    entry = _module("score_entry_d283", "score/score.py")
+    assert entry.SCORING_CODE_VERSION == 2
+    assert PARSE_RULE == "strict_template_v2"
+    cfg = load_config(
+        REPO / "configs" / "base.yaml",
+        REPO / "configs" / "arms" / "A1.yaml",
+        stage="main",
+        pilot=False,
+    )
+    entry._check_implemented(cfg)
+    assert cfg.get("scoring.green.parse_rule") == "strict_template_v2"
+    assert cfg.get("scoring.too_short.as_missing") is False
+    assert cfg.get("scoring.green.fallback_trigger_hours") == 48
+    assert cfg.get("scoring.parallel_cards") is False
+    assert cfg.get("scoring.green.near_cap_margin") == 8
+    assert cfg.get("scoring.models.scorers_dir") == "models/scorers-v1"
+    assert len(cfg.get("scoring.models.pins")) == 11
+
+
+def test_d283_ratescore_empty_string_guard_partial_and_all_empty(monkeypatch) -> None:
+    """D-283: ratescore returns NaN for empty strings without raising IndexError (partial & all)."""
+    import math
+    import sys
+    import types
+
+    from vlsft_score import radeval_run
+
+    calls: list[tuple[list[str], list[str]]] = []
+
+    class FakeRadEval:
+        def __init__(self, *, metrics, per_sample, show_progress):
+            assert metrics == ["ratescore"] and per_sample is True and show_progress is False
+
+        def __call__(self, *, refs, hyps):
+            calls.append((list(refs), list(hyps)))
+            if any(not r.strip() or not h.strip() for r, h in zip(refs, hyps, strict=True)):
+                raise IndexError("list index out of range")
+            return {"ratescore": [0.75 + 0.05 * i for i in range(len(refs))]}
+
+    fake_mod = types.ModuleType("radeval")
+    fake_mod.RadEval = FakeRadEval
+    monkeypatch.setitem(sys.modules, "radeval", fake_mod)
+
+    # Partial-empty batch: non-empty scored, empty ref or hyp -> NaN
+    partial = radeval_run.optional(
+        "ratescore",
+        ["Clear lungs.", "Clear lungs.", "", "Mild edema."],
+        ["Clear lungs.", "", "Clear.", "Edema."],
+    )
+    assert len(partial) == 4
+    assert partial[0] == 0.75
+    assert math.isnan(partial[1]) and math.isnan(partial[2])
+    assert partial[3] == 0.80
+    assert calls == [(["Clear lungs.", "Mild edema."], ["Clear lungs.", "Edema."])]
+
+    # All-empty batch (as in p2empty): short-circuits to [NaN, NaN] without calling RadEval
+    all_empty = radeval_run.optional("ratescore", ["Clear lungs.", "Normal."], ["", "   "])
+    assert len(all_empty) == 2 and all(math.isnan(v) for v in all_empty)
+    assert len(calls) == 1  # no second RadEval call

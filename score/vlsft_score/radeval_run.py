@@ -6,6 +6,7 @@ RadEval is imported inside functions only (spec §2.3).
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Sequence
 from typing import Any
 
@@ -70,6 +71,27 @@ def optional(name: str, refs: Sequence[str], hyps: Sequence[str]) -> list[float]
     from radeval import RadEval
 
     key = OPTIONAL_KEYS[name]
+    if name == "ratescore":
+        # RaTEScore raises IndexError on empty strings (observed in p2empty, cecc7e9; D-283).
+        # Short-circuit all-empty batches; score non-empty pairs normally and return NaN (D-241)
+        # for empty pairs so B76 does not drop ratescore for the whole job.
+        keep = [
+            i for i, (r, h) in enumerate(zip(refs, hyps, strict=True)) if r.strip() and h.strip()
+        ]
+        if not keep:
+            return [math.nan] * len(refs)
+        sub_refs = [refs[i] for i in keep]
+        sub_hyps = [hyps[i] for i in keep]
+        res = RadEval(metrics=[name], per_sample=True, show_progress=False)(
+            refs=sub_refs, hyps=sub_hyps
+        )
+        sub_vals = [float(v) for v in res[key]]
+        if len(sub_vals) != len(keep):
+            raise RuntimeError(f"{name}: {len(sub_vals)} values for {len(keep)} pairs")
+        out = [math.nan] * len(refs)
+        for idx, val in zip(keep, sub_vals, strict=True):
+            out[idx] = val
+        return out
     res = RadEval(metrics=[name], per_sample=True, show_progress=False)(
         refs=list(refs), hyps=list(hyps)
     )

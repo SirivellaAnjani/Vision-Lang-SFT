@@ -89,7 +89,22 @@ def mutated_section(draw: st.DrawFn) -> str:
             lines = [f"({k}) Numbered: {draw(st.integers(0, 3))}." for k in range(1, 7)]
         elif op == 5:
             lines.insert(
-                0, draw(st.sampled_from(["No errors.", "Normal.", "Note: x.", "no errors"]))
+                0,
+                draw(
+                    st.sampled_from(
+                        [
+                            "None.",
+                            "None",
+                            "none.",
+                            "No errors.",
+                            "No clinically significant errors found.",
+                            "None of the above.",
+                            "Normal.",
+                            "Note: x.",
+                            "no errors",
+                        ]
+                    )
+                ),
             )
         elif op == 6 and lines:
             lines[j] = "see " + lines[j]
@@ -98,11 +113,23 @@ def mutated_section(draw: st.DrawFn) -> str:
     return "\n".join(lines)
 
 
-@settings(max_examples=300, deadline=None)
+@settings(max_examples=500, deadline=None)
 @given(
     mutated_section(),
     mutated_section(),
-    st.sampled_from(["0.", "2. A; B.", "No matched findings.", "Findings: 1.", "", "1"]),
+    st.sampled_from(
+        [
+            "0.",
+            "2. A; B.",
+            "None.",
+            "None",
+            "No matched findings.",
+            "No matched findings noted.",
+            "Findings: 1.",
+            "",
+            "1",
+        ]
+    ),
 )
 def test_values_equal_radevals_whenever_returned(sig: str, insig: str, matched: str) -> None:
     t = judge_text(sig_body=sig, insig_body=insig, matched_body=matched)
@@ -142,16 +169,68 @@ def test_section_cut_after_c_at_end_of_text_is_missing() -> None:
     assert oracle.parse_error_counts(cut, SIG)[0] == 5  # RadEval's partial count, (a)-(c) only
 
 
+def test_sparse_nonzero_categories_ok_and_equal_radeval() -> None:
+    """D-283 strict_template_v2: 1..5 sparse lines with valid next header match RadEval."""
+    t = TEXTS[1]
+    d_line = _sig_lines(t)[3]
+    assert d_line.endswith(": 0.")
+    sparse5 = t.replace(d_line + "\n", "", 1)
+    p5 = parse(sparse5)
+    assert p5.sig.status == "ok"
+    assert p5.sig.value == oracle.parse_error_counts(sparse5, SIG)[0]
+    assert list(p5.sig.sub_counts) == oracle.parse_error_counts(sparse5, SIG)[1]
+
+    # Realistic P2 judge text: 1 nonzero sig line, None. insig, 1. matched
+    real_p2 = (
+        f"[{SIG}]:\n"
+        "(b) Missing a finding present in the reference: 1. Small left pleural effusion.\n\n"
+        f"[{INSIG}]:\n"
+        "None.\n\n"
+        f"[{MATCHED}]:\n"
+        "1. Normal cardiomediastinal silhouette."
+    )
+    p = parse(real_p2)
+    assert p.sig.status == "ok" and p.sig.value == 1
+    assert p.sig.sub_counts == (0, 1, 0, 0, 0, 0)
+    assert set(p.sig.sentences.keys()) == set("abcdef")
+    assert p.sig.sentences["b"] == ("Small left pleural effusion",)
+    assert p.sig.sentences["a"] == ()
+    assert p.insig.status == "no_errors" and p.insig.value == 0
+    assert p.matched.status == "ok" and p.matched.value == 1
+    assert p.sig.value == oracle.parse_error_counts(real_p2, SIG)[0]
+    assert list(p.sig.sub_counts) == oracle.parse_error_counts(real_p2, SIG)[1]
+    assert math.isclose(p.columns()["green_score"], oracle.compute_green(real_p2))
+
+    # Sparse numeric fallback (2 of 6 lines)
+    sparse_num = judge_text(sig_body="(2) Missing: 1.\n(5) Location: 2.", matched=1)
+    pn = parse(sparse_num)
+    assert pn.sig.status == "ok" and pn.sig.value == 3
+    assert pn.sig.sub_counts == (0, 1, 0, 0, 2, 0)
+    assert list(pn.sig.sub_counts) == oracle.parse_error_counts(sparse_num, SIG)[1]
+
+
 @pytest.mark.parametrize(
     "edit",
     [
-        lambda t, d: t.replace(d + "\n", "", 1),  # line (d) absent
         lambda t, d: t.replace(d, d + "\n" + d, 1),  # duplicated letter
         lambda t, d: t.replace(d, d.replace(": 0.", ": none."), 1),  # unreadable count
         lambda t, _d: t.replace(f"[{SIG}]", "[Significant Errors]", 1),  # header missing
         lambda t, d: t.replace(d, "see " + d, 1),  # a marker not at the start of a line
+        lambda t, d: t.replace(d, d + "\nExtra stray prose line.", 1),  # stray prose line
+        lambda t, _d: t.replace(f"[{INSIG}]", "[Other Section]", 1),  # next header wrong
+        lambda t, d: t.replace(
+            d, "(d) False: 1. (e) Misclassification: 2.", 1
+        ),  # same-line double counted marker
     ],
-    ids=["d_absent", "duplicate", "unreadable", "no_header", "mid_line_marker"],
+    ids=[
+        "duplicate",
+        "unreadable",
+        "no_header",
+        "mid_line_marker",
+        "stray_line",
+        "wrong_next_header",
+        "same_line_double_marker",
+    ],
 )
 def test_sig_failure_cases_are_missing(edit) -> None:
     t = TEXTS[1]
@@ -161,6 +240,13 @@ def test_sig_failure_cases_are_missing(edit) -> None:
     assert p.sig.status == "parse_failure"
     assert p.sig.value is None
     assert math.isnan(p.columns()["green_sig_count"])
+
+
+def test_clinical_parenthetical_and_timestamp_not_blocked_by_double_marker_guard() -> None:
+    line = "(a) Grade (1) pulmonary edema: 1. Noted at 10:00."
+    p = parse(judge_text(sig_body=line, matched=1))
+    assert p.sig.status == "ok" and p.sig.value == 1
+    assert p.sig.sub_counts == (1, 0, 0, 0, 0, 0)
 
 
 def test_numeric_fallback_counts_only_without_lettered_lines() -> None:
@@ -174,17 +260,30 @@ def test_numeric_fallback_counts_only_without_lettered_lines() -> None:
 # ------------------------------------------------------------------ T-GREEN-4 ("none" cases)
 
 
-def test_explicit_none_sentence_is_zero() -> None:
-    t = judge_text(
-        sig_body="No clinically significant errors.",
-        insig_body="No clinically insignificant errors.",
-        matched="2. A; B",
-    )
+@pytest.mark.parametrize(
+    ("sig_body", "insig_body", "matched_body"),
+    [
+        ("No clinically significant errors.", "No clinically insignificant errors.", "2. A; B"),
+        ("None.", "None.", "None."),
+        ("None", "none.", "None"),
+        (
+            "No clinically significant errors found.",
+            "No clinically insignificant errors were identified.",
+            "No matched findings noted.",
+        ),
+    ],
+)
+def test_explicit_none_sentence_is_zero(sig_body: str, insig_body: str, matched_body: str) -> None:
+    t = judge_text(sig_body=sig_body, insig_body=insig_body, matched_body=matched_body)
     p = parse(t)
     assert p.sig.status == "no_errors" and p.sig.value == 0
-    assert p.insig.status == "no_errors"
-    assert p.columns()["green_score"] == 1.0
+    assert p.insig.status == "no_errors" and p.insig.value == 0
     assert p.columns()["green_sig_a"] == 0
+    if matched_body.startswith("2."):
+        assert p.columns()["green_score"] == 1.0
+    else:
+        assert p.matched.status == "no_errors" and p.matched.value == 0
+        assert p.columns()["green_score"] == 0.0
 
 
 @pytest.mark.parametrize(
@@ -192,9 +291,19 @@ def test_explicit_none_sentence_is_zero() -> None:
     [
         "Note: the reports agree.",
         "Normal study.",
+        "None of the findings match.",
+        "None.\nActually, missed pneumothorax.",
+        "None.\n\n(a) False report of a finding in the candidate: 2.",
         "No clinically significant errors.\n" + "\n".join(f"{x}: 0." for x in LETTER_LABELS),
     ],
-    ids=["note", "normal", "no_then_counts"],
+    ids=[
+        "note",
+        "normal",
+        "none_of",
+        "none_multiline_prose",
+        "none_blank_line_split_marker",
+        "no_then_counts",
+    ],
 )
 def test_bodies_that_only_look_like_none_are_missing(body: str) -> None:
     assert parse(judge_text(sig_body=body, matched=1)).sig.status == "parse_failure"
@@ -230,7 +339,7 @@ def test_matched_findings(body: str, status: str, value: int | None) -> None:
 
 
 def test_per_column_missingness() -> None:
-    bad = "(a) False report of a finding in the candidate: 1."
+    bad = "Unparseable error text without markers."
     sig_fail = parse(judge_text(sig_body=bad, matched=2)).columns()
     assert math.isnan(sig_fail["green_sig_count"])
     assert math.isnan(sig_fail["green_total_count"])

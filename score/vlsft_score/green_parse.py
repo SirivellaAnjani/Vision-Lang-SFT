@@ -1,13 +1,20 @@
-"""GREEN judge text → counts, by a strict template (M5 spec §3.3, §5 C2; D-077, D-080).
+"""GREEN judge text → counts, by a strict template (M5 spec §3.3, §5 C2; D-077, D-080, D-283).
 
-Rules per section (``parse_rule = strict_template_v1``):
-1. Header missing → ``parse_failure``.
-2. First body line matches the section's ``none_pattern`` and the body has no count lines →
-   ``no_errors``, value 0. A body that only *starts with* "No" (RadEval's test: "Note:", "Normal",
-   "No ..." followed by counts) is a ``parse_failure``.
-3. Error sections: ``ok`` only if all six markers (a)-(f) appear exactly once, each at the start of
-   a line, each with a readable count in RadEval's format (``: <n>.``). RadEval's numeric markers
-   (1)-(6) are read the same way, only when no lettered marker exists (as in RadEval).
+Rules per section (``parse_rule = strict_template_v2``, D-283):
+1. Header missing → ``parse_failure``. For ``sig`` and ``insig`` (on both ``ok`` and ``no_errors``
+   branches), the next non-whitespace text immediately after the section body MUST be the next
+   fixed header (``[Clinically Insignificant Errors]:`` after ``sig``; ``[Matched Findings]:``
+   after ``insig``); otherwise ``parse_failure`` (blocks end-of-text truncation, mid-section
+   blank-line splits, and blank-line splits after "None.").
+2. Single-line body (``len(lines) == 1``) matching the section's ``none_pattern`` with no count
+   lines → ``no_errors``, value 0. A body that only *starts with* "No" (RadEval's test: "Note:",
+   "Normal", "None of...", multi-line prose, or "No ..." followed by counts) is a
+   ``parse_failure``.
+3. Error sections: ``ok`` if 1..6 distinct markers (a)-(f) appear, each at the start of a line,
+   covering every non-empty body line (``len(markers) == len(lines)``), each with a readable count
+   in RadEval's format (``: <n>.``) and no second counted marker later on the same line; omitted
+   categories count as 0 (matching RadEval). RadEval's numeric markers (1)-(6) are read the same
+   way, only when no lettered marker exists (as in RadEval).
 4. Matched findings: ``ok`` if the body starts with an integer followed by a period.
 Everything else is missing, never 0 (D-080).
 
@@ -23,15 +30,16 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
-PARSE_RULE = "strict_template_v1"
+PARSE_RULE = "strict_template_v2"
 SIG = "Clinically Significant Errors"
 INSIG = "Clinically Insignificant Errors"
 MATCHED = "Matched Findings"
 SECTIONS = {"sig": SIG, "insig": INSIG, "matched": MATCHED}
+_NEXT_HEADER = {SIG: INSIG, INSIG: MATCHED}
 LETTERS = "abcdef"
 DEFAULT_NONE_PATTERNS: Mapping[str, str] = {
-    "errors": r"^\s*No\b[^\n]*\berrors?\b",
-    "matched": r"^\s*No\b[^\n]*\bfindings?\b",
+    "errors": r"^\s*(?:None\.?\s*$|No\b[^\n]*\berrors?\b)",
+    "matched": r"^\s*(?:None\.?\s*$|No\b[^\n]*\bfindings?\b)",
 }
 MAX_LENGTH = 2048  # RadEval's GREEN.max_length (prompt + answer tokens)
 
@@ -39,6 +47,7 @@ OK, NO_ERRORS, FAILURE = "ok", "no_errors", "parse_failure"
 _LETTERED = re.compile(r"\([a-f]\) .*")
 _NUMBERED = re.compile(r"\([1-6]\) .*")
 _COUNT = re.compile(r"(?<=: )\b\d+\b(?=\.)")
+_EXTRA_MARKER = re.compile(r"\([a-f1-6]\)\s[^\n]*:\s+\d+\.")
 _MATCHED_COUNT = re.compile(r"^\b\d+\b(?=\.)")
 _MATCHED_ANY = re.compile(r"^\b\d+\b(?=\.)", re.MULTILINE)
 
@@ -60,9 +69,8 @@ class JudgeOutput:
     judge_tokens: int | None = None
 
 
-def _section_body(text: str, header: str) -> str | None:
-    m = re.search(rf"\[{re.escape(header)}\]:\s*(.*?)(?:\n\s*\n|\Z)", text, re.DOTALL)
-    return None if m is None else m.group(1)
+def _section_match(text: str, header: str) -> re.Match[str] | None:
+    return re.search(rf"\[{re.escape(header)}\]:\s*(.*?)(?:\n\s*\n|\Z)", text, re.DOTALL)
 
 
 def _at_line_start(body: str, start: int) -> bool:
@@ -81,46 +89,59 @@ def _sentences_after_count(line: str, count_match: re.Match[str]) -> tuple[str, 
 
 
 def parse_error_section(text: str, header: str, none_re: re.Pattern[str]) -> SectionParse:
-    body = _section_body(text, header)
-    if body is None:
+    m = _section_match(text, header)
+    if m is None:
+        return SectionParse(FAILURE, None)
+    next_header = _NEXT_HEADER.get(header)
+    if next_header is not None and not text[m.end() :].lstrip().startswith(f"[{next_header}]:"):
+        return SectionParse(FAILURE, None)
+    body = m.group(1)
+    lines = [ln for ln in body.splitlines() if ln.strip()]
+    if not lines:
         return SectionParse(FAILURE, None)
     lettered = list(_LETTERED.finditer(body))
     numbered = list(_NUMBERED.finditer(body))
-    first_line = body.split("\n", 1)[0]
-    if none_re.search(first_line) and not lettered and not numbered:
+    if len(lines) == 1 and none_re.search(lines[0]) and not lettered and not numbered:
         return SectionParse(NO_ERRORS, 0, (0,) * 6, dict.fromkeys(LETTERS, ()))
     if body.startswith("No"):
         return SectionParse(FAILURE, None)
     markers = lettered or numbered
-    if len(markers) != 6:
+    if not (1 <= len(markers) <= 6) or len(markers) != len(lines):
         return SectionParse(FAILURE, None)
     counts: dict[str, int] = {}
     sentences: dict[str, tuple[str, ...]] = {}
-    for m in markers:
-        if not _at_line_start(body, m.start()):
+    for match in markers:
+        if not _at_line_start(body, match.start()):
             return SectionParse(FAILURE, None)
-        key = m.group(0)[1]
+        line = match.group(0)
+        key = line[1]
         letter = key if key in LETTERS else LETTERS[int(key) - 1]
-        num = _COUNT.search(m.group(0))
+        num = _COUNT.search(line)
         if letter in counts or num is None:
             return SectionParse(FAILURE, None)
+        if _EXTRA_MARKER.search(line[num.end() :]):
+            return SectionParse(FAILURE, None)
         counts[letter] = int(num.group(0))
-        sentences[letter] = _sentences_after_count(m.group(0), num) if counts[letter] else ()
-    subs = tuple(counts[x] for x in LETTERS)
-    return SectionParse(OK, sum(subs), subs, sentences)
+        sentences[letter] = _sentences_after_count(line, num) if counts[letter] else ()
+    subs = tuple(counts.get(x, 0) for x in LETTERS)
+    sents = {x: sentences.get(x, ()) for x in LETTERS}
+    return SectionParse(OK, sum(subs), subs, sents)
 
 
 def parse_matched_section(text: str, none_re: re.Pattern[str]) -> SectionParse:
-    body = _section_body(text, MATCHED)
-    if body is None:
+    m = _section_match(text, MATCHED)
+    if m is None:
         return SectionParse(FAILURE, None)
-    first_line = body.split("\n", 1)[0]
-    if none_re.search(first_line) and not _MATCHED_ANY.search(body):
+    body = m.group(1)
+    lines = [ln for ln in body.splitlines() if ln.strip()]
+    if not lines:
+        return SectionParse(FAILURE, None)
+    if len(lines) == 1 and none_re.search(lines[0]) and not _MATCHED_ANY.search(body):
         return SectionParse(NO_ERRORS, 0)
     if body.startswith("No"):
         return SectionParse(FAILURE, None)
-    m = _MATCHED_COUNT.match(body)
-    return SectionParse(OK, int(m.group(0))) if m else SectionParse(FAILURE, None)
+    mc = _MATCHED_COUNT.match(body)
+    return SectionParse(OK, int(mc.group(0))) if mc else SectionParse(FAILURE, None)
 
 
 @dataclass(frozen=True)
