@@ -64,6 +64,7 @@ def checkpoint_name(best_epoch: float, steps_per_epoch: int, saved: Sequence[str
 
 
 TRAINED_CONDITIONS = {"A1": ("real", "no_image"), "Bt": ("no_image",)}
+RP_COMPARE = 1.05  # D-086: the pre-registered repetition-penalty comparison on V (1.0 primary)
 
 
 def pick_models(
@@ -120,11 +121,6 @@ def pick_models(
     return out
 
 
-def _parent(root: Path, gen_id: str) -> str:
-    meta = json.loads((root / "runs" / gen_id / "run_meta.json").read_text("utf-8"))
-    return str(meta.get("parent_run"))
-
-
 def run_step(cmd: list[str], what: str, *, env: Mapping[str, str] | None = None) -> Path:
     """Run one stage job; it writes its folder path to a private temp file (container /tmp)."""
     fd, tmp = tempfile.mkstemp(prefix="p8-", suffix=".txt")
@@ -140,26 +136,70 @@ def run_step(cmd: list[str], what: str, *, env: Mapping[str, str] | None = None)
         out.unlink(missing_ok=True)
 
 
-def gen_cmds(models: Sequence[Mapping[str, Any]], root: Path) -> list[tuple[int, list[str], str]]:
+def gen_cmds(
+    models: Sequence[Mapping[str, Any]],
+    root: Path,
+    *,
+    medoid: bool = False,
+    rp_compare: float | None = None,
+) -> list[tuple[int, list[str], str]]:
+    """Each model's primary passes (its conditions at penalty 1.0); then, when asked, the extra
+    passes scored apart from them: the medoid pass for A1 (D-149, D-185) and every primary pass
+    again at ``rp_compare`` (D-086's 1.05 comparison)."""
     py = sys.executable
     cmds = []
     for m in models:
-        for cond in m.get("conditions", ("real", "no_image")):
-            cmd = [
-                py,
-                "-m",
-                "vlsft.generate",
-                "--train-run",
-                str(root / "runs" / m["train_run"]),
-                "--checkpoint",
-                m["checkpoint"],
-                "--slice",
-                "V",
-                "--condition",
-                cond,
-            ]
-            cmds.append((m["seed"], cmd, f"gen {m.get('arm', 'A1')} s{m['seed']} {cond}"))
+        arm = m.get("arm", "A1")
+        base = [
+            py,
+            "-m",
+            "vlsft.generate",
+            "--train-run",
+            str(root / "runs" / m["train_run"]),
+            "--checkpoint",
+            m["checkpoint"],
+            "--slice",
+            "V",
+        ]
+        conds = m.get("conditions", ("real", "no_image"))
+        for cond in conds:
+            cmds.append((m["seed"], [*base, "--condition", cond], f"gen {arm} s{m['seed']} {cond}"))
+        if medoid and arm == "A1":
+            cmds.append(
+                (m["seed"], [*base, "--condition", "medoid"], f"gen {arm} s{m['seed']} medoid")
+            )
+        if rp_compare is not None:
+            for cond in conds:
+                cmds.append(
+                    (
+                        m["seed"],
+                        [*base, "--condition", cond, "--repetition-penalty", f"{rp_compare:g}"],
+                        f"gen {arm} s{m['seed']} {cond} rp{rp_compare:g}",
+                    )
+                )
     return cmds
+
+
+def gen_head(root: Path, gen_id: str) -> dict[str, Any]:
+    """The first generation row's identity fields (every row of a pass shares them)."""
+    path = root / "runs" / gen_id / "generations.jsonl"
+    with path.open(encoding="utf-8") as fh:
+        row = json.loads(fh.readline())
+    return {
+        "gen": gen_id,
+        "arm": row["arm"],
+        "seed": row["seed"],
+        "parent_run": row["parent_run"],
+        "condition": row["input_condition"],
+        "repetition_penalty": float(row["decoding"]["repetition_penalty"]),
+    }
+
+
+def is_primary(head: Mapping[str, Any], primary_rp: float) -> bool:
+    """A pass the D-113 gates and the primary scoring job read: real or no-image at the config's
+    penalty. Medoid and 1.05 passes never reach them (D-023's read refuses other conditions, and
+    a 1.05 pass at seed 9000 in the trained condition would look gated)."""
+    return head["condition"] in ("real", "no_image") and head["repetition_penalty"] == primary_rp
 
 
 def run_gens(cmds: Sequence[tuple[int, list[str], str]], gpus: Sequence[str]) -> list[str]:
@@ -192,7 +232,7 @@ def report(rec: Mapping[str, Any]) -> str:
             f"- Bt (gate only) seed {m['seed']}: `{m['train_run']}` at `{m['checkpoint']}` "
             f"(best epoch {m['best_epoch']:g})"
         )
-    for k in ("gens", "bt_gens", "gates", "score"):
+    for k in ("gens", "bt_gens", "extra_gens", "gates", "score", "score_extra"):
         if k in rec:
             v = rec[k]
             lines.append(
@@ -217,7 +257,7 @@ def report(rec: Mapping[str, Any]) -> str:
         ]
     if "error" in rec:
         lines += ["", f"**STOPPED:** {rec['error']}"]
-        done = [k for k in ("gens", "gates", "score") if k in rec]
+        done = [k for k in ("gens", "gates", "score", "score_extra") if k in rec]
         lines.append(
             f"Stages finished before the stop: {done or 'none'}. Re-run only the failed stage "
             "with its own command (e.g. `score/score.py ... gen --runs <gen IDs>` in envs/score); "
@@ -247,11 +287,25 @@ def p8_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
         rec["models"] = pick_models(cfg, root, a.p7, a.exclude)
         if a.bt_p7:  # D-113 under A1+Bt: Bt's gate at seed 9000 in its trained condition
             rec["bt_models"] = pick_models(cfg, root, a.bt_p7, a.exclude, arm="Bt", seeds=[9000])
-        n_a1 = 2 * len(rec["models"])
-        gens = run_gens(gen_cmds(rec["models"] + rec.get("bt_models", []), root), a.gpus)
+        n_a1 = sum(len(m["conditions"]) for m in rec["models"])
+        cmds = gen_cmds(
+            rec["models"] + rec.get("bt_models", []),
+            root,
+            medoid=bool(cfg.get("passes.medoid")),
+            rp_compare=RP_COMPARE,
+        )
+        gens = run_gens(cmds, a.gpus)
+        if len(gens) != len(cmds):
+            raise P8Error(f"expected {len(cmds)} passes, got {len(gens)}")
+        heads = [gen_head(root, g) for g in gens]
+        primary_rp = float(cfg.get("generation.repetition_penalty"))
         a1_names = {m["train_run"] for m in rec["models"]}
-        rec["gens"] = [g for g in gens if _parent(root, g) in a1_names]
-        rec["bt_gens"] = [g for g in gens if g not in rec["gens"]]
+        prim = [h for h in heads if is_primary(h, primary_rp)]
+        extra = [h for h in heads if not is_primary(h, primary_rp)]
+        rec["gens"] = [h["gen"] for h in prim if h["parent_run"] in a1_names]
+        rec["bt_gens"] = [h["gen"] for h in prim if h["parent_run"] not in a1_names]
+        rec["extra_gens"] = [h["gen"] for h in extra]
+        rec["extra_heads"] = extra
         if len(rec["gens"]) != n_a1:
             raise P8Error(f"expected {n_a1} A1 passes, got {len(rec['gens'])}")
         gates = run_step(
@@ -284,13 +338,26 @@ def p8_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
             raise P8Error(f"scoring failed (exit {rc})")
         rec["score"] = Path(Path(tmp).read_text("utf-8").strip()).name
         Path(tmp).unlink(missing_ok=True)
+        # the extra passes (medoid triad, D-086's 1.05) in their own scoring job
+        fd, tmp = tempfile.mkstemp(prefix="p8-score-extra-", suffix=".txt")
+        os.close(fd)
+        say(f"score extras: {' '.join(score_cmd)} gen --runs ...")
+        rc = subprocess.run(
+            [*score_cmd, "--out-file", tmp, "gen", "--runs", *rec["extra_gens"]], cwd=REPO, env=env
+        ).returncode
+        if rc:
+            raise P8Error(f"scoring the medoid and 1.05 passes failed (exit {rc})")
+        rec["score_extra"] = Path(Path(tmp).read_text("utf-8").strip()).name
+        Path(tmp).unlink(missing_ok=True)
         runs.write_sources(
             folder,
             [
                 *rec["gens"],
                 *rec["bt_gens"],
+                *rec["extra_gens"],
                 rec["gates"],
                 rec["score"],
+                rec["score_extra"],
                 a.p7,
                 *([a.bt_p7] if a.bt_p7 else []),
             ],
@@ -310,7 +377,15 @@ def p8_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
         handler.close()
     if code == 0 and not a.no_push:
         push = REPO / "scripts" / "push_results.sh"
-        for rid in [*rec["gens"], *rec["bt_gens"], rec["gates"], rec["score"], aid]:
+        for rid in [
+            *rec["gens"],
+            *rec["bt_gens"],
+            *rec["extra_gens"],
+            rec["gates"],
+            rec["score"],
+            rec["score_extra"],
+            aid,
+        ]:
             if subprocess.run(["bash", str(push), rid]).returncode:
                 say(f"push of {rid} failed: push it alone with bash scripts/push_results.sh {rid}")
     print(report(rec), flush=True)

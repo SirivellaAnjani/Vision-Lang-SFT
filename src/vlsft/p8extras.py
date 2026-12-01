@@ -1,0 +1,449 @@
+"""P8's extra readouts on V, an analysis job of its own (rule 27), both descriptive and pilot-only.
+
+1. **Medoid triad** (D-149, D-185 item 6, plan §14): A1's real / no-image / medoid passes per
+   pilot seed, on one case set from which the medoid's whole D-037 group is dropped
+   (``medoid.json``'s ``readout_excluded_group_ids``) in all three conditions. Per seed: each
+   condition's mean of the three primaries and the paired differences real - medoid,
+   medoid - no-image and real - no-image with 95% duplicate-group percentile intervals. Read as
+   D-240 words it ("suggests", never settles presence vs content); no test.
+2. **D-086's 1.05 comparison:** each primary pass again at repetition penalty 1.05. Per pass:
+   outputs changed (exact string), copy measures at 1.0 and 1.05 (D-040); per seed, the change in
+   the mean per-case type (i) difference (A1 real - no-image; D-145) and, where Bt's seed-9000
+   pass exists, in A1 real - Bt (type (ii)), with 95% duplicate-group intervals. 1.0 stays primary
+   whatever this shows (D-086). The three readings of ``research/decoding_and_seeds_choice.md``
+   §1.4 are printed beside it.
+
+Both read the stripped (primary) form of P8's two scoring jobs and the generation passes P8 ran.
+Bootstrap: 10,000 duplicate-group resamples (D-100's unit), stream ``bootstrap/p8_extras``.
+
+    python -m vlsft.p8extras --p8 <P8 analysis ID>
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import sys
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from vlsft import manifest, runs, seeds
+
+REPO = Path(__file__).resolve().parents[2]
+PRIMARIES = ("rougeL_f1", "radgraph_partial", "green_sig_count")  # D-146
+TRIAD = ("real", "no_image", "medoid")
+TRIAD_DIFFS = (("real", "medoid"), ("medoid", "no_image"), ("real", "no_image"))
+COPY = ("novel_1", "novel_2", "coverage", "density")  # D-040 headline measures
+RESAMPLES = 10_000
+LEVEL = 0.95
+MOOT_CHANGED = 0.01  # D-086 reading 1: under 1% changed in every arm
+log = logging.getLogger("p8extras")
+
+
+class P8ExtrasError(RuntimeError):
+    """The inputs of the triad or the 1.05 comparison are not what P8 should have produced."""
+
+
+# ----- the medoid triad's case set (D-185 item 6) -----
+
+
+def triad_case_set(
+    case_sets: Mapping[str, Iterable[str]],
+    excluded_group_ids: Iterable[int],
+    group_of: Mapping[str, int],
+) -> list[str]:
+    """D-185 item 6: the one case set of the pilot V triad. The three conditions must cover the
+    same cases; the medoid's D-037 group(s) leave all three. Raises if the sets differ, a case
+    has no group, or no case is dropped (the excluded group is a V group: the medoid is a V
+    frontal, so at least the medoid's own case must leave)."""
+    if set(case_sets) != set(TRIAD):
+        raise P8ExtrasError(f"triad conditions {sorted(case_sets)}, need {sorted(TRIAD)}")
+    sets = {k: {str(c) for c in v} for k, v in case_sets.items()}
+    first = sets["real"]
+    for k, v in sets.items():
+        if v != first:
+            raise P8ExtrasError(
+                f"triad case sets differ: {k} has {len(v)}, real has {len(first)} "
+                f"({len(v ^ first)} differ)"
+            )
+    excl = {int(g) for g in excluded_group_ids}
+    if not excl:
+        raise P8ExtrasError("medoid.json lists no readout_excluded_group_ids")
+    nogroup = sorted(c for c in first if c not in group_of)
+    if nogroup:
+        raise P8ExtrasError(f"cases without a D-037 group: {nogroup[:5]}")
+    keep = sorted((c for c in first if int(group_of[c]) not in excl), key=int)
+    if len(keep) == len(first):
+        raise P8ExtrasError(f"no triad case is in the excluded group(s) {sorted(excl)}")
+    return keep
+
+
+def restrict(
+    cells: Mapping[str, Mapping[str, Any]], keep: Sequence[str]
+) -> dict[str, dict[str, Any]]:
+    """Each condition's case -> row map cut to ``keep``; every condition must hold every case."""
+    out = {}
+    for cond, cell in cells.items():
+        missing = [c for c in keep if c not in cell]
+        if missing:
+            raise P8ExtrasError(f"{cond}: {len(missing)} triad cases unscored, e.g. {missing[:3]}")
+        out[cond] = {c: cell[c] for c in keep}
+    if len({tuple(v) for v in out.values()}) != 1:
+        raise P8ExtrasError("conditions do not share one case set after the drop")
+    return out
+
+
+# ----- shared pieces -----
+
+
+def interval(
+    diffs: np.ndarray, groups: Sequence[int], rng: np.random.Generator
+) -> list[dict[str, float]]:
+    """Mean per-case difference per column (NaN = that case missing for that column) and its
+    95% duplicate-group percentile interval (D-100's unit)."""
+    from vlsft.stats.intervals import percentile_interval
+    from vlsft.stats.resample import bootstrap_draws, cluster_sums, draw_indices
+
+    sums = cluster_sums(diffs, None, np.asarray(groups))
+    d = bootstrap_draws(sums, draw_indices(rng, sums.n_clusters, RESAMPLES))
+    out = []
+    for j in range(diffs.shape[1]):
+        lo, hi = percentile_interval(d.rstar[:, j], LEVEL)
+        out.append(
+            {
+                "point": float(d.m_hat[j]),
+                "low": lo,
+                "high": hi,
+                "n": int(sums.n_complete[j]),
+                "degenerate": bool(d.degenerate[j]),
+            }
+        )
+    return out
+
+
+def _val(row: Mapping[str, Any] | None, metric: str) -> float:
+    if row is None:
+        return math.nan
+    v = row.get(metric)
+    return math.nan if v is None else float(v)
+
+
+def score_cells(
+    rows: Iterable[Mapping[str, Any]], rp_of: Mapping[str, float], form: str
+) -> dict[tuple[str, int, str, float], dict[str, Mapping[str, Any]]]:
+    """(arm, seed, condition, penalty) -> case_id -> score row, primary form only."""
+    cells: dict[tuple[str, int, str, float], dict[str, Mapping[str, Any]]] = {}
+    for r in rows:
+        if r.get("form") != form:
+            continue
+        if r["run_id"] not in rp_of:
+            raise P8ExtrasError(f"score row of unknown generation run {r['run_id']}")
+        key = (str(r["arm"]), int(r["seed"]), str(r["input_condition"]), rp_of[r["run_id"]])
+        cell = cells.setdefault(key, {})
+        if str(r["case_id"]) in cell:
+            raise P8ExtrasError(f"case {r['case_id']} twice in {key}")
+        cell[str(r["case_id"])] = r
+    return cells
+
+
+# ----- readouts -----
+
+
+def triad_readout(
+    cells: Mapping[tuple[str, int, str, float], Mapping[str, Mapping[str, Any]]],
+    medoid: Mapping[str, Any],
+    group_of: Mapping[str, int],
+    rng: np.random.Generator,
+    primary_rp: float,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {"medoid_uid": medoid["medoid_uid"], "seeds": {}}
+    seeds_ = sorted({s for a, s, c, rp in cells if a == "A1" and c == "medoid"}, reverse=True)
+    if not seeds_:
+        raise P8ExtrasError("no A1 medoid pass scored")
+    for s in seeds_:
+        cond_cells = {c: cells.get(("A1", s, c, primary_rp), {}) for c in TRIAD}
+        keep = triad_case_set(
+            {c: v.keys() for c, v in cond_cells.items()},
+            medoid["readout_excluded_group_ids"],
+            group_of,
+        )
+        cut = restrict(cond_cells, keep)
+        groups = [int(group_of[c]) for c in keep]
+        means = {
+            c: {m: float(np.nanmean([_val(cut[c][k], m) for k in keep])) for m in PRIMARIES}
+            for c in TRIAD
+        }
+        diffs = {}
+        for a, b in TRIAD_DIFFS:
+            mat = np.array(
+                [[_val(cut[a][k], m) - _val(cut[b][k], m) for m in PRIMARIES] for k in keep]
+            )
+            diffs[f"{a} - {b}"] = dict(zip(PRIMARIES, interval(mat, groups, rng), strict=True))
+        out["seeds"][str(s)] = {
+            "n_cases": len(keep),
+            "n_dropped": len(cond_cells["real"]) - len(keep),
+            "dropped_groups": sorted(int(g) for g in medoid["readout_excluded_group_ids"]),
+            "means": means,
+            "differences": diffs,
+        }
+    return out
+
+
+def changed_outputs(a: Mapping[str, str], b: Mapping[str, str]) -> dict[str, Any]:
+    if set(a) != set(b):
+        raise P8ExtrasError("the 1.0 and 1.05 passes cover different cases")
+    n = sum(a[c] != b[c] for c in a)
+    return {"changed": n, "n": len(a), "rate": n / len(a) if a else math.nan}
+
+
+def copy_means(
+    outputs: Mapping[str, str], findings: Mapping[str, str], measure: Callable[[str, str], Any]
+) -> dict[str, dict[str, float]]:
+    """Per-case copy measures (D-040) -> mean per measure (NaN-skipping) and its NaN count."""
+    vals = {k: [] for k in COPY}
+    for c, out in outputs.items():
+        m = measure(findings[c], out)
+        for k in COPY:
+            vals[k].append(float(getattr(m, k)))
+    return {
+        k: {"mean": float(np.nanmean(v)) if np.isfinite(v).any() else math.nan,
+            "nan": int(np.isnan(v).sum())}
+        for k, v in vals.items()
+    }  # fmt: skip
+
+
+def rp_readout(
+    cells: Mapping[tuple[str, int, str, float], Mapping[str, Mapping[str, Any]]],
+    outputs: Mapping[tuple[str, int, str, float], Mapping[str, str]],
+    group_of: Mapping[str, int],
+    rng: np.random.Generator,
+    primary_rp: float,
+    rp: float,
+    copy_of: Callable[[Mapping[str, str]], dict[str, dict[str, float]]] | None,
+) -> dict[str, Any]:
+    """D-086: changed outputs and copy measures per pass pair; change in the mean per-case Δ."""
+    pairs = sorted(
+        {(a, s, c) for a, s, c, r in outputs if r == rp},
+        key=lambda t: (t[0], -t[1], t[2]),
+    )
+    if not pairs:
+        raise P8ExtrasError(f"no pass at repetition penalty {rp}")
+    out: dict[str, Any] = {"penalty": rp, "passes": {}, "delta_change": {}}
+    for a, s, c in pairs:
+        lo, hi = outputs.get((a, s, c, primary_rp)), outputs[(a, s, c, rp)]
+        if lo is None:
+            raise P8ExtrasError(f"{a} s{s} {c}: no {primary_rp} pass to compare")
+        rec: dict[str, Any] = changed_outputs(lo, hi)
+        if copy_of is not None:
+            rec["copy_primary"], rec["copy_rp"] = copy_of(lo), copy_of(hi)
+        out["passes"][f"{a} s{s} {c}"] = rec
+
+    def change(x: tuple, y: tuple, label: str) -> None:
+        need = [(*x, primary_rp), (*y, primary_rp), (*x, rp), (*y, rp)]
+        if not all(k in cells for k in need):
+            return
+        ids = sorted(set.intersection(*(set(cells[k]) for k in need)), key=int)
+        mat = np.array(
+            [
+                [
+                    (_val(cells[need[2]][i], m) - _val(cells[need[3]][i], m))
+                    - (_val(cells[need[0]][i], m) - _val(cells[need[1]][i], m))
+                    for m in PRIMARIES
+                ]
+                for i in ids
+            ]
+        )
+        groups = [int(group_of[i]) for i in ids]
+        out["delta_change"][label] = dict(zip(PRIMARIES, interval(mat, groups, rng), strict=True))
+
+    for s in sorted({s for a, s, _ in pairs if a == "A1"}, reverse=True):
+        change(("A1", s, "real"), ("A1", s, "no_image"), f"type (i) A1 s{s}: real - no_image")
+        change(("A1", s, "real"), ("Bt", s, "no_image"), f"type (ii) s{s}: A1 real - Bt")
+    rates = [p["rate"] for p in out["passes"].values()]
+    moves = [
+        m
+        for lab, per in out["delta_change"].items()
+        for m, iv in per.items()
+        if not (iv["low"] <= 0.0 <= iv["high"])
+    ]
+    if all(r < MOOT_CHANGED for r in rates):
+        out["reading"] = "under 1% of outputs changed in every pass: the penalty question was moot"
+    elif not moves:
+        out["reading"] = (
+            "more than 1% changed somewhere, but every Δ-change interval includes 0: 1.05 shifts "
+            "absolute outputs, not the image effect"
+        )
+    else:
+        out["reading"] = (
+            f"the Δ moves (interval excludes 0) for {len(moves)} metric x contrast cell(s): "
+            "report as a finding; the Qwen default would have changed the comparison"
+        )
+    out["reading"] += " (1.0 stays primary whatever this shows, D-086)"
+    return out
+
+
+def _iv(iv: Mapping[str, float]) -> str:
+    return f"{iv['point']:+.4f} [{iv['low']:+.4f}, {iv['high']:+.4f}] (n {iv['n']})"
+
+
+def report(res: Mapping[str, Any]) -> str:
+    lines = ["# P8 extras: medoid triad and the 1.05 comparison (V, pilot, descriptive)", ""]
+    t = res["triad"]
+    lines += [f"## Medoid triad (medoid uid {t['medoid_uid']}; D-149, D-185, D-240)", ""]
+    for s, r in t["seeds"].items():
+        lines.append(
+            f"- seed {s}: {r['n_cases']} cases; {r['n_dropped']} dropped (D-037 group(s) "
+            f"{r['dropped_groups']}) from all three conditions"
+        )
+        for c in TRIAD:
+            lines.append(f"  - {c}: " + ", ".join(f"{m} {r['means'][c][m]:.4f}" for m in PRIMARIES))
+        for lab, per in r["differences"].items():
+            lines.append(f"  - {lab}: " + "; ".join(f"{m} {_iv(iv)}" for m, iv in per.items()))
+    lines += [
+        "",
+        "Readings (descriptive, D-240): no-image ≈ medoid ≈ real → no sign of an input-shift "
+        "issue; no-image ≪ medoid ≈ real → suggests dependence on image presence; medoid ≪ "
+        "real → suggests content matters. One fixed medoid, not content-free (D-185 item 8).",
+        "",
+    ]
+    r = res["rp"]
+    lines += [f"## Repetition penalty {r['penalty']:g} vs 1.0 (D-086)", ""]
+    for k, p in r["passes"].items():
+        line = f"- {k}: {p['changed']}/{p['n']} outputs changed ({100 * p['rate']:.1f}%)"
+        if "copy_primary" in p:
+            line += "; copy " + ", ".join(
+                f"{m} {p['copy_primary'][m]['mean']:.2f}→{p['copy_rp'][m]['mean']:.2f}"
+                for m in COPY
+            )
+        lines.append(line)
+    for lab, per in r["delta_change"].items():
+        lines.append(f"- Δ change, {lab}: " + "; ".join(f"{m} {_iv(iv)}" for m, iv in per.items()))
+    lines += ["", f"**Reading:** {r['reading']}"]
+    return "\n".join(lines) + "\n"
+
+
+# ----- the job -----
+
+
+def _rows(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(x) for x in path.read_text("utf-8").splitlines() if x.strip()]
+
+
+def extras_job(cfg: Any, root: Path, p8_id: str, *, tokenizer_factory: Any = None) -> Path:
+    from vlsft import frozen
+    from vlsft import model as M
+    from vlsft.copy_measures import case_measures, trienes_tokenizer
+    from vlsft.p7 import groups_of
+    from vlsft.p7monitor import read_findings
+
+    p8 = root / "analysis" / p8_id
+    if runs.read_status(p8) != runs.DONE:
+        raise P8ExtrasError(f"{p8_id}: P8 is not done")
+    rec = json.loads((p8 / "p8_record.json").read_text("utf-8"))
+    gens = [*rec["gens"], *rec.get("bt_gens", []), *rec["extra_gens"]]
+    score_ids = [rec["score"], rec["score_extra"]]
+    primary_rp = float(cfg.get("generation.repetition_penalty"))
+    form = cfg.get("scoring.forms")["primary"]
+    split = groups_of(M.frozen_split(cfg, root))
+    group_of = {str(u): g for u, (sl, g) in split.items() if sl == "V"}
+    pin = cfg.get("frozen.medoid")
+    mfolder = frozen.load_frozen(
+        root / "data" / "processed", pin["name"], pin["version"], pin["sha256"]
+    )
+    medoid = json.loads((mfolder / "medoid.json").read_text("utf-8"))
+
+    rp_of: dict[str, float] = {}
+    outputs: dict[tuple[str, int, str, float], dict[str, str]] = {}
+    for g in gens:
+        folder = root / "runs" / g
+        if runs.read_status(folder) != runs.DONE:
+            raise P8ExtrasError(f"{g}: STATUS is not done")
+        rows = _rows(folder / "generations.jsonl")
+        rp = float(rows[0]["decoding"]["repetition_penalty"])
+        rp_of[g] = rp
+        key = (rows[0]["arm"], int(rows[0]["seed"]), rows[0]["input_condition"], rp)
+        if key in outputs:
+            raise P8ExtrasError(f"two passes for {key}")
+        outputs[key] = {str(r["case_id"]): r["output"] for r in rows}
+    score_rows: list[dict[str, Any]] = []
+    for sid in score_ids:
+        folder = root / "runs" / sid
+        if runs.read_status(folder) != runs.DONE:
+            raise P8ExtrasError(f"{sid}: STATUS is not done")
+        score_rows += _rows(folder / "scores.jsonl")
+    cells = score_cells(score_rows, rp_of, form)
+
+    aid = runs.build_analysis_id(phase="pilot", what="p8extras")
+    folder = runs.create_job_folder(root / "analysis", aid)
+    handler = manifest.setup_job_logging(folder)
+    try:
+        inputs = {f"{g}/generations.jsonl": frozen.sha256_file(root / "runs" / g /
+                  "generations.jsonl") for g in gens}  # fmt: skip
+        inputs |= {f"{s}/scores.jsonl": frozen.sha256_file(root / "runs" / s / "scores.jsonl")
+                   for s in score_ids}  # fmt: skip
+        inputs["medoid/SHA256SUMS"] = pin["sha256"]
+        manifest.write_manifest(
+            folder,
+            cfg,
+            run_id=aid,
+            repo=REPO,
+            run_seed=None,
+            inputs_sha256=inputs,
+            determinism="bootstrap stream bootstrap/p8_extras (D-158)",
+        )
+        rng = seeds.stream(cfg, "bootstrap", "p8_extras")
+        triad = triad_readout(cells, medoid, group_of, rng, primary_rp)
+        findings = read_findings(cfg, root, sorted(group_of, key=int))
+        tok = (
+            tokenizer_factory()
+            if tokenizer_factory is not None
+            else trienes_tokenizer(root / cfg.get("copy.punkt_dir"))
+        )
+
+        def copy_of(outs: Mapping[str, str]) -> dict[str, dict[str, float]]:
+            return copy_means(outs, findings, lambda f, o: case_measures(f, o, tok))
+
+        rp_vals = sorted({rp for *_, rp in outputs if rp != primary_rp})
+        if len(rp_vals) != 1:
+            raise P8ExtrasError(f"expected one comparison penalty, got {rp_vals}")
+        rp = rp_readout(cells, outputs, group_of, rng, primary_rp, rp_vals[0], copy_of)
+        res = {"p8": p8_id, "triad": triad, "rp": rp}
+        (folder / "p8extras.json").write_text(
+            json.dumps(res, indent=2, sort_keys=True) + "\n", "utf-8"
+        )
+        (folder / "p8extras_report.md").write_text(report(res), "utf-8")
+        runs.write_sources(folder, [p8_id, *gens, *score_ids])
+        runs.set_status(folder, runs.DONE)
+    except BaseException as e:
+        runs.set_status(folder, f"failed: {type(e).__name__}: {e}".splitlines()[0][:300])
+        raise
+    finally:
+        manifest.finalize_manifest(folder, cfg)
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+    print(report(res), flush=True)
+    return folder
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(
+        prog="python -m vlsft.p8extras", description=__doc__.splitlines()[0]
+    )
+    p.add_argument("--p8", required=True, help="the P8 analysis ID (its record names the passes)")
+    p.add_argument("--server-root", type=Path, default=None)
+    a = p.parse_args(argv)
+    from vlsft.train import load_cfg
+
+    cfg = load_cfg("A1")
+    root = a.server_root or Path(cfg.get("paths.server_root"))
+    extras_job(cfg, root, a.p8)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
