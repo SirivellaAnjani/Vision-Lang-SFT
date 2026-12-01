@@ -286,3 +286,47 @@ def zero_entity_condition(
         "gate_run": g is not None,
         "override": None if holds else ZERO_ENTITY_TEXT,
     }
+
+
+def make_entity_condition_fn(
+    table: Table,
+    deltas: Mapping[str, np.ndarray],
+    groups: np.ndarray,
+    idx: np.ndarray,
+    *,
+    margins: Mapping[str, float],
+    gate_fn: Callable[[np.ndarray, float], Mapping[str, Any]] | None,
+    image: Cell = ("A1", "real", None),
+    form: str | None = None,
+    metric: str = "radgraph_partial",
+) -> Callable[[str, str, float], Mapping[str, Any] | None]:
+    """Adapt ``zero_entity_condition`` to ``typei.contrast_core``'s ``ConditionFn`` signature."""
+    if metric not in deltas:
+        return lambda *_args: None
+    ent = entity_mask(table, image, form)
+    dbar = seed_averaged(np.asarray(deltas[metric], dtype=float))
+    cache: dict[tuple[str, float], dict[str, Any]] = {}
+
+    def fn(m: str, level_name: str, level: float) -> Mapping[str, Any] | None:
+        if m != metric:
+            return None
+        key = (level_name, round(level, 12))
+        if key not in cache:
+            res = zero_entity_condition(
+                dbar,
+                ent["mask"],
+                groups,
+                idx,
+                delta=margins[metric],
+                level=level,
+                gate_fn=gate_fn,
+            )
+            res["entity_mask"] = {
+                "n_with_entity": ent["n_with_entity"],
+                "n_unknown": ent["n_unknown"],
+                "n_zero_entity": ent["n_zero_entity"],
+            }
+            cache[key] = res
+        return cache[key]
+
+    return fn

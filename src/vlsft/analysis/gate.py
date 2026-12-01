@@ -55,6 +55,7 @@ class Perturbed:
     kind: np.ndarray  # (n, S) object: fp1 / fn / lat / fp2 / None
     n_inj: int
     N: int
+    pools: Mapping[int, Mapping[str, int]] | None = None
 
 
 def perturbed_from_rows(
@@ -66,6 +67,7 @@ def perturbed_from_rows(
     form: str,
     comparator: Cell,
     assignments: Mapping[int, Sequence[Mapping[str, Any]]],
+    summaries: Mapping[int, Mapping[str, Any]] | None = None,
 ) -> Perturbed:
     """One comparator's perturbed scores, case x seed.
 
@@ -126,7 +128,16 @@ def perturbed_from_rows(
     if missing.any():
         raise StatsError(f"{int(missing.sum())} assigned edits have no perturbed score row")
     n_inj, _ = quotas(n, rate)
-    return Perturbed(vals, edited, kind, n_inj, n)
+    pools = (
+        {
+            int(s): dict(summaries[s]["pools"])
+            for s in table.seeds
+            if s in summaries and "pools" in summaries[s]
+        }
+        if summaries is not None
+        else None
+    )
+    return Perturbed(vals, edited, kind, n_inj, n, pools=pools)
 
 
 def degradation(
@@ -281,6 +292,7 @@ def gate(
         "carried_by_generic": bool(passed and not spec["lower"] >= delta),
         "pass_wording": pass_wording if passed else None,
         "fail_wording": fail_wording,
+        **({"pools_per_seed": pert.pools} if pert.pools is not None else {}),
     }
 
 

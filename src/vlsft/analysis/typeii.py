@@ -34,6 +34,7 @@ from vlsft.analysis.typei import (
     contrast_core,
     degenerate_notes_for,
 )
+from vlsft.analysis.worst_case import DEFAULT_QUANTILE, GREEN_METRIC, green_worst_case_data
 from vlsft.stats import mom
 from vlsft.stats.errors import StatsError
 
@@ -93,6 +94,7 @@ def type_ii(
     condition_fn: ConditionFn | None = None,
     family_size: int | None = FAMILY_SIZE,
     perm_batch: int = PERM_BATCH,
+    worst_case_quantile: float = DEFAULT_QUANTILE,
 ) -> dict[str, Any]:
     groups = table.cases.group
     deltas, moms, p252, extra = {}, {}, {}, {}
@@ -119,6 +121,19 @@ def type_ii(
             "paired_t": paired_t(ma - mb),
             "worst_case_size": WORST_CASE_SIZE,
         }
+    worst_case: dict[str, Mapping[str, Any]] = {}
+    if GREEN_METRIC in metrics:
+        wc_data = green_worst_case_data(
+            table, image, text_only, form=form, quantile=worst_case_quantile
+        )
+        if wc_data is not None:
+            wc_a = -wc_data["imputed_a"]
+            wc_b = -wc_data["imputed_b"]
+            wc_ma, wc_mb = wc_a.mean(axis=0), wc_b.mean(axis=0)
+            worst_case[GREEN_METRIC] = wc_data | {
+                "mom": mom.mom_type_ii(wc_a, wc_b, groups),
+                "models_p": exact_252(wc_ma, wc_mb),
+            }
     out = contrast_core(
         deltas,
         groups,
@@ -139,12 +154,17 @@ def type_ii(
         degenerate_notes=degenerate_notes_for(table, deltas, image, text_only),
         family_size=family_size,
         perm_batch=perm_batch,
+        worst_case=worst_case or None,
     )
     for m in metrics:
         out["metrics"][m]["type_ii"] = extra[m]
         tm = out["metrics"][m]["these_models"]
         tm["decider"] = "252-split exact permutation (D-128)"
         tm["p_mc_se"], tm["borderline"] = 0.0, False  # exact enumeration: no Monte Carlo error
+        if out["metrics"][m].get("worst_case") is not None:
+            out["metrics"][m]["worst_case"]["these_models"]["decider"] = (
+                "252-split exact permutation (D-128)"
+            )
     out["contrast"] = {
         "image": list(image),
         "text_only": list(text_only),

@@ -1,0 +1,839 @@
+"""Tests for D-279 (G-32 GREEN 95th-percentile worst-case), D-280 (F16 mismatched D-242),
+D-283 score-schema compatibility, and PR 2 review fixes (views adapter, gate pools)."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from vlsft import runs
+from vlsft.analysis import copy_bounds as CB
+from vlsft.analysis import gate as G
+from vlsft.analysis import malformed as MF
+from vlsft.analysis import mismatch as Mm
+from vlsft.analysis import table as AT
+from vlsft.analysis import typei as T1
+from vlsft.analysis import typeii as T2
+from vlsft.analysis import views as VW
+from vlsft.analysis import worst_case as WC
+from vlsft.analysis.table import BT, DONOR_OPP, IMAGE, NO_IMAGE, Cases, Table
+from vlsft.stats import mom
+from vlsft.stats.errors import StatsError
+
+SEEDS = (1000, 2000, 3000, 4000, 5000)
+METRICS = ("rougeL_f1", "radgraph_partial", "green_sig_count")
+MARGINS = {"rougeL_f1": 0.02, "radgraph_partial": 0.02, "green_sig_count": 0.25}
+STRICT = {"rougeL_f1": 0.0025, "radgraph_partial": 0.0025, "green_sig_count": 0.05}
+GRIDS = {
+    "rougeL_f1": (0.005, 0.02),
+    "radgraph_partial": (0.005, 0.02),
+    "green_sig_count": (0.10, 0.25),
+}
+
+
+def _make_cases(n_per_label: int = 24) -> Cases:
+    n = 2 * n_per_label
+    rows = []
+    for i in range(n):
+        rows.append(
+            {
+                "uid": str(100 + i),
+                "slice": "T20" if i < n // 2 else "T10",
+                "group_id": str(1000 + i),
+                "label_normal": "true" if i < n_per_label else "false",
+                "mesh_stratum": "common",
+                "dup_stratum": "singleton",
+                "big_group": "false",
+            }
+        )
+    return Cases.from_split_rows(rows)
+
+
+def _donor_map(cases: Cases, clusters_per_dir: int = 12) -> list[str]:
+    out = []
+    norm_seen = 0
+    abn_seen = 0
+    for is_norm in cases.label_normal:
+        if is_norm:
+            out.append(f"d_abn_{norm_seen % clusters_per_dir}")
+            norm_seen += 1
+        else:
+            out.append(f"d_norm_{abn_seen % clusters_per_dir}")
+            abn_seen += 1
+    return out
+
+
+def _score_matrix_to_rows(
+    cases: Cases,
+    cells: dict[tuple[str, str, str | None], dict[str, np.ndarray]],
+    *,
+    zero_entity_flags: np.ndarray | None = None,
+    include_d283_fields: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    score_rows: list[dict[str, Any]] = []
+    gen_rows: list[dict[str, Any]] = []
+    donors = _donor_map(cases)
+    for (arm, cond, dpass), mats in cells.items():
+        for j, seed in enumerate(SEEDS):
+            run_id = f"run-{arm}-{cond}-{dpass or 'none'}-{seed}"
+            for i, cid in enumerate(cases.ids):
+                gr: dict[str, Any] = {
+                    "case_id": cid,
+                    "seed": seed,
+                    "arm": arm,
+                    "input_condition": cond,
+                    "donor_pass": dpass,
+                    "run_id": run_id,
+                    "output": f"text {arm} {cond} {cid} s{seed}",
+                    "finish_reason": "stop",
+                    "truncated": False,
+                }
+                if cond == "donor":
+                    gr["donor_case_id"] = donors[i]
+                gen_rows.append(gr)
+                sr: dict[str, Any] = {
+                    "case_id": cid,
+                    "seed": seed,
+                    "arm": arm,
+                    "input_condition": cond,
+                    "donor_pass": dpass,
+                    "form": "stripped",
+                    "run_id": run_id,
+                }
+                for m, mat in mats.items():
+                    val = float(mat[i, j])
+                    sr[m] = None if math.isnan(val) else val
+                if zero_entity_flags is not None and (arm, cond, dpass) == IMAGE:
+                    flag = zero_entity_flags[i]
+                    sr["rg_ref_zero_entities"] = None if flag is None else bool(flag)
+                if include_d283_fields:
+                    gr["hit_cap"] = False
+                    gr["output"] = "No acute cardiopulmonary abnormality."
+                    sr["score_schema_version"] = 1
+                    sr["too_short"] = bool(i == 0 and j == 0)
+                    sr["ratescore"] = None if (i == 0 and j == 0) else 0.75
+                    sr["output_empty"] = False
+                score_rows.append(sr)
+    return score_rows, gen_rows
+
+
+def _always_pass_gate(metric: str, level: float, *_args: Any) -> dict[str, Any]:
+    return {
+        "metric": metric,
+        "level": level,
+        "passed": True,
+        "pass_wording": (
+            "positive control: 10.0 injected errors per 100 cases, 20% of them "
+            "generic normal-statement flips"
+        ),
+        "fail_wording": None,
+        "dose_shortfall": False,
+    }
+
+
+def _rngs(seed: int = 42) -> tuple[np.random.Generator, ...]:
+    ss = np.random.SeedSequence(seed).spawn(4)
+    return tuple(np.random.default_rng(s) for s in ss)
+
+
+def test_impute_worst_case_column_per_seed_percentile():
+    col0 = np.array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, np.nan, np.nan], dtype=float)
+    col1 = np.arange(12, dtype=float)
+    mat = np.column_stack([col0, col1])
+
+    out = WC.impute_worst_case_column(mat, quantile=0.95)
+    expected_fill = float(np.percentile(np.arange(10, dtype=float), 95))
+    assert np.isfinite(out).all()
+    assert out[10, 0] == pytest.approx(expected_fill)
+    assert out[11, 0] == pytest.approx(expected_fill)
+    np.testing.assert_allclose(out[:, 1], col1)
+    assert np.isnan(mat[10, 0])
+
+
+def test_impute_worst_case_column_errors():
+    with pytest.raises(StatsError, match="quantile"):
+        WC.impute_worst_case_column(np.ones((4, 2)), quantile=0.0)
+    bad = np.ones((4, 2))
+    bad[:, 1] = np.nan
+    with pytest.raises(StatsError, match="no finite score"):
+        WC.impute_worst_case_column(bad)
+
+
+def test_d279_inert_when_no_green_missing():
+    cases = _make_cases(12)
+    n, s = cases.n, len(SEEDS)
+    rng = np.random.default_rng(1)
+    z = rng.normal(0.0, 0.002, (n, s))
+    img = {"rougeL_f1": 0.5 + z, "radgraph_partial": 0.5 + z, "green_sig_count": 1.0 + z}
+    cmp_m = {
+        "rougeL_f1": 0.5 + 0 * z,
+        "radgraph_partial": 0.5 + 0 * z,
+        "green_sig_count": 1.0 + 0 * z,
+    }
+    sr, gr = _score_matrix_to_rows(cases, {IMAGE: img, NO_IMAGE: cmp_m})
+    table = Table.build(cases, SEEDS, sr, gr)
+    rb, rp, rt, _ = _rngs(7)
+    res = T1.type_i(
+        table,
+        METRICS,
+        margins=MARGINS,
+        strict=STRICT,
+        grids=GRIDS,
+        alpha=0.05,
+        n_boot=1000,
+        n_perm=1000,
+        rng_boot=rb,
+        rng_perm=rp,
+        rng_two_level=rt,
+        gate_fn=_always_pass_gate,
+        perm_batch=1000,
+    )
+    assert res["metrics"]["green_sig_count"]["worst_case"] is None
+    assert res["metrics"]["green_sig_count"]["wording"]["row"] in ("equiv_both", "equiv_models")
+
+
+@pytest.mark.parametrize("contrast", ["type_i", "type_ii", "mismatched"])
+def test_d279_equivalence_voided_by_missing_green_outputs(contrast: str):
+    cases = _make_cases(24)
+    n, s = cases.n, len(SEEDS)
+    rng = np.random.default_rng(11)
+    tiny = rng.normal(0.0, 0.001, (n, s))
+
+    g_img = np.full((n, s), 1.0) + rng.normal(0.0, 0.01, (n, s))
+    g_cmp = g_img + rng.normal(0.0, 0.01, (n, s))
+    g_img[4:8, :] = 15.0
+    g_cmp[4:8, :] = 15.0
+    g_img[:4, 0] = np.nan
+
+    img = {"rougeL_f1": 0.5 + tiny, "radgraph_partial": 0.5 + tiny, "green_sig_count": g_img}
+    cmp_m = {
+        "rougeL_f1": 0.5 + 0 * tiny,
+        "radgraph_partial": 0.5 + 0 * tiny,
+        "green_sig_count": g_cmp,
+    }
+    cell = NO_IMAGE if contrast == "type_i" else (BT if contrast == "type_ii" else DONOR_OPP)
+    sr, gr = _score_matrix_to_rows(cases, {IMAGE: img, cell: cmp_m})
+    table = Table.build(cases, SEEDS, sr, gr)
+    rb, rp, rt, rd = _rngs(12)
+
+    seen_gate_masks: list[int] = []
+
+    def track_gate(metric: str, level: float, *extra: Any) -> dict[str, Any]:
+        if metric == "green_sig_count" and extra:
+            seen_gate_masks.append(int(np.sum(extra[0])))
+        return _always_pass_gate(metric, level)
+
+    if contrast == "type_i":
+        res = T1.type_i(
+            table,
+            METRICS,
+            margins=MARGINS,
+            strict=STRICT,
+            grids=GRIDS,
+            alpha=0.05,
+            n_boot=1000,
+            n_perm=1000,
+            rng_boot=rb,
+            rng_perm=rp,
+            rng_two_level=rt,
+            gate_fn=_always_pass_gate,
+            perm_batch=1000,
+        )
+    elif contrast == "type_ii":
+        res = T2.type_ii(
+            table,
+            METRICS,
+            margins=MARGINS,
+            strict=STRICT,
+            grids=GRIDS,
+            alpha=0.05,
+            n_boot=1000,
+            n_perm=1000,
+            rng_boot=rb,
+            rng_perm=rp,
+            gate_fn=_always_pass_gate,
+            perm_batch=1000,
+        )
+    else:
+        res = Mm.mismatched(
+            table,
+            METRICS,
+            margins=MARGINS,
+            epsilon=None,
+            alpha=0.05,
+            n_boot=1000,
+            n_perm=1000,
+            rng_boot=rb,
+            rng_donor=rd,
+            rng_perm=rp,
+            gate_fn=track_gate,
+            strict=STRICT,
+            grids=GRIDS,
+            perm_batch=1000,
+        )
+        assert 44 in seen_gate_masks
+        assert 48 not in seen_gate_masks
+
+    g_out = res["metrics"]["green_sig_count"]
+    assert g_out["n_complete"] == 44
+    assert g_out["wording"]["row"] == "overridden"
+    assert g_out["wording"]["text"] == WC.MISSING_ROBUST_TEXT
+    wc = g_out["worst_case"]
+    assert wc is not None
+    assert wc["n"] == 48
+    assert wc["n_missing_outputs_image"] == 4
+    assert wc["n_missing_outputs_comparator"] == 0
+    assert wc["complete_case_verdict"]["row"] in ("equiv_both", "equiv_models")
+    d268_m = g_out["d268_95_column"]["these_models"]
+    assert not d268_m["within_95"]
+    assert any(k.startswith("worst_case_") for k in d268_m["failing"])
+    assert res["metrics"]["rougeL_f1"]["wording"]["row"] == "equiv_both"
+
+
+def test_d279_superiority_voided_on_opposite_direction():
+    cases = _make_cases(16)
+    n, s = cases.n, len(SEEDS)
+    rng = np.random.default_rng(21)
+
+    g_img = np.full((n, s), 1.0) + rng.normal(0.0, 0.05, (n, s))
+    # Non-constant positive Delta (image helps by ~0.5 on complete cases), non-degenerate
+    g_cmp = g_img + 0.5 + rng.normal(0.0, 0.04, (n, s))
+    g_img[6:9, :] = 30.0
+    g_cmp[6:9, :] = 30.5 + rng.normal(0.0, 0.04, (3, s))
+    g_img[:6, 0] = np.nan
+
+    weak = rng.normal(0.0, 0.02, (n, s))
+    img = {"rougeL_f1": 0.5 + weak, "radgraph_partial": 0.5 + weak, "green_sig_count": g_img}
+    cmp_m = {
+        "rougeL_f1": 0.5 + 0 * weak,
+        "radgraph_partial": 0.5 + 0 * weak,
+        "green_sig_count": g_cmp,
+    }
+    sr, gr = _score_matrix_to_rows(cases, {IMAGE: img, NO_IMAGE: cmp_m})
+    table = Table.build(cases, SEEDS, sr, gr)
+    rb, rp, rt, _ = _rngs(22)
+    res = T1.type_i(
+        table,
+        METRICS,
+        margins=MARGINS,
+        strict=STRICT,
+        grids=GRIDS,
+        alpha=0.05,
+        n_boot=1000,
+        n_perm=2000,
+        rng_boot=rb,
+        rng_perm=rp,
+        rng_two_level=rt,
+        gate_fn=_always_pass_gate,
+        perm_batch=1000,
+    )
+    g = res["metrics"]["green_sig_count"]
+    assert g["worst_case"]["same_direction"] is False
+    assert g["these_models"]["p_combined"] == 1.0
+    assert g["these_models"]["significant"] is False
+    assert g["wording"]["row"] == "overridden"
+    assert g["wording"]["text"] == WC.MISSING_ROBUST_TEXT
+    assert g["worst_case"]["complete_case_verdict"]["row"] in ("sig_both", "sig_models")
+
+
+def test_d279_holm_max_shift_via_contrast_core():
+    # Direct verification of green_missing_g32_g26_choice.md §4 (0.001 vs 0.03):
+    # Without worst-case: GREEN is step 1 (p < 0.001), rougeL_f1 (~0.020) sits at step 2
+    # (alpha=0.025) and PASSES. With worst-case GREEN ~0.04: GREEN shifts to step 3 (> 0.020),
+    # moving rougeL_f1 to step 1 (alpha=0.0167) -> Holm stops at step 1!
+    rng = np.random.default_rng(123)
+    n, s = 40, 5
+    groups = np.arange(n)
+
+    base = np.linspace(-0.015, 0.015, n)[:, None]
+    d_fast = np.broadcast_to(rng.normal(0.0, 0.001, (n, 1)), (n, s)).copy()
+    spread_g = np.linspace(-0.01, 0.01, n)
+    d_green_cc = np.repeat(spread_g[:, None], s, axis=1)
+    # Shift GREEN so wc TOST p lands clearly above ~0.03 and above rougeL (~0.02):
+    d_green_wc = d_green_cc + 0.249
+
+    se_approx = float(np.std(base[:, 0], ddof=1) / np.sqrt(n))
+    d_mid_col = base[:, 0] - np.mean(base[:, 0]) + (0.02 - 2.054 * se_approx)
+    d_mid = np.repeat(d_mid_col[:, None], s, axis=1)
+
+    deltas = {"rougeL_f1": d_mid, "radgraph_partial": d_fast, "green_sig_count": d_green_cc}
+    moms_d = {m: mom.mom_type_i(d, groups) for m, d in deltas.items()}
+    rb, rp, rt, _ = _rngs(55)
+
+    res_no_wc = T1.contrast_core(
+        deltas,
+        groups,
+        margins=MARGINS,
+        strict=STRICT,
+        grids=GRIDS,
+        alpha=0.05,
+        n_boot=2000,
+        n_perm=1000,
+        rng_boot=rb,
+        rng_perm=rp,
+        rng_two_level=rt,
+        moms=moms_d,
+        gate_fn=_always_pass_gate,
+        perm_batch=1000,
+    )
+    rb2, rp2, rt2, _ = _rngs(55)
+    res_with_wc = T1.contrast_core(
+        deltas,
+        groups,
+        margins=MARGINS,
+        strict=STRICT,
+        grids=GRIDS,
+        alpha=0.05,
+        n_boot=2000,
+        n_perm=1000,
+        rng_boot=rb2,
+        rng_perm=rp2,
+        rng_two_level=rt2,
+        moms=moms_d,
+        gate_fn=_always_pass_gate,
+        perm_batch=1000,
+        worst_case={
+            "green_sig_count": {
+                "delta": d_green_wc,
+                "mom": mom.mom_type_i(d_green_wc, groups),
+                "n_complete": n,
+                "n_cases": n,
+                "quantile": 0.95,
+                "n_missing_outputs_image": 3,
+                "n_missing_outputs_comparator": 0,
+            }
+        },
+    )
+    assert res_no_wc["metrics"]["green_sig_count"]["these_models"]["tost_verdict"] == "equivalent"
+    assert res_with_wc["metrics"]["green_sig_count"]["wording"]["row"] == "overridden"
+    assert res_with_wc["metrics"]["green_sig_count"]["wording"]["text"] == WC.MISSING_ROBUST_TEXT
+    assert (
+        res_with_wc["metrics"]["green_sig_count"]["these_models"]["tost_step"]
+        > res_no_wc["metrics"]["green_sig_count"]["these_models"]["tost_step"]
+    )
+
+
+def test_d279_sig_within_keeps_superiority_when_only_margin_fails_wc():
+    cases = _make_cases(16)
+    n, s = cases.n, len(SEEDS)
+    g_img = np.full((n, s), 1.0)
+    g_cmp = np.full((n, s), 1.05)
+    for i in range(n):
+        g_cmp[i, :] += 0.001 * (i % 3)
+    g_img[12:14, :] = 20.0
+    g_cmp[12:14, :] = 20.05
+    g_cmp[:12, 0] = np.nan
+
+    rng = np.random.default_rng(31)
+    tiny = rng.normal(0.0, 0.001, (n, s))
+    img = {"rougeL_f1": 0.5 + tiny, "radgraph_partial": 0.5 + tiny, "green_sig_count": g_img}
+    cmp_m = {
+        "rougeL_f1": 0.5 + 0 * tiny,
+        "radgraph_partial": 0.5 + 0 * tiny,
+        "green_sig_count": g_cmp,
+    }
+    sr, gr = _score_matrix_to_rows(cases, {IMAGE: img, NO_IMAGE: cmp_m})
+    table = Table.build(cases, SEEDS, sr, gr)
+    rb, rp, rt, _ = _rngs(32)
+    res = T1.type_i(
+        table,
+        METRICS,
+        margins=MARGINS,
+        strict=STRICT,
+        grids=GRIDS,
+        alpha=0.05,
+        n_boot=1000,
+        n_perm=2000,
+        rng_boot=rb,
+        rng_perm=rp,
+        rng_two_level=rt,
+        gate_fn=_always_pass_gate,
+        perm_batch=1000,
+    )
+    g = res["metrics"]["green_sig_count"]
+    assert g["worst_case"]["complete_case_verdict"]["row"] == "sig_within"
+    assert g["worst_case"]["same_direction"] is True
+    assert g["these_models"]["significant"] is True
+    assert g["wording"]["row"] in ("sig_both", "sig_models")
+    assert any(WC.MISSING_ROBUST_TEXT in note for note in g["wording"]["notes"])
+
+
+def _build_d280_mismatched_table() -> Table:
+    cases = _make_cases(24)
+    n, s = cases.n, len(SEEDS)
+    rng = np.random.default_rng(70)
+    tiny = rng.normal(0.0, 0.001, (n, s))
+    rg_delta = rng.normal(0.0, 0.001, (n, s))
+    zero_ent = np.zeros(n, dtype=bool)
+    zero_ent[:18] = True
+    for i in range(18, 24):
+        rg_delta[i, :] = 0.032 + rng.normal(0.0, 0.0005, s)
+
+    img = {
+        "rougeL_f1": 0.5 + tiny,
+        "radgraph_partial": 0.5 + rg_delta,
+        "green_sig_count": 1.0 + tiny,
+    }
+    don = {
+        "rougeL_f1": 0.5 + 0 * tiny,
+        "radgraph_partial": 0.5 + 0 * rg_delta,
+        "green_sig_count": 1.0 + 0 * tiny,
+    }
+    sr, gr = _score_matrix_to_rows(cases, {IMAGE: img, DONOR_OPP: don}, zero_entity_flags=zero_ent)
+    return Table.build(cases, SEEDS, sr, gr)
+
+
+def test_d280_pooled_passes_but_one_direction_fails_conditional_tost():
+    table = _build_d280_mismatched_table()
+    rb, rp, _, rd = _rngs(71)
+    res = Mm.mismatched(
+        table,
+        METRICS,
+        margins=MARGINS,
+        epsilon=None,
+        alpha=0.05,
+        n_boot=1000,
+        n_perm=1000,
+        rng_boot=rb,
+        rng_donor=rd,
+        rng_perm=rp,
+        gate_fn=_always_pass_gate,
+        strict=STRICT,
+        grids=GRIDS,
+        perm_batch=1000,
+    )
+    rg = res["metrics"]["radgraph_partial"]
+    assert rg["these_models"]["tost"]["verdict"] == "equivalent"
+    assert rg["procedure"]["tost"]["verdict"] == "equivalent"
+    cond_m = rg["condition"]["these_models"]
+    assert cond_m["holds"] is False
+    assert cond_m["failing_sets"] == ["normal<-abnormal"]
+    assert cond_m["sets"]["pooled"]["passed"] is True
+    assert cond_m["sets"]["abnormal<-normal"]["passed"] is True
+    assert cond_m["sets"]["normal<-abnormal"]["passed"] is False
+    assert rg["wording"]["row"] == "overridden"
+    assert (
+        rg["wording"]["text"]
+        == "undetermined: not robust to zero-entity references (normal<-abnormal)"
+    )
+    d268 = rg["d268_95_column"]["these_models"]
+    assert not d268["within_95"]
+    assert any("entity_view_normal<-abnormal_" in k for k in d268["failing"])
+    assert "entity_view_pooled_mom" in rg["d268_95_column"]["procedure"]["components"]
+    assert res["metrics"]["rougeL_f1"]["these_models"]["tost"]["verdict"] == "equivalent"
+
+
+def test_d280_all_three_sets_and_gates_pass_keeps_equivalence_and_reports_sets():
+    cases = _make_cases(24)
+    n, s = cases.n, len(SEEDS)
+    rng = np.random.default_rng(72)
+    tiny = rng.normal(0.0, 0.001, (n, s))
+    zero_ent = np.zeros(n, dtype=bool)
+    zero_ent[:4] = True
+    img = {"rougeL_f1": 0.5 + tiny, "radgraph_partial": 0.5 + tiny, "green_sig_count": 1.0 + tiny}
+    don = {
+        "rougeL_f1": 0.5 + 0 * tiny,
+        "radgraph_partial": 0.5 + 0 * tiny,
+        "green_sig_count": 1.0 + 0 * tiny,
+    }
+    sr, gr = _score_matrix_to_rows(cases, {IMAGE: img, DONOR_OPP: don}, zero_entity_flags=zero_ent)
+    table = Table.build(cases, SEEDS, sr, gr)
+    rb, rp, _, rd = _rngs(73)
+    res = Mm.mismatched(
+        table,
+        METRICS,
+        margins=MARGINS,
+        epsilon=None,
+        alpha=0.05,
+        n_boot=1000,
+        n_perm=1000,
+        rng_boot=rb,
+        rng_donor=rd,
+        rng_perm=rp,
+        gate_fn=_always_pass_gate,
+        strict=STRICT,
+        grids=GRIDS,
+        perm_batch=1000,
+    )
+    rg = res["metrics"]["radgraph_partial"]
+    assert rg["wording"]["row"] == "equiv_both"
+    assert rg["condition"]["entity_mask"]["n_zero_entity"] == 4
+    assert rg["condition"]["these_models"]["holds"] is True
+    assert rg["condition"]["procedure"]["holds"] is True
+    assert rg["d268_95_column"]["procedure"]["within_95"] is True
+
+
+def test_d280_conditional_gate_fail_preserves_superiority_and_proc_only_failure():
+    cases = _make_cases(24)
+    n, s = cases.n, len(SEEDS)
+    rng = np.random.default_rng(74)
+    tiny = rng.normal(0.0, 0.0005, (n, s))
+    rg_delta = 0.006 + rng.normal(0.0, 0.0004, (n, s))
+    zero_ent = np.zeros(n, dtype=bool)
+    zero_ent[:6] = True
+    zero_ent[24:29] = True
+    img = {
+        "rougeL_f1": 0.5 + tiny,
+        "radgraph_partial": 0.5 + rg_delta,
+        "green_sig_count": 1.0 + tiny,
+    }
+    don = {
+        "rougeL_f1": 0.5 + 0 * tiny,
+        "radgraph_partial": 0.5 + 0 * tiny,
+        "green_sig_count": 1.0 + 0 * tiny,
+    }
+    sr, gr = _score_matrix_to_rows(cases, {IMAGE: img, DONOR_OPP: don}, zero_entity_flags=zero_ent)
+    table = Table.build(cases, SEEDS, sr, gr)
+    rb, rp, _, rd = _rngs(75)
+
+    def fail_abn_cond_gate(
+        metric: str, level: float, case_mask: np.ndarray, dir_mask: np.ndarray | None
+    ) -> dict[str, Any]:
+        if (
+            metric == "radgraph_partial"
+            and dir_mask is not None
+            and not bool(dir_mask[0])
+            and int(case_mask.sum()) < 24
+        ):
+            return {
+                "passed": False,
+                "dose_shortfall": False,
+                "fail_wording": "undetermined: insensitive at δ",
+            }
+        return _always_pass_gate(metric, level)
+
+    res = Mm.mismatched(
+        table,
+        METRICS,
+        margins=MARGINS,
+        epsilon=None,
+        alpha=0.05,
+        n_boot=1000,
+        n_perm=1000,
+        rng_boot=rb,
+        rng_donor=rd,
+        rng_perm=rp,
+        gate_fn=fail_abn_cond_gate,
+        strict=STRICT,
+        grids=GRIDS,
+        perm_batch=1000,
+    )
+    rg = res["metrics"]["radgraph_partial"]
+    assert rg["these_models"]["significant"] is True
+    assert rg["condition"]["these_models"]["failing_sets"] == ["abnormal<-normal"]
+    assert rg["wording"]["row"] in ("sig_both", "sig_models")
+    assert any(VW.ZERO_ENTITY_TEXT in note for note in rg["wording"]["notes"])
+
+    # Procedure-only conditional MoM failure while models conditional holds:
+    # Balance opposing per-seed offsets between zero-entity and >=1-entity subsets so full-set
+    # MoM has zero seed variance while conditional MoM has large seed variance and fails <= alpha.
+    tiny2 = rng.normal(0.0, 0.0005, (n, s))
+    rg_seed_osc = tiny2.copy()
+    zero_ent2 = np.zeros(n, dtype=bool)
+    zero_ent2[:12] = True
+    zero_ent2[24:36] = True
+    osc = np.array([0.024, -0.024, 0.024, -0.024, 0.0])
+    rg_seed_osc[zero_ent2, :] += -osc
+    rg_seed_osc[~zero_ent2, :] += osc
+    img2 = {
+        "rougeL_f1": 0.5 + tiny2,
+        "radgraph_partial": 0.5 + rg_seed_osc,
+        "green_sig_count": 1.0 + tiny2,
+    }
+    sr2, gr2 = _score_matrix_to_rows(
+        cases, {IMAGE: img2, DONOR_OPP: don}, zero_entity_flags=zero_ent2
+    )
+    table2 = Table.build(cases, SEEDS, sr2, gr2)
+    rb2, rp2, _, rd2 = _rngs(76)
+    res2 = Mm.mismatched(
+        table2,
+        METRICS,
+        margins=MARGINS,
+        epsilon=None,
+        alpha=0.05,
+        n_boot=1000,
+        n_perm=1000,
+        rng_boot=rb2,
+        rng_donor=rd2,
+        rng_perm=rp2,
+        gate_fn=_always_pass_gate,
+        strict=STRICT,
+        grids=GRIDS,
+        perm_batch=1000,
+    )
+    rg2 = res2["metrics"]["radgraph_partial"]
+    assert rg2["condition"]["these_models"]["holds"] is True
+    assert rg2["condition"]["procedure"]["holds"] is False
+    assert rg2["wording"]["row"] == "equiv_models"
+    assert not rg2["d268_95_column"]["procedure"]["within_95"]
+    assert "entity_view_pooled_mom" in rg2["d268_95_column"]["procedure"]["failing"]
+
+
+def test_views_make_entity_condition_fn_end_to_end_and_gate_pools():
+    cases = _make_cases(12)
+    n, s = cases.n, len(SEEDS)
+    rng = np.random.default_rng(80)
+    tiny = rng.normal(0.0, 0.001, (n, s))
+    rg_d = rng.normal(0.0, 0.001, (n, s))
+    zero_ent = np.zeros(n, dtype=bool)
+    zero_ent[:16] = True
+    # Symmetric +/-0.04 on >=1-entity subset so zero-mean full-set passes while conditional fails!
+    rg_d[16:20, :] = 0.04
+    rg_d[20:, :] = -0.04
+    img = {"rougeL_f1": 0.5 + tiny, "radgraph_partial": 0.5 + rg_d, "green_sig_count": 1.0 + tiny}
+    cmp_m = {
+        "rougeL_f1": 0.5 + 0 * tiny,
+        "radgraph_partial": 0.5 + 0 * rg_d,
+        "green_sig_count": 1.0 + 0 * tiny,
+    }
+    sr, gr = _score_matrix_to_rows(cases, {IMAGE: img, NO_IMAGE: cmp_m}, zero_entity_flags=zero_ent)
+    table = Table.build(cases, SEEDS, sr, gr)
+    rb, rp, rt, _ = _rngs(81)
+    idx = T1.family_indices(rb, table.cases.n_groups, 1000)
+    deltas_2d = {
+        m: (cmp_m[m] - img[m]) if m == "green_sig_count" else (img[m] - cmp_m[m]) for m in METRICS
+    }
+    cond_fn = VW.make_entity_condition_fn(
+        table,
+        deltas_2d,
+        table.cases.group,
+        idx,
+        margins=MARGINS,
+        gate_fn=lambda _mask, lvl: _always_pass_gate("radgraph_partial", lvl),
+    )
+    res = T1.type_i(
+        table,
+        METRICS,
+        margins=MARGINS,
+        strict=STRICT,
+        grids=GRIDS,
+        alpha=0.05,
+        n_boot=1000,
+        n_perm=1000,
+        rng_boot=rb,
+        rng_perm=rp,
+        rng_two_level=rt,
+        gate_fn=_always_pass_gate,
+        condition_fn=cond_fn,
+        perm_batch=1000,
+    )
+    assert res["metrics"]["radgraph_partial"]["condition"]["models"]["holds"] is False
+    assert res["metrics"]["radgraph_partial"]["wording"]["row"] == "overridden"
+    assert res["metrics"]["radgraph_partial"]["wording"]["text"] == VW.ZERO_ENTITY_TEXT
+
+    assign = {
+        seed: [
+            {
+                "uid": cases.ids[0],
+                "type": "fp1",
+                "original": f"text A1 no_image {cases.ids[0]} s{seed}",
+            }
+        ]
+        for seed in SEEDS
+    }
+    prows = [
+        {
+            "arm": "A1",
+            "form": "stripped",
+            "label": "d147-fp1",
+            "case_id": cases.ids[0],
+            "seed": seed,
+            "rougeL_f1": 0.1,
+        }
+        for seed in SEEDS
+    ]
+    sums = {seed: {"pools": {"fp1": 10, "fn": 10, "lat": 8, "fp2": 12}} for seed in SEEDS}
+    pert = G.perturbed_from_rows(
+        table,
+        prows,
+        "rougeL_f1",
+        rate=0.1,
+        form="stripped",
+        comparator=NO_IMAGE,
+        assignments=assign,
+        summaries=sums,
+    )
+    g_out = G.gate(
+        "rougeL_f1",
+        table.values("rougeL_f1", NO_IMAGE),
+        pert,
+        np.ones(cases.n, dtype=bool),
+        table.cases.group,
+        idx,
+        delta=0.02,
+        level=0.90,
+    )
+    assert g_out["pools_per_seed"][1000]["fp1"] == 10
+
+
+def test_d283_score_schema_compatibility(tmp_path: Path):
+    cases = _make_cases(6)
+    split_dir = tmp_path / "split"
+    split_dir.mkdir()
+    split_lines = [
+        "uid,slice,group_id,label_normal,mesh_stratum,dup_stratum,big_group",
+        *[
+            f"{cases.ids[i]},{cases.slices[i]},{cases.group_id[i]},"
+            f"{str(bool(cases.label_normal[i])).lower()},common,singleton,false"
+            for i in range(cases.n)
+        ],
+    ]
+    (split_dir / "split.csv").write_text("\n".join(split_lines) + "\n", encoding="utf-8")
+
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    n, s = cases.n, len(SEEDS)
+    rng = np.random.default_rng(90)
+    z = rng.normal(0.0, 0.001, (n, s))
+    sr, gr = _score_matrix_to_rows(
+        cases,
+        {
+            IMAGE: {"rougeL_f1": 0.5 + z, "radgraph_partial": 0.5 + z, "green_sig_count": 1.0 + z},
+            NO_IMAGE: {
+                "rougeL_f1": 0.5 + 0 * z,
+                "radgraph_partial": 0.5 + 0 * z,
+                "green_sig_count": 1.0 + 0 * z,
+            },
+        },
+        zero_entity_flags=np.zeros(n, dtype=bool),
+        include_d283_fields=True,
+    )
+    by_gen: dict[str, list[dict[str, Any]]] = {}
+    for row in gr:
+        by_gen.setdefault(row["run_id"], []).append(row)
+    for gid, rows in by_gen.items():
+        gf = runs_dir / gid
+        gf.mkdir()
+        (gf / "generations.jsonl").write_text(
+            "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+        )
+        runs.set_status(gf, runs.DONE)
+    sf = runs_dir / "score-d283-test"
+    sf.mkdir()
+    (sf / "scores.jsonl").write_text("\n".join(json.dumps(r) for r in sr) + "\n", encoding="utf-8")
+    runs.set_status(sf, runs.DONE)
+
+    loaded = AT.load(runs_dir, split_dir, ["score-d283-test"], SEEDS, primary_form="stripped")
+    rg = loaded.values("rougeL_f1", IMAGE)
+    assert np.isfinite(rg[0, 0])
+    rs = loaded.values("ratescore", IMAGE)
+    assert np.isnan(rs[0, 0])
+    assert rs[1, 0] == pytest.approx(0.75)
+    es = CB.empty_sets(
+        loaded.outputs(IMAGE),
+        np.ones((n, s), dtype=float),
+        loaded.score_field("too_short", IMAGE),
+        np.zeros((n, s), dtype=bool),
+    )
+    assert es["too_short"] == 1
+    mf = MF.malformed(loaded, IMAGE)
+    mc = MF.counts(mf, list(SEEDS))
+    assert mc["1000"]["too_short"] == 1
+    assert mc["1000"]["cap_hit"] == 0
+    ret = MF.retention(loaded, "rougeL_f1", [IMAGE, NO_IMAGE])
+    assert ret["A1/real/None"]["missing_values"] == 0

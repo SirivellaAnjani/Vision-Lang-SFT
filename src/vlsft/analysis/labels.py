@@ -8,8 +8,7 @@
   D-080) or whose output is missing casts no vote (D-127 item 2).
 - **Per case (D-127 item 2, D-130):** a label needs ``k`` (3) actual votes for it; otherwise
   "mixed". A case with fewer than 3 actual votes (absolute, D-130) can't reach a label and is
-  counted "missing" (coding reading, `planning/coding_plan_of_action.md` §9.1 row "final analysis:
-  D-127 consensus with < 3 votes"; `research/stats_5seeds_C_helped_hurt.md` l.29).
+  counted "missing" (``research/stats_5seeds_C_helped_hurt.md`` l.29; D-127 item 2 / D-130).
 - **Sensitivities (D-127 item 6):** k = 4; "k = 3 and no opposite seed"; the epsilon grid.
 - **Test (D-127 item 4):** a cluster sign-flip on each D-037 group's net (helped - hurt), secondary,
   outside Holm. **Binary outcomes (item 5):** a per-condition >= 3/5 consensus, then a mid-p

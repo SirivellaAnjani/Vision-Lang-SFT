@@ -29,12 +29,20 @@ import numpy as np
 
 from vlsft.analysis import verdicts as V
 from vlsft.analysis.table import IMAGE, NO_IMAGE, Cell, Table, complete_cases, oriented_delta
+from vlsft.analysis.worst_case import (
+    DEFAULT_QUANTILE,
+    GREEN_METRIC,
+    green_worst_case_data,
+    reconcile_verdict,
+    same_direction,
+    worst_case_perm_rng,
+)
 from vlsft.stats import mom
 from vlsft.stats.contrast import ContrastResult, paired_contrast
 from vlsft.stats.errors import StatsError
-from vlsft.stats.intervals import percentile_interval
-from vlsft.stats.multiplicity import TOST_METHODS, holm
-from vlsft.stats.resample import draw_indices
+from vlsft.stats.intervals import percentile_interval, studentized_interval
+from vlsft.stats.multiplicity import TOST_METHODS, holm, holm_tost
+from vlsft.stats.resample import bootstrap_draws, cluster_sums, draw_indices
 
 FAMILY_SIZE = 3  # plan section 8: Holm stays at 3 in every family
 GateFn = Callable[[str, float], Mapping[str, Any]]
@@ -93,6 +101,80 @@ def _margin_rows(
     }
 
 
+def _tost_interval_at(
+    dbar: np.ndarray, groups: np.ndarray, idx: np.ndarray, level: float, *, degenerate: bool
+) -> tuple[dict[str, tuple[float, float]], int]:
+    """Complete-case TOST intervals at ``level`` using the contrast's shared bootstrap indices."""
+    sums = cluster_sums(dbar, None, groups)
+    dr = bootstrap_draws(sums, idx)
+    m, se = float(dr.m_hat[0]), float(dr.se_hat[0])
+    if degenerate:
+        return {"studentized": (m, m), "percentile": (m, m)}, 0
+    si = studentized_interval(m, se, dr.rstar[:, 0], dr.sestar[:, 0], level)
+    return {
+        "studentized": (si.low, si.high),
+        "percentile": percentile_interval(dr.rstar[:, 0], level),
+    }, si.n_dropped
+
+
+def _eval_worst_case(
+    metrics: Sequence[str],
+    res: ContrastResult,
+    wc_inputs: Mapping[str, Mapping[str, Any]],
+    groups: np.ndarray,
+    *,
+    margins: Mapping[str, float],
+    alpha: float,
+    n_boot: int,
+    n_perm: int,
+    perm_batch: int,
+    rng_boot: np.random.Generator,
+    rng_perm: np.random.Generator,
+    trust: Mapping[str, bool],
+) -> dict[str, dict[str, Any]]:
+    """Run worst-case arm checks for metrics present in ``wc_inputs`` (D-279)."""
+    out: dict[str, dict[str, Any]] = {}
+    for m in metrics:
+        if m not in wc_inputs:
+            continue
+        wc_in = wc_inputs[m]
+        wc_dbar = seed_averaged(np.asarray(wc_in["delta"], dtype=float))
+        wc_res = paired_contrast(
+            {m: wc_dbar},
+            {m: np.zeros_like(wc_dbar)},
+            clusters=groups,
+            margins={m: margins[m]},
+            alpha=alpha,
+            ci_level=0.95,
+            ci_method="percentile",
+            tost_methods=TOST_METHODS,
+            n_boot=n_boot,
+            n_perm=n_perm,
+            perm_batch=perm_batch,
+            rng_boot=copy.deepcopy(rng_boot),
+            rng_perm=worst_case_perm_rng(rng_perm),
+            trusted={m: trust[m]},
+        )
+        wc_row = wc_res.rows[m]
+        cc_row = res.rows[m]
+        s_dir = same_direction(cc_row.mean_delta, wc_row.mean_delta)
+        raw_p = float(wc_in["models_p"]) if wc_in.get("models_p") is not None else wc_row.p_perm
+        p_mom_raw = 1.0 if wc_row.degenerate else float(mom.p_value(wc_in["mom"]))
+        out[m] = {
+            "dbar": wc_dbar,
+            "row": wc_row,
+            "mom": wc_in["mom"],
+            "same_dir": s_dir,
+            "p_models_raw": raw_p,
+            "p_models_dir": raw_p if s_dir else 1.0,
+            "p_mom_raw": p_mom_raw,
+            "p_mom_dir": p_mom_raw if s_dir else 1.0,
+            "tost_mom": 1.0 if wc_row.degenerate else float(mom.tost_p(wc_in["mom"], margins[m])),
+            "meta": wc_in,
+        }
+    return out
+
+
 def contrast_core(
     deltas: Mapping[str, np.ndarray],
     groups: np.ndarray,
@@ -114,6 +196,7 @@ def contrast_core(
     degenerate_notes: Mapping[str, str] | None = None,
     family_size: int | None = FAMILY_SIZE,
     perm_batch: int = PERM_BATCH,
+    worst_case: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Both claim levels for one contrast. ``deltas[m]`` is (n, S) for the two-level view, and its
     seed mean is the per-case score. ``models_p`` replaces the group sign-flip p as the "these
@@ -124,6 +207,7 @@ def contrast_core(
     if family_size is not None and len(metrics) != family_size:
         raise StatsError(f"a Holm family has {family_size} members (plan §8), got {metrics}")
     trust = dict.fromkeys(metrics, True) | dict(trusted or {})
+    trust_list = [trust[m] for m in metrics]
     dbar = {m: seed_averaged(np.asarray(deltas[m], dtype=float)) for m in metrics}
     res: ContrastResult = paired_contrast(
         dbar,
@@ -141,39 +225,115 @@ def contrast_core(
         rng_perm=copy.deepcopy(rng_perm),
         trusted=trust,
     )
-    # "these models" superiority: Holm on the decider p (sign-flip, or the 252-split for type ii)
-    p_models = {m: (models_p or {}).get(m, res.rows[m].p_perm) for m in metrics}
-    sup_models = (
+    wc_arms = (
+        _eval_worst_case(
+            metrics,
+            res,
+            worst_case,
+            groups,
+            margins=margins,
+            alpha=alpha,
+            n_boot=n_boot,
+            n_perm=n_perm,
+            perm_batch=perm_batch,
+            rng_boot=rng_boot,
+            rng_perm=rng_perm,
+            trust=trust,
+        )
+        if worst_case
+        else {}
+    )
+    # Complete-case baseline families (used directly when no worst-case arm is active, and as
+    # counterfactual complete-case reference under D-279)
+    p_models_cc = {m: (models_p or {}).get(m, res.rows[m].p_perm) for m in metrics}
+    sup_models_cc = (
         res.superiority
         if models_p is None
-        else holm(
-            [p_models[m] for m in metrics],
-            alpha,
-            method="holm",
-            trusted=[trust[m] for m in metrics],
-        )
+        else holm([p_models_cc[m] for m in metrics], alpha, method="holm", trusted=trust_list)
     )
-    # procedure superiority: Holm on max(p_models, p_MoM) (D-130)
-    p_mom = {m: mom.p_value(moms[m]) for m in metrics}
+    p_mom_cc = {m: mom.p_value(moms[m]) for m in metrics}
     # D-209: a degenerate metric's procedure level is undetermined -> p := 1 there, so it can't
     # change another metric's procedure verdict (review C1, research/code_reviews/
     # final_analysis_core.md); its "these models" superiority runs as usual.
-    p_proc = [1.0 if res.rows[m].degenerate else max(p_models[m], p_mom[m]) for m in metrics]
-    sup_proc = holm(p_proc, alpha, method="holm", trusted=[trust[m] for m in metrics])
-    # procedure TOST: Holm on max of 3 (D-145, D-211); the MoM leg is p := 1 when degenerate (D-209)
-    p3 = {}
-    for m in metrics:
-        row = res.rows[m]
-        p3[m] = dict(row.tost_p) | {
-            "mom": 1.0 if row.degenerate else mom.tost_p(moms[m], margins[m])
+    p_proc_cc = [
+        1.0 if res.rows[m].degenerate else max(p_models_cc[m], p_mom_cc[m]) for m in metrics
+    ]
+    sup_proc_cc = holm(p_proc_cc, alpha, method="holm", trusted=trust_list)
+    p3_cc = {
+        m: dict(res.rows[m].tost_p)
+        | {"mom": 1.0 if res.rows[m].degenerate else mom.tost_p(moms[m], margins[m])}
+        for m in metrics
+    }
+    proc_tost_cc = _holm_procedure_tost(p3_cc, alpha, trust_list, metrics)
+
+    if wc_arms:
+        p_models_comb = {
+            m: (max(p_models_cc[m], wc_arms[m]["p_models_dir"]) if m in wc_arms else p_models_cc[m])
+            for m in metrics
         }
-    proc_tost = _holm_procedure_tost(p3, alpha, [trust[m] for m in metrics], metrics)
+        sup_models = holm(
+            [p_models_comb[m] for m in metrics], alpha, method="holm", trusted=trust_list
+        )
+        p_proc_comb = [
+            (
+                1.0
+                if (res.rows[m].degenerate or wc_arms[m]["row"].degenerate)
+                else max(
+                    p_models_cc[m],
+                    p_mom_cc[m],
+                    wc_arms[m]["p_models_dir"],
+                    wc_arms[m]["p_mom_dir"],
+                )
+            )
+            if m in wc_arms
+            else p_proc_cc[j]
+            for j, m in enumerate(metrics)
+        ]
+        sup_proc = holm(p_proc_comb, alpha, method="holm", trusted=trust_list)
+        p2_comb = {}
+        p3_comb = {}
+        for m in metrics:
+            row = res.rows[m]
+            if m in wc_arms:
+                w = wc_arms[m]
+                if row.degenerate or w["row"].degenerate:
+                    p2_comb[m] = {"studentized": 1.0, "percentile": 1.0}
+                    p3_comb[m] = {"studentized": 1.0, "percentile": 1.0, "mom": 1.0}
+                else:
+                    p2_comb[m] = {k: max(row.tost_p[k], w["row"].tost_p[k]) for k in TOST_METHODS}
+                    p3_comb[m] = p2_comb[m] | {"mom": max(p3_cc[m]["mom"], w["tost_mom"])}
+            else:
+                p2_comb[m] = dict(row.tost_p)
+                p3_comb[m] = p3_cc[m]
+        tost_models_comb = holm_tost(
+            [p2_comb[m] for m in metrics], alpha, method="holm", trusted=trust_list
+        )
+        proc_tost = _holm_procedure_tost(p3_comb, alpha, trust_list, metrics)
+        idx_shared = family_indices(rng_boot, len(np.unique(groups)), n_boot)
+    else:
+        p_models_comb = p_models_cc
+        sup_models = sup_models_cc
+        p_proc_comb = p_proc_cc
+        sup_proc = sup_proc_cc
+        p2_comb = {m: dict(res.rows[m].tost_p) for m in metrics}
+        p3_comb = p3_cc
+        tost_models_comb = res.tost
+        proc_tost = proc_tost_cc
+        idx_shared = None
 
     out: dict[str, Any] = {}
     for j, m in enumerate(metrics):
         row = res.rows[m]
+        mt = tost_models_comb[j]
         pt = proc_tost[m]
-        level_models, level_proc = row.tost_level, pt["level"]
+        tost_verdict_m = "degenerate_undetermined" if row.degenerate else mt.verdict
+        level_models, level_proc = mt.level, pt["level"]
+        if idx_shared is not None and abs(level_models - row.tost_level) > 1e-12:
+            tost_interval_m, n_drop_m = _tost_interval_at(
+                dbar[m], groups, idx_shared, level_models, degenerate=row.degenerate
+            )
+        else:
+            tost_interval_m, n_drop_m = row.tost_interval, row.n_dropped_studentized
         gate_models = gate_fn(m, level_models) if gate_fn else None
         gate_proc = gate_fn(m, level_proc) if gate_fn else None
         mom_ci = mom.interval(moms[m], level_proc)
@@ -182,13 +342,18 @@ def contrast_core(
         cond_p = condition_fn(m, "procedure", level_proc) if condition_fn else None
         if cond_p is not None and not cond_p["holds"]:
             within_proc = False  # D-242 removes the procedure pass too; it never creates one
-        margin = _margin_rows(row.tost_interval, margins[m], strict[m], grids[m])
+        margin = _margin_rows(tost_interval_m, margins[m], strict[m], grids[m])
         comp_models = {f"case_{k}": v for k, v in row.tost_p.items()}
         if cond_m is not None:  # D-242's entity view, where the pass rule applies it
             comp_models |= {f"entity_view_{k}": v for k, v in cond_m["tost"]["p"].items()}
-        comp_proc = comp_models | {"mom": p3[m]["mom"]}
+        if m in wc_arms:
+            w = wc_arms[m]
+            comp_models |= {f"worst_case_case_{k}": v for k, v in w["row"].tost_p.items()}
+            comp_proc = comp_models | {"mom": p3_cc[m]["mom"], "worst_case_mom": w["tost_mom"]}
+        else:
+            comp_proc = comp_models | {"mom": p3_cc[m]["mom"]}
         claimed_models = (
-            row.tost_verdict == "equivalent"
+            tost_verdict_m == "equivalent"
             and bool(gate_models and gate_models.get("passed"))
             and (cond_m is None or cond_m["holds"])
         )
@@ -206,19 +371,166 @@ def contrast_core(
         note = (degenerate_notes or {}).get(m) or row.degenerate_note
         sig_models = bool(sup_models.rejected[j]) and trust[m]
         sig_proc = bool(sup_proc.rejected[j]) and trust[m]
+        cond_override = (
+            cond_m.get("override") if cond_m is not None and not cond_m["holds"] else None
+        )
         words = V.wording(
             m,
             delta=margins[m],
             sig_models=sig_models,
-            sig_procedure=sig_proc,
-            tost_models=row.tost_verdict,
+            sig_procedure=sig_proc and not row.degenerate,
+            tost_models=tost_verdict_m,
             within_procedure=within_proc,
             gate_models=gate_models,
             gate_procedure=gate_proc,
             strict=margin["strict"],
             degenerate_note=note,
             untrusted=not trust[m],
-            override=cond_m.get("override") if cond_m is not None and not cond_m["holds"] else None,
+            override=cond_override,
+        )
+        wc_report = None
+        if m in wc_arms:
+            w = wc_arms[m]
+            wrow = w["row"]
+            gate_m_cc = (
+                gate_models
+                if abs(row.tost_level - level_models) <= 1e-12
+                else (gate_fn(m, row.tost_level) if gate_fn else None)
+            )
+            gate_p_cc = (
+                gate_proc
+                if abs(proc_tost_cc[m]["level"] - level_proc) <= 1e-12
+                else (gate_fn(m, proc_tost_cc[m]["level"]) if gate_fn else None)
+            )
+            margin_cc = _margin_rows(row.tost_interval, margins[m], strict[m], grids[m])
+            sig_m_cc = bool(sup_models_cc.rejected[j]) and trust[m]
+            sig_p_cc = bool(sup_proc_cc.rejected[j]) and trust[m] and not row.degenerate
+            within_p_cc = proc_tost_cc[m]["verdict"] == "equivalent"
+            cc_words = V.wording(
+                m,
+                delta=margins[m],
+                sig_models=sig_m_cc,
+                sig_procedure=sig_p_cc,
+                tost_models=row.tost_verdict,
+                within_procedure=within_p_cc,
+                gate_models=gate_m_cc,
+                gate_procedure=gate_p_cc,
+                strict=margin_cc["strict"],
+                degenerate_note=note,
+                untrusted=not trust[m],
+                override=cond_override,
+            )
+            # Standalone worst-case Holm swap view for co-reporting
+            wc_sup_m = holm(
+                [w["p_models_raw"] if k == m else p_models_cc[k] for k in metrics],
+                alpha,
+                method="holm",
+                trusted=trust_list,
+            )
+            wc_sup_p = holm(
+                [
+                    (1.0 if wrow.degenerate else max(w["p_models_raw"], w["p_mom_raw"]))
+                    if k == m
+                    else p_proc_cc[idx_k]
+                    for idx_k, k in enumerate(metrics)
+                ],
+                alpha,
+                method="holm",
+                trusted=trust_list,
+            )
+            wc_tost_m = holm_tost(
+                [
+                    ({"studentized": 1.0, "percentile": 1.0} if wrow.degenerate else wrow.tost_p)
+                    if k == m
+                    else res.rows[k].tost_p
+                    for k in metrics
+                ],
+                alpha,
+                method="holm",
+                trusted=trust_list,
+            )[j]
+            wc_p3_swap = p3_cc | {
+                m: (
+                    {"studentized": 1.0, "percentile": 1.0, "mom": 1.0}
+                    if wrow.degenerate
+                    else (dict(wrow.tost_p) | {"mom": w["tost_mom"]})
+                )
+            }
+            wc_proc_tost = _holm_procedure_tost(wc_p3_swap, alpha, trust_list, metrics)[m]
+            wc_tv = "degenerate_undetermined" if wrow.degenerate else wc_tost_m.verdict
+            wc_iv_m, _ = _tost_interval_at(
+                w["dbar"], groups, idx_shared, wc_tost_m.level, degenerate=wrow.degenerate
+            )
+            wc_comb_iv_m, _ = _tost_interval_at(
+                w["dbar"], groups, idx_shared, level_models, degenerate=wrow.degenerate
+            )
+            wc_gate_m = gate_fn(m, wc_tost_m.level) if gate_fn else None
+            wc_gate_p = gate_fn(m, wc_proc_tost["level"]) if gate_fn else None
+            wc_margin = _margin_rows(wc_iv_m, margins[m], strict[m], grids[m])
+            wc_words = V.wording(
+                m,
+                delta=margins[m],
+                sig_models=bool(wc_sup_m.rejected[j]) and trust[m],
+                sig_procedure=bool(wc_sup_p.rejected[j]) and trust[m] and not wrow.degenerate,
+                tost_models=wc_tv,
+                within_procedure=wc_proc_tost["verdict"] == "equivalent",
+                gate_models=wc_gate_m,
+                gate_procedure=wc_gate_p,
+                strict=wc_margin["strict"],
+                degenerate_note=wrow.degenerate_note,
+                untrusted=not trust[m],
+                override=cond_override,
+            )
+            words = reconcile_verdict(
+                cc_words,
+                words,
+                sig_models_comb=sig_models,
+                sig_proc_comb=sig_proc and not row.degenerate,
+                within_proc_comb=within_proc,
+                sig_proc_cc=sig_p_cc,
+                within_proc_cc=within_p_cc,
+                same_dir=w["same_dir"],
+            )
+            wc_report = {
+                "n": wrow.n_complete,
+                "n_complete": row.n_complete,
+                "quantile": w["meta"]["quantile"],
+                "n_missing_outputs_image": w["meta"]["n_missing_outputs_image"],
+                "n_missing_outputs_comparator": w["meta"]["n_missing_outputs_comparator"],
+                "mean_delta": wrow.mean_delta,
+                "ci95": list(wrow.ci),
+                "same_direction": w["same_dir"],
+                "degenerate": wrow.degenerate,
+                "these_models": {
+                    "p": w["p_models_raw"],
+                    "p_directional": w["p_models_dir"],
+                    "p_holm_adjusted": float(wc_sup_m.adjusted[j]),
+                    "significant": bool(wc_sup_m.rejected[j]) and trust[m],
+                    "tost_p": wrow.tost_p,
+                    "tost_step": wc_tost_m.step,
+                    "tost_level": wc_tost_m.level,
+                    "tost_interval": {k: list(v) for k, v in wc_comb_iv_m.items()},
+                    "tost_verdict": wc_tv,
+                },
+                "procedure": {
+                    "p_mom": w["p_mom_raw"],
+                    "p_mom_directional": w["p_mom_dir"],
+                    "p_holm_adjusted": float(wc_sup_p.adjusted[j]),
+                    "significant": bool(wc_sup_p.rejected[j]) and trust[m] and not wrow.degenerate,
+                    "tost_mom": w["tost_mom"],
+                    "tost_verdict": wc_proc_tost["verdict"],
+                    "mom_interval": list(mom.interval(w["mom"], level_proc)),
+                },
+                "verdict": wc_words,
+                "complete_case_verdict": cc_words,
+            }
+        borderline = (
+            row.p_perm_borderline
+            if not wc_arms
+            else bool(
+                abs(p_models_comb[m] - alpha / (len(metrics) - sup_models.step[j] + 1))
+                <= 2 * (0.0 if models_p is not None else row.p_perm_mc_se)
+            )
         )
         out[m] = {
             "n_complete": row.n_complete,
@@ -226,26 +538,29 @@ def contrast_core(
             "mean_delta": row.mean_delta,
             "ci95": list(row.ci),
             "these_models": {
-                "p": p_models[m],
+                "p": p_models_cc[m],
+                "p_combined": p_models_comb[m],
                 "p_sign_flip": row.p_perm,
                 "p_mc_se": row.p_perm_mc_se,
-                "borderline": row.p_perm_borderline,
+                "borderline": borderline,
                 "p_holm_adjusted": float(sup_models.adjusted[j]),
                 "significant": sig_models,
                 "tost_p": row.tost_p,
-                "tost_step": row.tost_step,
+                "tost_p_combined": p2_comb[m],
+                "tost_step": mt.step,
                 "tost_level": level_models,
-                "tost_interval": {k: list(v) for k, v in row.tost_interval.items()},
-                "tost_verdict": row.tost_verdict,
+                "tost_interval": {k: list(v) for k, v in tost_interval_m.items()},
+                "tost_verdict": tost_verdict_m,
                 "gate": gate_models,
-                "n_dropped_studentized": row.n_dropped_studentized,
+                "n_dropped_studentized": n_drop_m,
             },
             "procedure": {
-                "p_mom": p_mom[m],
-                "p_order": p_proc[j],
+                "p_mom": p_mom_cc[m],
+                "p_order": p_proc_comb[j],
                 "p_holm_adjusted": float(sup_proc.adjusted[j]),
                 "significant": sig_proc and not row.degenerate,
-                "tost_p": p3[m],
+                "tost_p": p3_cc[m],
+                "tost_p_combined": p3_comb[m],
                 "tost_step": pt["step"],
                 "tost_level": level_proc,
                 "tost_verdict": pt["verdict"],
@@ -262,6 +577,7 @@ def contrast_core(
             "trusted": trust[m],
             "wording": words,
             "condition": {"models": cond_m, "procedure": cond_p} if condition_fn else None,
+            "worst_case": wc_report,
         }
         if rng_two_level is not None:
             out[m]["two_level"] = two_level_interval(
@@ -332,6 +648,7 @@ def type_i(
     condition_fn: ConditionFn | None = None,
     family_size: int | None = FAMILY_SIZE,
     perm_batch: int = PERM_BATCH,
+    worst_case_quantile: float = DEFAULT_QUANTILE,
 ) -> dict[str, Any]:
     """The type (i) table (or any within-model contrast with another comparator cell, e.g. a
     view): Delta = image - comparator per seed, oriented (D-077)."""
@@ -344,6 +661,15 @@ def type_i(
         if ok.sum() < 2:
             raise StatsError(f"{m}: fewer than 2 complete cases")
         moms[m] = mom.mom_type_i(deltas[m][ok], groups[ok])
+    worst_case: dict[str, Mapping[str, Any]] = {}
+    if GREEN_METRIC in metrics:
+        wc_data = green_worst_case_data(
+            table, image, comparator, form=form, quantile=worst_case_quantile
+        )
+        if wc_data is not None:
+            worst_case[GREEN_METRIC] = wc_data | {
+                "mom": mom.mom_type_i(wc_data["delta"], groups),
+            }
     out = contrast_core(
         deltas,
         groups,
@@ -363,6 +689,7 @@ def type_i(
         degenerate_notes=notes,
         family_size=family_size,
         perm_batch=perm_batch,
+        worst_case=worst_case or None,
     )
     out["contrast"] = {
         "image": list(image),

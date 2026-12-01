@@ -80,7 +80,7 @@ def wording(
     if gate_models and gate_models.get("pass_wording"):
         pc = f" ({gate_models['pass_wording']})"
     if sig_models and within_models and gm:
-        # P-6 row (plan reading, final-analysis-code §9.1 row): it replaces the plain
+        # P-6 row (planning/analysis_plan.md §1.4 P-6 & §7.2a; D-211): replaces the plain
         # significance rows when the margin test also passes; the claim level and the D-147 /
         # D-199 additions are kept.
         level = (
