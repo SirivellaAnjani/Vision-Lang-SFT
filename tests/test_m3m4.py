@@ -686,14 +686,15 @@ def test_wandb_start_falls_back_to_offline(monkeypatch) -> None:
 
 @pytest.mark.train_env
 def test_main_stage_train_and_f5_read_only_decided_keys(tmp_path, hf_assets, cases):
-    """D-262: at stage main (pilot=False) a tiny training and its F5 job run with the scoring
-    keys still undecided; every key they read is in TRAIN_KEYS and decided."""
+    """D-262 & D-283: at stage main (pilot=False) a tiny training and its F5 job run with unused
+    candidate keys still undecided (scoring keys decided by D-283); every key read is decided."""
     torch = pytest.importorskip("torch")
     from vlsft.train import TRAIN_KEYS, job_config, train_job
 
     (tmp_path / "runs").mkdir(exist_ok=True)
     cfg = load_cfg("A1", "main", False)
-    assert any(k.key.startswith("scoring.") for k in cfg.placeholders())  # still undecided
+    assert not any(k.key.startswith("scoring.") for k in cfg.placeholders())  # D-283: all decided
+    assert any(k.key == "prompt.image_only_user_text" for k in cfg.placeholders())  # candidate
     for key, value in (("train.per_device_batch", 2), ("train.num_workers", 0)):
         override(cfg, key, value, "tiny CPU test")
     folder, _, _ = train_job(

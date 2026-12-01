@@ -68,7 +68,7 @@ def test_scoring_reads_the_local_copy_and_checks_the_canonical_hash(tmp_path, mo
 
 def test_d283_scoring_code_version_and_all_scoring_keys_decided() -> None:
     """D-283: SCORING_CODE_VERSION = 2 (I-C2 lineage isolation) & all scoring.* keys decided."""
-    from vlsft_score.green_parse import PARSE_RULE
+    from vlsft_score.green_parse import DEFAULT_NONE_PATTERNS, PARSE_RULE
 
     from vlsft.config import load_config
 
@@ -83,6 +83,7 @@ def test_d283_scoring_code_version_and_all_scoring_keys_decided() -> None:
     )
     entry._check_implemented(cfg)
     assert cfg.get("scoring.green.parse_rule") == "strict_template_v2"
+    assert cfg.get("scoring.green.none_pattern") == dict(DEFAULT_NONE_PATTERNS)
     assert cfg.get("scoring.too_short.as_missing") is False
     assert cfg.get("scoring.green.fallback_trigger_hours") == 48
     assert cfg.get("scoring.parallel_cards") is False
@@ -91,13 +92,17 @@ def test_d283_scoring_code_version_and_all_scoring_keys_decided() -> None:
     assert len(cfg.get("scoring.models.pins")) == 11
 
 
-def test_d283_ratescore_empty_string_guard_partial_and_all_empty(monkeypatch) -> None:
-    """D-283: ratescore returns NaN for empty strings without raising IndexError (partial & all)."""
+def test_d283_ratescore_empty_string_guard_partial_and_all_empty(tmp_path, monkeypatch) -> None:
+    """D-283: ratescore returns NaN for empty strings without raising IndexError (partial & all),
+    and B76 preserves ratescore across fresh and PairCache-reloaded rows."""
     import math
     import sys
     import types
 
-    from vlsft_score import radeval_run
+    from _fake_scorers import FakeScorers
+    from vlsft_score import cache as cache_mod
+    from vlsft_score import pipeline, radeval_run, table
+    from vlsft_score.green_parse import DEFAULT_NONE_PATTERNS
 
     calls: list[tuple[list[str], list[str]]] = []
 
@@ -131,3 +136,47 @@ def test_d283_ratescore_empty_string_guard_partial_and_all_empty(monkeypatch) ->
     all_empty = radeval_run.optional("ratescore", ["Clear lungs.", "Normal."], ["", "   "])
     assert len(all_empty) == 2 and all(math.isnan(v) for v in all_empty)
     assert len(calls) == 1  # no second RadEval call
+
+    # End-to-end pipeline + PairCache round-trip: B76 keeps ratescore on fresh and cached NaN rows
+    scorers = FakeScorers()
+    scorers.optional = radeval_run.optional
+    fp = cache_mod.fingerprint({"v": 2})
+    settings = pipeline.Settings(
+        forms=("stripped",),
+        key_rule="scored_strings",
+        none_patterns=DEFAULT_NONE_PATTERNS,
+        batch_size=1,
+        near_cap_margin=8,
+        too_short_threshold=2.0,
+        optional_metrics=("ratescore",),
+    )
+    meta = {
+        "run_id": "r1",
+        "arm": "A1",
+        "seed": 1000,
+        "input_condition": "real",
+        "donor_pass": None,
+        "plumbing_only": False,
+        "hit_cap": False,
+        "starts_with_impression_prefix": False,
+    }
+    items = [
+        pipeline.Item(meta={**meta, "case_id": "C1"}, reference="Clear lungs.", output="Clear."),
+        pipeline.Item(meta={**meta, "case_id": "C2"}, reference="Clear lungs.", output=""),
+    ]
+    c1 = cache_mod.PairCache(fp, "scored_strings")
+    res1 = pipeline.score_items(items, scorers=scorers, cache=c1, settings=settings)
+    assert res1.removed_metrics == [] and res1.optional_errors == {}
+    assert res1.rows[0]["ratescore"] == 0.75 and math.isnan(res1.rows[1]["ratescore"])
+    cache_path = tmp_path / "pair_cache.jsonl"
+    c1.write_new(cache_path)
+    scores_path = tmp_path / "scores.jsonl"
+    table.write_scores(scores_path, res1.rows)
+    reloaded_rows = table.read_scores(scores_path)
+    assert reloaded_rows[0]["ratescore"] == 0.75 and math.isnan(reloaded_rows[1]["ratescore"])
+
+    c2 = cache_mod.PairCache(fp, "scored_strings")
+    c2.read_from([cache_path])
+    res2 = pipeline.score_items(items, scorers=scorers, cache=c2, settings=settings)
+    assert res2.removed_metrics == [] and res2.cache_stats["reused_keys"] == 2
+    assert res2.rows[0]["ratescore"] == 0.75 and math.isnan(res2.rows[1]["ratescore"])

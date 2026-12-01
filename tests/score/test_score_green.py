@@ -307,6 +307,17 @@ def test_explicit_none_sentence_is_zero(sig_body: str, insig_body: str, matched_
 )
 def test_bodies_that_only_look_like_none_are_missing(body: str) -> None:
     assert parse(judge_text(sig_body=body, matched=1)).sig.status == "parse_failure"
+    assert parse(judge_text(insig_body=body, matched=1)).insig.status == "parse_failure"
+
+
+def test_matched_multiline_none_and_insig_missing_next_header_fail() -> None:
+    assert parse(judge_text(matched_body="None.\nExtra stray text.")).matched.status == (
+        "parse_failure"
+    )
+    cut_insig = f"[{SIG}]:\nNone.\n\n[{INSIG}]:\nNone."
+    p = parse(cut_insig)
+    assert p.sig.status == "no_errors"
+    assert p.insig.status == "parse_failure" and p.matched.status == "parse_failure"
 
 
 def test_none_pattern_is_configurable() -> None:
