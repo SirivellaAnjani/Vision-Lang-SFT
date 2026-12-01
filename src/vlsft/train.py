@@ -462,8 +462,13 @@ def train_job(
     determinism: str = "set_seed only (D-071)",
     keep_trainer: bool = False,
     run_kind: str | None = None,
+    trainer_mixin: type | None = None,
+    extra_callbacks: Sequence[Any] = (),
 ) -> tuple[Path, dict[str, Any], Any]:
-    """One training job in its own run folder. Returns (folder, summary, trainer or None)."""
+    """One training job in its own run folder. Returns (folder, summary, trainer or None).
+
+    ``trainer_mixin`` and ``extra_callbacks`` are off by default (every main, pilot and P-check
+    run); an ablation's own training rule plugs in through them (A26: ``vlsft.aft``)."""
     import torch
     import transformers
 
@@ -555,6 +560,8 @@ def train_job(
             cuda=cuda,
         )
         Trainer, Jsonl, Steps = trainer_class()
+        if trainer_mixin is not None:
+            Trainer = type(f"{trainer_mixin.__name__}Trainer", (trainer_mixin, Trainer), {})
         steps_cb = Steps(cuda)
         transformers.set_seed(seed)  # D-087: seeds the LoRA init, which TRL runs before Trainer
         trainer = Trainer(
@@ -564,7 +571,7 @@ def train_job(
             eval_dataset=eval_ds,
             processing_class=proc,
             peft_config=M.lora_config(cfg),
-            callbacks=[Jsonl(folder / "metrics.jsonl"), steps_cb],
+            callbacks=[Jsonl(folder / "metrics.jsonl"), steps_cb, *extra_callbacks],
             merger_lr=cfg.get("merger.lr") if cfg.get("merger.train") else None,
             has_image=has_image,
             image_pad_id=proc.tokenizer.convert_tokens_to_ids(M.IMAGE_PAD),
