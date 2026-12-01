@@ -364,3 +364,32 @@ def test_queue_sets_the_gate_its_training_children_need(monkeypatch, tmp_path) -
     args = ["queue", "Bt:1000", "--server-root", str(root), "--min-free-gb", "0"]
     assert A.main([*args, "--log-file", str(tmp_path / "w.log")]) == 0
     assert seen["gate"] == "1"
+
+
+def test_a_live_main_queue_between_items_blocks_the_launch(tmp_path) -> None:
+    """Post-merge check M1: during a main item's F5 no main-train folder is running, but the
+    main queue (which will start the next training) is alive."""
+    root, proc = _root(tmp_path), tmp_path / "proc"
+    for pid, args in (
+        ("11", [b"python", b"-m", b"vlsft.nll", b"--train-run", b"x"]),
+        ("12", [b"bash"]),
+        ("13", [b"python", b"-m", b"vlsft.aft", b"queue", b"--check-only"]),
+    ):
+        (proc / pid).mkdir(parents=True)
+        (proc / pid / "cmdline").write_bytes(b"\0".join(args) + b"\0")
+    assert A.main_training_processes(proc) == []
+    A.check_queue([A.Item("Bt", 1000)], root, 0, proc)  # main eval / F5 alone may run
+    (proc / "14").mkdir()
+    (proc / "14" / "cmdline").write_bytes(b"python\0-m\0vlsft.main_queue\0A1:5000\0")
+    with pytest.raises(SystemExit, match="main-run training still running"):
+        A.check_queue([A.Item("Bt", 1000)], root, 0, proc)
+    (proc / "14" / "cmdline").write_bytes(b"python\0-m\0vlsft.train\0--phase\0main\0")
+    assert len(A.main_training_processes(proc)) == 1
+    (proc / "14" / "cmdline").write_bytes(b"python\0-m\0vlsft.train\0--phase\0pilot\0")
+    assert A.main_training_processes(proc) == []
+
+
+def test_push_allow_list_carries_the_a26_readouts() -> None:
+    text = (Path(__file__).parents[1] / "scripts" / "push_results.sh").read_text("utf-8")
+    allow = text[text.index("ALLOW_EXACT=(") : text.index("ALLOW_GLOBS=")]
+    assert A.TRACE_JSON in allow.split() and A.TRACE_JSONL in allow.split()

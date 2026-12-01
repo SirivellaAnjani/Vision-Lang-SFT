@@ -454,7 +454,27 @@ def running_main_jobs(runs_dir: Path) -> list[str]:
     return out
 
 
-def check_queue(items: Sequence[Item], root: Path, min_free_gb: float) -> None:
+def main_training_processes(proc: Path = Path("/proc")) -> list[str]:
+    """Live main-run training drivers: ``vlsft.main_queue`` (alive between its items too, e.g.
+    during an F5 job, when no ``main-train-*`` folder is ``running``) or ``vlsft.train --phase
+    main``. Linux ``/proc`` only; elsewhere none are found. Review: the post-merge check M1
+    (``research/fact_checks/2026-11-30-a26-postmerge-check-opus.md``)."""
+    out = []
+    for cmdline in sorted(proc.glob("[0-9]*/cmdline")):
+        try:
+            args = cmdline.read_bytes().split(b"\0")
+        except OSError:  # the process ended meanwhile
+            continue
+        words = [a.decode("utf-8", errors="replace") for a in args if a]
+        main_train = "vlsft.train" in words and "main" in words and "--phase" in words
+        if "vlsft.main_queue" in words or main_train:
+            out.append(f"pid {cmdline.parent.name}: {' '.join(words)[:160]}")
+    return out
+
+
+def check_queue(
+    items: Sequence[Item], root: Path, min_free_gb: float, proc: Path = Path("/proc")
+) -> None:
     """Up-front checks (seconds, CPU only): config, seeds, no main job running, disk."""
     for arm in sorted({i.arm for i in items} or {"A1", "Bt"}):
         cfg = a26_config(arm)
@@ -479,7 +499,7 @@ def check_queue(items: Sequence[Item], root: Path, min_free_gb: float) -> None:
                     f"variant {variant_for(i.lr)}",
                     flush=True,
                 )
-    busy = running_main_jobs(root / "runs")
+    busy = running_main_jobs(root / "runs") + main_training_processes(proc)
     if busy:
         raise SystemExit(f"STOP: main-run training still running (D-052): {', '.join(busy)}")
     free = shutil.disk_usage(root / "runs").free / 2**30

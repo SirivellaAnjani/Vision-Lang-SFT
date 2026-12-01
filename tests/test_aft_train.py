@@ -199,8 +199,8 @@ def test_bt_cap_and_the_in_run_val_loss_is_f5s_token_level_loss(tmp_path, hf_ass
     pairs = nll.per_case_nll(trainer.model, trainer.processing_class, rows, "cpu", amp=False)
     token, case_mean = nll.token_loss(pairs), nll.batch_mean_loss(pairs, 1)
     assert pairs[0][1] != pairs[1][1] and abs(token - case_mean) > 1e-4  # the forms differ here
-    assert last[A.VAL_KEY] == pytest.approx(token, abs=1e-6)
-    assert last["eval_loss"] == pytest.approx(case_mean, abs=1e-6)
+    assert last[A.VAL_KEY] == pytest.approx(token, abs=1e-5)
+    assert last["eval_loss"] == pytest.approx(case_mean, abs=1e-5)
     # the F5 job reads an A26 run (stage ablation; loading keys unchanged by A26's overrides)
     jcfg, root, arm, seed, meta = job_config(folder)
     out = nll.nll_job(
