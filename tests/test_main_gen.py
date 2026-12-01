@@ -1,0 +1,684 @@
+"""Main-run generation and scoring driver (track main-gen-score; D-031, D-055, D-073, D-231, D-238).
+
+Light tests on synthetic run folders and fake steps (no torch, no GPU). The ``train_env`` test
+runs a tiny generation at stage ``main`` on the CPU (CI and server only).
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import random
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from vlsft import main_gen as MG
+from vlsft import runs, watchdog
+from vlsft.train import load_cfg, lr_tag
+
+SPE = 4  # steps per epoch
+SAVE = 2
+MAX = 8  # 2 epochs, 4 half-epoch checkpoints (the main run has 10; the rule is the same)
+CKPTS = (2, 4, 6, 8)
+UIDS = list(range(101, 113))
+SEEDS = (1000, 2000, 3000, 4000, 5000)
+
+
+def _json(path: Path, obj: Any) -> None:
+    path.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
+
+
+def make_split() -> dict[int, tuple[str, int]]:
+    return {u: ("V", (u - 101) // 2) for u in UIDS} | {u: ("R", 100 + u) for u in range(1, 9)}
+
+
+def make_run(
+    root: Path,
+    arm: str,
+    seed: int,
+    curve: dict[int, float],
+    *,
+    lr: float = 2e-4,
+    stamp: str = "000001",
+    run_kind: str | None = None,
+    merger_lr: float | None = None,
+    status: str = runs.DONE,
+    ckpt_dirs: tuple[int, ...] = CKPTS,
+    sched: str = "cosine",
+) -> Path:
+    """A finished phase-main training run plus its F5 job (per-case NLL = tokens x curve)."""
+    variant = lr_tag(lr) + ("-mlr1e-4" if run_kind else "")
+    run_id = f"main-train-{arm}-s{seed}-{variant}-20261201-{stamp}-abcdef"
+    t = root / "runs" / run_id
+    t.mkdir(parents=True)
+    meta = {
+        "run_id": run_id,
+        "arm": arm,
+        "seed": seed,
+        "phase": "main",
+        "variant": variant,
+        "stage": "main",
+        "pilot": False,
+        "lr": lr,
+        "merger_lr": merger_lr,
+        "sched": sched,
+        "n_train": 8,
+        "steps_per_epoch": SPE,
+        "save_steps": SAVE,
+        "max_steps": MAX,
+    }
+    if run_kind:
+        meta["run_kind"] = run_kind
+    _json(t / "train_meta.json", meta)
+    _json(t / "train_summary.json", {"checkpoints": [f"checkpoint-{s}" for s in CKPTS]})
+    for s in ckpt_dirs:
+        (t / "checkpoints" / f"checkpoint-{s}").mkdir(parents=True)
+    with (t / "metrics.jsonl").open("w", encoding="utf-8") as fh:
+        for i in range(1, MAX + 1):
+            rec = {"step": i, "epoch": i / SPE, "loss": 2.0 - 0.1 * i, "grad_norm": 0.5}
+            fh.write(json.dumps({**rec, "learning_rate": lr, "target_tokens": 40}) + "\n")
+    resolved = {
+        "sched": {"warmup_steps": {"value": 0, "status": "decided"}},
+        "optim": {"max_grad_norm": {"value": 1.0, "status": "decided"}},
+    }
+    (t / "config.resolved.yaml").write_text(yaml.safe_dump(resolved), encoding="utf-8")
+    runs.set_status(t, status)
+    n = root / "runs" / f"main-nll-{arm}-s{seed}-V-{variant}-20261201-1{stamp[1:]}-abcdef"
+    n.mkdir()
+    rows = []
+    for s in (0, *CKPTS):
+        for u in UIDS:
+            tok = 5 + u % 4
+            rows.append([s, u, repr(tok * curve[s]), tok])
+    random.Random(seed).shuffle(rows)
+    with (n / "nll.csv").open("w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh, lineterminator="\n")
+        w.writerow(["step", "case_id", "nll_sum", "n_tokens"])
+        w.writerows(rows)
+    _json(n / "run_meta.json", {"run_id": n.name, "parent_run": t.name})
+    _json(n / "nll_summary.json", {"slice": "V"})
+    runs.set_status(n, runs.DONE)
+    return t
+
+
+def curve_best_at(step: int) -> dict[int, float]:
+    return {0: 2.0} | {s: (1.0 if s == step else 1.5 + 0.01 * s) for s in CKPTS}
+
+
+@pytest.fixture()
+def cfgs() -> dict[str, Any]:
+    return {arm: load_cfg(arm, "main", False) for arm in MG.ARMS}
+
+
+@pytest.fixture()
+def tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    import vlsft.model as M
+    import vlsft.p7 as P7
+
+    (tmp_path / "analysis").mkdir(parents=True)
+    monkeypatch.setattr(M, "frozen_split", lambda _cfg, root: root / "split")
+    monkeypatch.setattr(P7, "groups_of", lambda _folder: make_split())
+    for i, seed in enumerate(SEEDS):
+        make_run(tmp_path, "A1", seed, curve_best_at(CKPTS[i % 4]), stamp=f"00010{i}")
+        make_run(tmp_path, "Bt", seed, curve_best_at(8), stamp=f"00020{i}")
+    return tmp_path
+
+
+# ----- 1. models and checkpoints -----
+
+
+def test_pick_is_the_lowest_v_loss_and_skips_the_d055_run(tree: Path, cfgs) -> None:
+    # D-055's merger-1e-4 run: same arm, seed and LoRA LR, its best loss far lower: never picked
+    make_run(
+        tree,
+        "A1",
+        1000,
+        {0: 2.0} | dict.fromkeys(CKPTS, 0.1),
+        stamp="000999",
+        run_kind="pre-registered sensitivity (D-055)",
+        merger_lr=1e-4,
+    )
+    models = MG.pick_models(cfgs, tree)
+    assert [(m["arm"], m["seed"]) for m in models] == [("A1", s) for s in SEEDS] + [
+        ("Bt", s) for s in SEEDS
+    ]
+    a1 = {m["seed"]: m for m in models if m["arm"] == "A1"}
+    assert [a1[s]["checkpoint"] for s in SEEDS] == [
+        "checkpoint-2",
+        "checkpoint-4",
+        "checkpoint-6",
+        "checkpoint-8",
+        "checkpoint-2",
+    ]
+    assert "mlr1e-4" not in a1[1000]["train_run"]
+    assert a1[1000]["excluded_sensitivity_runs"] == [
+        "main-train-A1-s1000-lr2e-4-mlr1e-4-20261201-000999-abcdef"
+    ]
+    assert all(m["final_checkpoint"] == "checkpoint-8" for m in models)
+    assert a1[2000]["best_epoch"] == 1.0
+
+
+def test_pick_tie_goes_to_the_earlier_checkpoint(tree: Path, cfgs) -> None:
+    old = tree / "old"
+    old.mkdir()
+    for d in list((tree / "runs").glob("main-*-A1-s1000-*")):
+        d.rename(old / d.name)
+    make_run(tree, "A1", 1000, {0: 2.0, 2: 1.4, 4: 1.2, 6: 1.2, 8: 1.3}, stamp="000777")
+    a1 = [m for m in MG.pick_models(cfgs, tree) if (m["arm"], m["seed"]) == ("A1", 1000)]
+    assert a1[0]["checkpoint"] == "checkpoint-4"
+
+
+def test_pick_refuses_a_missing_checkpoint_folder_or_a_second_run(tree: Path, cfgs) -> None:
+    t = next((tree / "runs").glob("main-train-Bt-s3000-*"))
+    (t / "checkpoints" / "checkpoint-8").rmdir()
+    with pytest.raises(MG.MainGenError, match="checkpoint folders missing"):
+        MG.pick_models(cfgs, tree)
+    (t / "checkpoints" / "checkpoint-8").mkdir()
+    make_run(tree, "Bt", 3000, curve_best_at(8), stamp="000555")  # a second headline run
+    with pytest.raises(Exception, match=r"finished training runs|need exactly one"):
+        MG.pick_models(cfgs, tree)
+
+
+def test_pick_refuses_a_running_training_run(tree: Path, cfgs) -> None:
+    t = next((tree / "runs").glob("main-train-A1-s4000-*"))
+    runs.set_status(t, runs.RUNNING)
+    with pytest.raises(Exception, match="still running"):
+        MG.pick_models(cfgs, tree)
+
+
+def test_pick_refuses_a_run_at_another_lr(tree: Path, cfgs) -> None:
+    for d in list((tree / "runs").glob("main-*-Bt-s5000-*")):
+        (tree / "old2").mkdir(exist_ok=True)
+        d.rename(tree / "old2" / d.name)
+    make_run(tree, "Bt", 5000, curve_best_at(8), lr=1e-4, stamp="000444")
+    with pytest.raises(MG.MainGenError, match="need exactly one"):
+        MG.pick_models(cfgs, tree)
+
+
+# ----- 2-3. passes and cards -----
+
+
+def _models(pick: str = "checkpoint-4") -> list[dict[str, Any]]:
+    out = []
+    for arm in MG.ARMS:
+        for s in SEEDS:
+            ck = "checkpoint-8" if (arm, s) == ("Bt", 2000) else pick
+            out.append(
+                {
+                    "arm": arm,
+                    "seed": s,
+                    "train_run": f"main-train-{arm}-s{s}-x",
+                    "checkpoint": ck,
+                    "final_checkpoint": "checkpoint-8",
+                }
+            )
+    return out
+
+
+def test_v_stage_is_d231_both_a1_conditions_plus_the_d073_rerun() -> None:
+    ps = MG.plan_passes(_models(), "V")
+    assert len(ps) == 15  # 5 seeds x (real, no image, real rerun); Bt not in D-231's read
+    assert {p.arm for p in ps} == {"A1"} and {p.slice for p in ps} == {"V"}
+    assert {p.view for p in ps} == {"pick"}
+    for s in SEEDS:
+        mine = [(p.condition, p.repeat) for p in ps if p.seed == s]
+        assert mine == [("real", None), ("no_image", None), ("real", 2)]
+
+
+def test_t_stage_adds_e5_only_when_the_pick_is_not_e5() -> None:
+    ps = MG.plan_passes(_models(), "T")
+    # A1: 5 seeds x 2 slices x 2 views x 2 conditions = 40; Bt: 4 seeds x 2 x 2 + 1 x 2 x 1 = 18
+    assert sum(p.arm == "A1" for p in ps) == 40
+    assert sum(p.arm == "Bt" for p in ps) == 18
+    bt2000 = [p for p in ps if (p.arm, p.seed) == ("Bt", 2000)]
+    assert {(p.slice, p.view, p.checkpoint) for p in bt2000} == {
+        ("T20", "pick", "checkpoint-8"),
+        ("T10", "pick", "checkpoint-8"),
+    }
+    assert {p.condition for p in ps if p.arm == "Bt"} == {"no_image"}
+    assert all(p.repeat is None for p in ps)
+    assert {p.slice for p in ps} == {"T20", "T10"}
+
+
+def test_every_pass_of_a_seed_is_on_one_card_and_seeds_alternate() -> None:
+    ps = MG.plan_passes(_models(), "V")
+    ln = MG.lanes(ps, ["0", "1"])
+    assert {p.seed for p in ln["0"]} == {1000, 3000, 5000}
+    assert {p.seed for p in ln["1"]} == {2000, 4000}
+    for items in ln.values():  # D-073: the rerun on its original's card, right after it
+        for s in {p.seed for p in items}:
+            assert [p.repeat for p in items if p.seed == s and p.condition == "real"] == [None, 2]
+    assert MG.lanes(ps, ["1"]) == {"1": ps}
+
+
+def test_commands() -> None:
+    root = Path("/srv")
+    p = MG.Pass("A1", 1000, "main-train-A1-s1000-x", "checkpoint-4", "V", "real", 2, "pick")
+    cmd = MG.gen_cmd(p, root)
+    assert cmd[1:3] == ["-m", "vlsft.generate"]
+    assert cmd[cmd.index("--train-run") + 1] == str(root / "runs" / "main-train-A1-s1000-x")
+    assert cmd[-2:] == ["--repeat", "2"]
+    q = MG.Pass("A1", 1000, "t", "checkpoint-4", "T20", "no_image", None, "e5")
+    assert "--repeat" not in MG.gen_cmd(q, root)
+    s = MG.score_cmd("g1", ["s0", "s1"], Path("o.txt"), "1")
+    assert "--pilot" not in s and s[s.index("--stage") + 1] == "main"
+    assert s.index("--out-file") < s.index("gen")  # score.py's top-level option
+    assert s[s.index("--device") + 1] == "cuda:1"
+    assert s[-3:] == ["--cache-from", "s0", "s1"]
+    assert "--cache-from" not in MG.score_cmd("g1", [], Path("o.txt"), "0")
+
+
+def test_d023_reads_only_the_ten_a1_v_primary_passes() -> None:
+    gens, scores = [], []
+    for i, p in enumerate(MG.plan_passes(_models(), "V")):
+        g = {**MG.asdict(p), "gen_run": f"g{i}"}
+        gens.append(g)
+        scores.append({"gen_run": f"g{i}", "score_run": f"s{i}"})
+    ids = MG.d023_ids(gens, scores)
+    assert len(ids) == 10
+    reruns = {f"s{i}" for i, g in enumerate(gens) if g["repeat"]}
+    assert not reruns & set(ids)
+    scores[0]["score_run"] = None
+    with pytest.raises(MG.MainGenError, match="not every A1 V primary"):
+        MG.d023_ids(gens, scores)
+
+
+def test_cap_read_flags_above_the_d093_rate() -> None:
+    gens = [
+        {"gen_run": "a", "n": 320, "cap_hits": 4, "empty": 0},
+        {"gen_run": "b", "n": 320, "cap_hits": 3, "empty": 1},
+        {"gen_run": None, "result": "failed"},
+    ]
+    out = MG.cap_read(gens, 0.01)
+    assert [(c["gen_run"], c["inspect"]) for c in out] == [("a", True), ("b", False)]
+
+
+# ----- watched steps -----
+
+
+def _job(tmp_path: Path, name: str, status: str = runs.RUNNING) -> Path:
+    f = tmp_path / "runs" / name
+    f.mkdir(parents=True)
+    runs.set_status(f, status)
+    return f
+
+
+def _fake(rc: int, *, folder: Path | None, write_out: bool, exc: BaseException | None = None):
+    def watched(cmd, *, env, **_kw):
+        if folder is not None:
+            with Path(env[runs.ANNOUNCE_ENV]).open("a", encoding="utf-8") as fh:
+                fh.write(f"{folder}\n")
+        if write_out and folder is not None:
+            Path(cmd[cmd.index("--out-file") + 1]).write_text(str(folder) + "\n", "utf-8")
+        if exc is not None:
+            raise exc
+        return rc, 1.5
+
+    return watched
+
+
+def test_step_success_returns_its_folder(tmp_path: Path) -> None:
+    f = _job(tmp_path, "g1", runs.DONE)
+    out, secs = MG.run_step(
+        ["x"],
+        env={},
+        log_file=tmp_path / "l.log",
+        label="t",
+        watched=_fake(0, folder=f, write_out=True),
+    )
+    assert out == f and secs == 1.5 and runs.read_status(f) == runs.DONE
+
+
+@pytest.mark.parametrize(
+    ("rc", "exc", "raises"),
+    [
+        (3, None, None),
+        (0, None, None),  # exit 0 but no --out-file: treated as failed
+        (0, watchdog.StallError("stalled"), watchdog.StallError),
+        (0, KeyboardInterrupt(), KeyboardInterrupt),
+        (0, MG.Aborted("stop"), MG.Aborted),
+    ],
+)
+def test_a_failed_stalled_or_stopped_step_never_leaves_running(tmp_path, rc, exc, raises) -> None:
+    MG.STOPPED.clear()
+    f = _job(tmp_path, "g1")
+    done = _job(tmp_path, "g0", runs.DONE)
+    w = _fake(rc, folder=f, write_out=False, exc=exc)
+
+    def both(cmd, *, env, **kw):  # the step made two folders: one finished, one not
+        with Path(env[runs.ANNOUNCE_ENV]).open("a", encoding="utf-8") as fh:
+            fh.write(f"{done}\n")
+        return w(cmd, env=env, **kw)
+
+    if raises is None:
+        out, _ = MG.run_step(["x"], env={}, log_file=tmp_path / "l.log", label="t", watched=both)
+        assert out is None
+    else:
+        with pytest.raises(raises):
+            MG.run_step(["x"], env={}, log_file=tmp_path / "l.log", label="t", watched=both)
+    assert runs.read_status(f).startswith("failed: ")
+    assert runs.read_status(done) == runs.DONE
+    assert MG.STOPPED == ["g1"]
+
+
+def test_announce_file_collects_every_folder_a_job_makes(tmp_path, monkeypatch) -> None:
+    ann = tmp_path / "ann.txt"
+    monkeypatch.setenv(runs.ANNOUNCE_ENV, str(ann))
+    monkeypatch.delenv(runs.CODE_PIN_ENV, raising=False)
+    (tmp_path / "runs").mkdir()
+    a = runs.create_job_folder(tmp_path / "runs", "main-gen-A1-s1-a")
+    b = runs.create_job_folder(tmp_path / "runs", "main-gen-A1-s1-b")
+    assert ann.read_text("utf-8").splitlines() == [str(a), str(b)]
+    monkeypatch.delenv(runs.ANNOUNCE_ENV)
+    runs.create_job_folder(tmp_path / "runs", "main-gen-A1-s1-c")
+    assert len(ann.read_text("utf-8").splitlines()) == 2
+
+
+def test_abort_stops_a_real_watched_step_and_marks_its_folder(tmp_path: Path) -> None:
+    """A stop in the driver reaches a running step through the watchdog's poll (real
+    ``run_watched``, a real child process); its announced folder is marked failed."""
+    if not Path("/proc").is_dir():
+        pytest.skip("the watchdog's process probes need /proc (Linux)")
+    MG.STOPPED.clear()
+    f = _job(tmp_path, "g9")
+    code = (
+        "import os,sys,time; open(os.environ['VLSFT_JOB_ANNOUNCE'],'a').write(sys.argv[1]+'\\n');"
+        "time.sleep(60)"
+    )
+    MG.ABORT.set()
+    try:
+        with pytest.raises(MG.Aborted):
+            MG.run_step(
+                [sys.executable, "-c", code, str(f)],
+                env=dict(os.environ),
+                log_file=tmp_path / "l.log",
+                label="sleep",
+                poll_s=0.2,
+            )
+    finally:
+        MG.ABORT.clear()
+    assert runs.read_status(f).startswith("failed: stopped: Aborted")
+
+
+def test_lanes_run_in_parallel_and_a_lane_error_stops_the_other() -> None:
+    import threading
+
+    seen: list[tuple[str, int]] = []
+    gate = threading.Event()
+
+    def one(gpu: str, item: int) -> dict[str, Any]:
+        seen.append((gpu, item))
+        if gpu == "1":
+            gate.set()
+            raise watchdog.StallError("lane 1 stalled")
+        gate.wait(5)
+        return {"gpu": gpu, "item": item}
+
+    try:
+        with pytest.raises(watchdog.StallError):
+            MG.run_lanes({"0": [1, 2, 3], "1": [9]}, one)
+        assert MG.ABORT.is_set()
+        assert ("1", 9) in seen and ("0", 3) not in seen
+    finally:
+        MG.ABORT.clear()
+    res = MG.run_lanes({"0": [1, 2], "1": [3]}, lambda g, i: {"g": g, "i": i})
+    assert [r["i"] for r in res] == [1, 2, 3]
+
+
+# ----- the job -----
+
+
+def test_job_writes_report_sources_and_pushes_only_its_own_folders(
+    tree: Path, cfgs, monkeypatch
+) -> None:
+    monkeypatch.delenv(runs.CODE_PIN_ENV, raising=False)
+    monkeypatch.setattr(runs, "pin_code", lambda _repo=None: "f" * 40)
+    gens_seen: list[Any] = []
+
+    def fake_generate(passes, root, *_a):
+        gens_seen.extend(passes)
+        out = []
+        for i, p in enumerate(passes):
+            g = _job(root, f"main-gen-{p.arm}-s{p.seed}-{i}", runs.DONE)
+            _json(g / "gen_summary.json", {"n": 12, "cap_hits": 0, "empty": 0})
+            out.append(
+                {
+                    **MG.asdict(p),
+                    "gen_run": g.name,
+                    "result": "done",
+                    "n": 12,
+                    "cap_hits": 1 if i == 0 else 0,
+                    "empty": 0,
+                }
+            )
+        return out
+
+    def fake_score(gen_ids, *_a):
+        return [{"gen_run": g, "score_run": f"sc-{g}", "result": "done"} for g in gen_ids]
+
+    def fake_step(cmd, **_kw):
+        assert cmd[2] == "vlsft.d023_read" and cmd[cmd.index("--mode") + 1] == "final"
+        assert len(cmd[cmd.index("--score") + 1 :]) == 10
+        return tree / "analysis" / "main-d023read-x", 1.0
+
+    pushed: list[str] = []
+    monkeypatch.setattr(MG, "generate_all", fake_generate)
+    monkeypatch.setattr(MG, "score_all", fake_score)
+    monkeypatch.setattr(MG, "run_step", fake_step)
+    monkeypatch.setattr(MG, "push_all", lambda _root, ids: pushed.extend(ids))
+    a = MG.argparse.Namespace(
+        stage="V", gpus=["0", "1"], f6_tag=None, no_score=False, score_from=None, no_push=False
+    )
+    assert MG.main_gen_job(cfgs, tree, a) == 0
+    aid = pushed[-1]
+    folder = tree / "analysis" / aid
+    assert aid.startswith("main-mgenv-") and runs.read_status(folder) == runs.DONE
+    rec = json.loads((folder / "main_gen_result.json").read_text("utf-8"))
+    assert len(rec["gens"]) == 15 and len(rec["scores"]) == 15
+    assert rec["cap_read"][0]["cap_hits"] == 1
+    assert not any(p.startswith("main-train") or p.startswith("main-nll") for p in pushed)
+    assert "main-d023read-x" in pushed and len(pushed) == 15 + 15 + 1 + 1
+    src = (folder / "SOURCES").read_text("utf-8").split()
+    assert any(s.startswith("main-train-A1-s1000") for s in src)
+    assert "D-093 cap-hit read" in (folder / "main_gen_summary.txt").read_text("utf-8")
+
+
+def test_no_score_then_score_from(tree: Path, cfgs, monkeypatch) -> None:
+    monkeypatch.setattr(runs, "pin_code", lambda _repo=None: "f" * 40)
+    monkeypatch.setattr(MG, "push_all", lambda *_a: None)
+
+    def fake_generate(passes, *_a):
+        return [
+            {
+                **MG.asdict(p),
+                "gen_run": f"g{i}",
+                "result": "done",
+                "n": 12,
+                "cap_hits": 0,
+                "empty": 0,
+            }
+            for i, p in enumerate(passes)
+        ]
+
+    scored: list[str] = []
+
+    def fake_score(gen_ids, *_a):
+        scored.extend(gen_ids)
+        return [{"gen_run": g, "score_run": f"s-{g}", "result": "done"} for g in gen_ids]
+
+    monkeypatch.setattr(MG, "generate_all", fake_generate)
+    monkeypatch.setattr(MG, "score_all", fake_score)
+    monkeypatch.setattr(MG, "run_step", lambda *_a, **_k: (tree / "analysis" / "main-d023-y", 1))
+    ns = {"stage": "V", "gpus": ["0"], "f6_tag": None, "no_push": True}
+    assert (
+        MG.main_gen_job(cfgs, tree, MG.argparse.Namespace(**ns, no_score=True, score_from=None))
+        == 0
+    )
+    first = sorted((tree / "analysis").glob("main-mgenv-*"))[-1].name
+    assert not scored
+    import time as _t
+
+    _t.sleep(1.1)  # a new analysis ID (second resolution)
+    assert (
+        MG.main_gen_job(cfgs, tree, MG.argparse.Namespace(**ns, no_score=False, score_from=first))
+        == 0
+    )
+    assert len(scored) == 15
+    second = sorted((tree / "analysis").glob("main-mgenv-*"))[-1]
+    rec = json.loads((second / "main_gen_result.json").read_text("utf-8"))
+    assert rec["score_from"] == first and rec["d023"] == "`main-d023-y`"
+    # scoring the same job twice is refused
+    _t.sleep(1.1)
+    assert (
+        MG.main_gen_job(
+            cfgs, tree, MG.argparse.Namespace(**ns, no_score=False, score_from=second.name)
+        )
+        == 1
+    )
+
+
+def test_a_failed_pass_fails_the_job_but_keeps_and_pushes_the_rest(tree, cfgs, monkeypatch) -> None:
+    monkeypatch.setattr(runs, "pin_code", lambda _repo=None: "f" * 40)
+    pushed: list[str] = []
+    monkeypatch.setattr(MG, "push_all", lambda _root, ids: pushed.extend(ids))
+
+    def fake_generate(passes, *_a):
+        out = [
+            {
+                **MG.asdict(p),
+                "gen_run": f"g{i}",
+                "result": "done",
+                "n": 12,
+                "cap_hits": 0,
+                "empty": 0,
+            }
+            for i, p in enumerate(passes)
+        ]
+        out[3] = {**out[3], "gen_run": None, "result": "failed (see the lane log)"}
+        return out
+
+    monkeypatch.setattr(MG, "generate_all", fake_generate)
+    monkeypatch.setattr(
+        MG,
+        "score_all",
+        lambda ids, *_a: [{"gen_run": g, "score_run": f"s-{g}", "result": "done"} for g in ids],
+    )
+    a = MG.argparse.Namespace(
+        stage="V", gpus=["0"], f6_tag=None, no_score=False, score_from=None, no_push=False
+    )
+    assert MG.main_gen_job(cfgs, tree, a) == 1
+    folder = tree / "analysis" / pushed[-1]
+    assert runs.read_status(folder).startswith("failed: MainGenError")
+    assert len([p for p in pushed if p.startswith("g")]) == 14
+    rec = json.loads((folder / "main_gen_result.json").read_text("utf-8"))
+    assert "not every A1 V primary" in rec["d023"]
+
+
+def test_cli_refuses_test_outputs_without_the_f6_tag() -> None:
+    with pytest.raises(SystemExit, match="F6"):
+        MG.main(["--stage", "T"])
+    with pytest.raises(SystemExit, match="F6"):
+        MG.main(["--stage", "T", "--f6-tag", "abc"])
+    with pytest.raises(SystemExit, match="stage T only"):
+        MG.main(["--stage", "V", "--f6-tag", "a" * 40])
+    with pytest.raises(SystemExit, match="exclude each other"):
+        MG.main(["--stage", "V", "--no-score", "--score-from", "x"])
+    with pytest.raises(SystemExit, match="repeats a card"):
+        MG.main(["--stage", "V", "--gpus", "0", "0"])
+
+
+def test_main_stage_config_reads_only_decided_keys_in_picking(tree: Path, cfgs) -> None:
+    MG.pick_models(cfgs, tree)
+    for cfg in cfgs.values():
+        assert all(cfg.leaf(k) is None or cfg.leaf(k).is_final for k in cfg.keys_read)
+
+
+# ----- train_env: a tiny generation at stage main (CI and server only) -----
+
+
+@pytest.fixture
+def tiny_cases(tmp_path: Path) -> list[Any]:
+    pytest.importorskip("PIL")
+    from fixtures import synth
+    from vlsft.data import cohort, source
+
+    rows = [
+        synth.row(uid, f"Finding {uid}: heart size normal, lungs clear.", f"Impression {uid}.")
+        for uid in range(1, 13)
+    ]
+    sums = synth.write_shards(rows, tmp_path / "shards")
+    return cohort.build_cohort(source.load_rows(tmp_path / "shards", sums)).cases
+
+
+@pytest.mark.train_env
+def test_main_stage_generation_waits_only_for_max_new_tokens(tmp_path, hf_assets, tiny_cases):
+    """D-262: a generation job at stage main refuses while ``generation.max_new_tokens`` is
+    ``candidate``; with that one key decided it runs and every key it read is final (so
+    ``prompt.image_only_user_text`` is not needed by main-run generation)."""
+    torch = pytest.importorskip("torch")
+    import conftest
+    from vlsft import generate as G
+    from vlsft import model as M
+    from vlsft.config import Leaf, NotFinalError, override
+    from vlsft.train import job_config, train_job
+
+    (tmp_path / "runs").mkdir(exist_ok=True)
+    cfg = load_cfg("A1", "main", False)
+    for key, value in (("train.per_device_batch", 2), ("train.num_workers", 0)):
+        override(cfg, key, value, "tiny CPU test")
+    model_dir = hf_assets(conftest.TINY)
+    folder, _, _ = train_job(
+        cfg,
+        tmp_path,
+        "A1",
+        1000,
+        phase="main",
+        stage="train",
+        variant="tiny",
+        model_dir=model_dir,
+        train_cases=tiny_cases[:8],
+        eval_cases=tiny_cases[8:10],
+        inputs={"synthetic": "0" * 64},
+        plan={"steps_per_epoch": 4, "save_steps": 2, "max_steps": 4},
+        report_to=[],
+        device="cpu",
+        dtype=torch.float32,
+    )
+    jcfg, root, arm, seed, meta = job_config(folder)
+    assert (jcfg.pilot, jcfg.peek("run.stage")) == (False, "main")
+    ckpt = folder / "checkpoints" / "checkpoint-4"
+    model, info = M.load_trained(model_dir, ckpt, jcfg, torch.float32, "cpu")
+    proc = M.load_processor(model_dir, jcfg)
+    kw = {
+        "arm": arm,
+        "seed": seed,
+        "phase": meta["phase"],
+        "model": model,
+        "proc": proc,
+        "cases": tiny_cases[8:10],
+        "slice_": "V",
+        "condition": "real",
+        "variant": "img-c4",
+        "inputs": {"synthetic": "0" * 64},
+        "parent_run": folder.name,
+        "checkpoint": "checkpoint-4",
+        "device": "cpu",
+        "extra": info,
+    }
+    assert jcfg.leaf("generation.max_new_tokens").status == "candidate"
+    with pytest.raises(NotFinalError, match=r"generation\.max_new_tokens"):
+        G.gen_job(jcfg, root, **kw)
+    leaf = jcfg.leaf("generation.max_new_tokens")  # as if the user decided it (test only)
+    jcfg.entries[leaf.key] = Leaf(
+        **{**leaf.as_dict(), "key": leaf.key, "status": "decided", "decision": "D-999"}
+    )
+    override(jcfg, "generation.max_new_tokens", 8, "tiny CPU test")
+    gen_folder, rows = G.gen_job(jcfg, root, **kw)
+    assert gen_folder.name.startswith("main-gen-A1-s1000-img-c4-") and len(rows) == 2
+    assert all(jcfg.leaf(k) is None or jcfg.leaf(k).is_final for k in jcfg.keys_read)
+    assert "prompt.image_only_user_text" not in jcfg.keys_read

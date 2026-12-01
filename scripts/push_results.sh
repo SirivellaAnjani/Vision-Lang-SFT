@@ -50,6 +50,8 @@ ALLOW_EXACT=(
   # model outputs only; references.jsonl itself is never copied.
   monitor_scores.csv score_header.json reference_sha256.csv monitor_copy.csv reference_copy.csv
   copy_header.json p7_monitor.json p7_monitor_report.md
+  # Main-run generation + scoring driver (track main-gen-score): run IDs, checkpoints, counts.
+  main_gen_result.json
 )
 ALLOW_GLOBS=('scores*.jsonl' '*_summary.txt' 'p*_result.json')
 # Never pushed, whatever the lists above say: report text, images or per-case dataset tables

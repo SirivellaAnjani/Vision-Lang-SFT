@@ -29,6 +29,10 @@ VARIANT_RE = re.compile(r"^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$")
 WHAT_RE = re.compile(r"^[a-z0-9]+$")
 CFG6_RE = re.compile(r"^[0-9a-f]{6}$")
 
+# Rule 36 (track main-gen-score): a driver that watches a job sets this to a file; every job folder
+# created in that process is appended to it, so a stopped job's folder can be marked failed.
+# The same variable as score/vlsft_score/job.py's announce (which writes one path).
+ANNOUNCE_ENV = "VLSFT_JOB_ANNOUNCE"
 STATUS_FILE = "STATUS"
 SOURCES_FILE = "SOURCES"
 RUNNING = "running"
@@ -112,6 +116,10 @@ def create_job_folder(parent: Path, job_id: str) -> Path:
     folder = parent / job_id
     folder.mkdir(exist_ok=False)
     set_status(folder, RUNNING)
+    announce = os.environ.get(ANNOUNCE_ENV, "").strip()
+    if announce:  # rule 36: a watching driver can mark this folder failed if it stops the job
+        with Path(announce).open("a", encoding="utf-8") as fh:
+            fh.write(f"{folder}\n")
     return folder
 
 
