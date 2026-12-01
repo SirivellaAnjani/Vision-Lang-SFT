@@ -86,7 +86,8 @@ def read_sheet(edits: Sequence[pc.Edit], refs: Mapping[str, str], where: str) ->
     ]
     for i, e in enumerate(edits, 1):
         cells = [e.original, refs[e.uid], e.edited]
-        cells = [c.replace("|", "\\|").replace("\n", " ") for c in cells]
+        # every line break (CR, U+2028, NEL, ...) becomes a space, so a row stays one line (D-200)
+        cells = [" ".join(c.replace("|", "\\|").splitlines()) for c in cells]
         lines.append(
             f"| {i} | {e.kind.upper()} | {TIER[e.kind]} | {e.uid} | {cells[0]} | {cells[1]} | "
             f"{cells[2]} |  |"
