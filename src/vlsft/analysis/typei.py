@@ -37,6 +37,8 @@ from vlsft.stats.multiplicity import TOST_METHODS, holm
 from vlsft.stats.resample import draw_indices
 
 GateFn = Callable[[str, float], Mapping[str, Any]]
+# D-242-style condition: (metric, "models" | "procedure", level) -> {"holds": bool, ...} or None
+ConditionFn = Callable[[str, str, float], "Mapping[str, Any] | None"]
 PERM_BATCH = 10_000  # same batch as vlsft.stats.params (memory bound only)
 
 
@@ -107,6 +109,7 @@ def contrast_core(
     trusted: Mapping[str, bool] | None = None,
     models_p: Mapping[str, float] | None = None,
     gate_fn: GateFn | None = None,
+    condition_fn: ConditionFn | None = None,
     perm_batch: int = PERM_BATCH,
 ) -> dict[str, Any]:
     """Both claim levels for one contrast. ``deltas[m]`` is (n, S) for the two-level view, and its
@@ -165,6 +168,10 @@ def contrast_core(
         gate_proc = gate_fn(m, level_proc) if gate_fn else None
         mom_ci = mom.interval(moms[m], level_proc)
         within_proc = pt["verdict"] == "equivalent"
+        cond_m = condition_fn(m, "models", level_models) if condition_fn else None
+        cond_p = condition_fn(m, "procedure", level_proc) if condition_fn else None
+        if cond_p is not None and not cond_p["holds"]:
+            within_proc = False  # D-242 removes the procedure pass too; it never creates one
         margin = _margin_rows(row.tost_interval, margins[m], strict[m], grids[m])
         ci95 = V.ci95_note(level_models, row.tost_interval["studentized"], row.ci, margins[m])
         sig_models = bool(sup_models.rejected[j]) and trust[m]
@@ -181,6 +188,7 @@ def contrast_core(
             strict=margin["strict"],
             degenerate_note=row.degenerate_note,
             untrusted=not trust[m],
+            override=cond_m.get("override") if cond_m is not None and not cond_m["holds"] else None,
         )
         out[m] = {
             "n_complete": row.n_complete,
@@ -223,6 +231,7 @@ def contrast_core(
             "degenerate_note": row.degenerate_note,
             "trusted": trust[m],
             "wording": words,
+            "condition": {"models": cond_m, "procedure": cond_p} if condition_fn else None,
         }
         if rng_two_level is not None:
             out[m]["two_level"] = two_level_interval(
@@ -290,6 +299,7 @@ def type_i(
     form: str | None = None,
     trusted: Mapping[str, bool] | None = None,
     gate_fn: GateFn | None = None,
+    condition_fn: ConditionFn | None = None,
     perm_batch: int = PERM_BATCH,
 ) -> dict[str, Any]:
     """The type (i) table (or any within-model contrast with another comparator cell, e.g. a
@@ -317,6 +327,7 @@ def type_i(
         moms=moms,
         trusted=trusted,
         gate_fn=gate_fn,
+        condition_fn=condition_fn,
         perm_batch=perm_batch,
     )
     out["contrast"] = {

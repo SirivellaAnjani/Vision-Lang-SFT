@@ -26,7 +26,7 @@ import numpy as np
 from scipy import stats as sps
 
 from vlsft.analysis.table import BT, IMAGE, LOWER_IS_BETTER, Cell, Table, complete_cases
-from vlsft.analysis.typei import PERM_BATCH, GateFn, contrast_core
+from vlsft.analysis.typei import PERM_BATCH, ConditionFn, GateFn, contrast_core
 from vlsft.stats import mom
 from vlsft.stats.errors import StatsError
 
@@ -83,6 +83,7 @@ def type_ii(
     form: str | None = None,
     trusted: Mapping[str, bool] | None = None,
     gate_fn: GateFn | None = None,
+    condition_fn: ConditionFn | None = None,
     perm_batch: int = PERM_BATCH,
 ) -> dict[str, Any]:
     groups = table.cases.group
@@ -126,6 +127,7 @@ def type_ii(
         trusted=trusted,
         models_p=p252,
         gate_fn=gate_fn,
+        condition_fn=condition_fn,
         perm_batch=perm_batch,
     )
     for m in metrics:

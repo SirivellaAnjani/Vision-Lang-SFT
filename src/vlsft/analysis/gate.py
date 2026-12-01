@@ -301,3 +301,49 @@ def make_gate_fn(
         return cache[key]
 
     return fn
+
+
+def restrict(pert: Perturbed, mask: np.ndarray, *, rate: float) -> Perturbed:
+    """The pooled perturbation run restricted to a subset of cases (D-245: one perturbation run,
+    restricted to each direction): edits outside the subset are dropped, N is the subset's size
+    and n_inj = ceil(rate x N) for the per-direction "dose not reached" (§10)."""
+    m = np.asarray(mask, dtype=bool)
+    keep = m[:, None]
+    n = int(m.sum())
+    n_inj, _ = quotas(n, rate)
+    return Perturbed(
+        values=np.where(keep, pert.values, np.nan),
+        edited=pert.edited & keep,
+        kind=np.where(keep, pert.kind, None),
+        n_inj=n_inj,
+        N=n,
+    )
+
+
+def make_masked_gate_fn(
+    originals: Mapping[str, np.ndarray],
+    perturbed: Mapping[str, Perturbed],
+    groups: np.ndarray,
+    idx: np.ndarray,
+    margins: Mapping[str, float],
+    *,
+    rate: float,
+) -> Callable[[str, float, np.ndarray, np.ndarray | None], dict[str, Any]]:
+    """``gate_fn(metric, level, case_mask, direction_mask)`` for the mismatched family (D-245)."""
+
+    def fn(metric: str, level: float, case_mask: np.ndarray, direction: np.ndarray | None):
+        pert = perturbed[metric]
+        if direction is not None:
+            pert = restrict(pert, direction, rate=rate)
+        return gate(
+            metric,
+            originals[metric],
+            pert,
+            case_mask,
+            groups,
+            idx,
+            delta=margins[metric],
+            level=level,
+        )
+
+    return fn
