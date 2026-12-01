@@ -56,6 +56,9 @@ ALLOW_EXACT=(
   copy_header.json p7_monitor.json p7_monitor_report.md
   # Main-run generation + scoring driver (track main-gen-score): run IDs, checkpoints, counts.
   main_gen_result.json
+  # Ablation A26 adaptive fine-tuning eval & analysis (D-229, D-230, D-232; aft_trace.jsonl and
+  # aft_summary.json already listed above): numbers, epochs, run IDs, tables only; no report text.
+  aft_eval_result.json aft_analysis_result.json aft_analysis_report.md
 )
 ALLOW_GLOBS=('scores*.jsonl' '*_summary.txt' 'p*_result.json')
 # Never pushed, whatever the lists above say: report text, images or per-case dataset tables

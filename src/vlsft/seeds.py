@@ -31,15 +31,23 @@ USE_INDEX: Mapping[str, Mapping[str, int]] = {
         "p7_monitor": 6,  # P7 monitor extras + pick stability (bt-monitor-score, 2026-11-27)
         "d023_case_bootstrap": 7,  # D-231 D-023 read (track m6, appended 2026-11-27)
         "p8_extras": 8,  # P8 medoid triad + D-086 1.05 readouts (track p8-guards, 2026-11-30)
-        # Final analysis (track final-analysis-code, appended 2026-11-30). One index draw per
-        # contrast family, shared by every interval of that family (I-R2): type (i) keeps
-        # final_intervals; the gate, the C-2 split, the views and section 7.5a reuse their family's.
-        "type_ii": 9,  # D-135 type (ii) case-level intervals and TOST (Bt vs A1)
-        "mismatched": 10,  # D-134/D-245 pooled real-vs-donor family (D-037 groups)
-        "mismatched_donor": 11,  # D-245 donor-cluster bootstraps (per direction, invariance)
-        "two_level": 12,  # D-126 item 3 two-level (group x seed) sensitivity view
+        "a26_ablation": 9,  # A26 adaptive fine-tuning paired analysis (D-229, 2026-12-01)
+        # Final analysis (track final-analysis-code, appended after a26_ablation on gem-main).
+        # One index draw per contrast family, shared by every interval of that family (I-R2):
+        # type (i) keeps final_intervals; the gate, C-2 split, views, and §7.5a reuse
+        # their family's.
+        "type_ii": 10,  # D-135 type (ii) case-level intervals and TOST (Bt vs A1)
+        "mismatched": 11,  # D-134/D-245 pooled real-vs-donor family (D-037 groups)
+        "mismatched_donor": 12,  # D-245 donor-cluster bootstraps (per direction, invariance)
+        "two_level": 13,  # D-126 item 3 two-level (group x seed) sensitivity view
     },
-    "permutation": {"sign_flip_confirmatory": 0, "helped_hurt": 1, "mismatched_family": 2, "n5": 3},
+    "permutation": {
+        "sign_flip_confirmatory": 0,
+        "helped_hurt": 1,
+        "mismatched_family": 2,
+        "n5": 3,
+        "a26_ablation": 4,  # A26 adaptive fine-tuning paired analysis (D-229, 2026-12-01)
+    },
     "positive_control": {"injection": 0, "read_sample": 1},  # D-147; 1: D-212 (the D-200 read)
     "power_grid": {"simulation": 0, "d023_label": 1, "d023_seed_shift": 2},  # D-153; 1-2: D-231
     "n5_control": {"draw": 0},  # plan v5 N5 note
