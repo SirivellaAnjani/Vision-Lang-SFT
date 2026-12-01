@@ -30,18 +30,57 @@ SPLIT_OF_SLICE = {"R": "R", "V": "V", "T10": "T", "T20": "T"}
 log = logging.getLogger("generate")
 
 
-def decoding(cfg: Any) -> dict[str, Any]:
-    """Every decoding setting passed explicitly; the shipped generation_config samples (D-086)."""
+RP_ALLOWED_OVERRIDES = (1.05,)  # D-086: the pre-registered V comparison; 1.0 stays primary
+
+
+def decoding(cfg: Any, repetition_penalty: float | None = None) -> dict[str, Any]:
+    """Every decoding setting passed explicitly; the shipped generation_config samples (D-086).
+    ``repetition_penalty`` overrides the config only for D-086's 1.05 comparison pass."""
     if cfg.get("generation.batch_size") != 1:
         raise SystemExit("generation.batch_size must be 1 (D-072)")
+    rp = cfg.get("generation.repetition_penalty")
+    if repetition_penalty is not None:
+        if repetition_penalty not in RP_ALLOWED_OVERRIDES:
+            raise SystemExit(f"--repetition-penalty {repetition_penalty}: only 1.05 (D-086)")
+        rp = repetition_penalty
     return {
         "do_sample": False,
         "num_beams": 1,
         "max_new_tokens": cfg.get("generation.max_new_tokens"),
-        "repetition_penalty": cfg.get("generation.repetition_penalty"),
+        "repetition_penalty": rp,
         "temperature": None,
         "use_cache": True,
     }
+
+
+def rp_variant(repetition_penalty: float | None) -> str:
+    """The run-ID variant suffix of a 1.05 pass (``-rp105``); empty for the primary 1.0."""
+    if repetition_penalty is None:
+        return ""
+    return "-rp" + f"{repetition_penalty:g}".replace(".", "")
+
+
+def repeat_variant(repeat: int | None) -> str:
+    """An intentional repeat pass's run-ID suffix ``-r<N>`` (code/CLAUDE.md "Names"; D-073's
+    identical-settings rerun). ``None`` for the first pass; a repeat number is >= 2."""
+    if repeat is None:
+        return ""
+    if repeat < 2:
+        raise SystemExit(
+            f"--repeat {repeat}: a repeat number is 2 or more (the first pass has none)"
+        )
+    return f"-r{repeat}"
+
+
+def effective_generation_config(model: Any, dec: Mapping[str, Any]) -> dict[str, Any]:
+    """D-086: the config ``generate`` actually runs with (the shipped one merged with our
+    keywords, transformers 4.57.6), checked against the keywords for the settings that count."""
+    gc, _ = model._prepare_generation_config(None, **dict(dec))
+    eff = gc.to_dict()
+    for k in ("do_sample", "num_beams", "max_new_tokens", "repetition_penalty"):
+        if eff.get(k) != dec[k]:
+            raise SystemExit(f"effective generation config {k}={eff.get(k)!r}, passed {dec[k]!r}")
+    return eff
 
 
 def amp_context(device: str, enabled: bool) -> Any:
@@ -68,6 +107,122 @@ def encode(proc: Any, row: Mapping[str, Any]) -> Any:
         return_tensors="pt",
         add_special_tokens=False,
     )
+
+
+class InputCheckError(RuntimeError):
+    """A generation input breaks D-209's always-on check: a bug (D-052), never a result."""
+
+
+def check_input_ids(
+    ids: Sequence[int],
+    *,
+    n_images: int,
+    has_pixels: bool,
+    grid: Sequence[Sequence[int]] | None,
+    image_pad_id: int,
+    merge_size: int,
+    noimg_ids: Sequence[int] | None,
+    case_id: Any,
+) -> int:
+    """D-209 for one generation input; returns its image-token count.
+
+    With an image: pixel values present, one ``image_grid_thw`` row per image, and exactly
+    sum(t*h*w) / merge_size**2 image tokens in ``input_ids`` (> 0); the same case's input with the
+    image withheld (``noimg_ids``) has no image token and differs. Without an image: no pixels,
+    no grid, no image token."""
+    pads = sum(1 for t in ids if t == image_pad_id)
+    if not n_images:
+        if has_pixels or grid is not None or pads:
+            raise InputCheckError(
+                f"case {case_id}: a no-image input carries image content "
+                f"(pixels {has_pixels}, grid {grid}, {pads} image tokens)"
+            )
+        return 0
+    if not has_pixels or grid is None:
+        raise InputCheckError(f"case {case_id}: an image input without pixel values or grid")
+    if len(grid) != n_images:
+        raise InputCheckError(f"case {case_id}: {len(grid)} grid rows for {n_images} image(s)")
+    want = sum(int(t) * int(h) * int(w) for t, h, w in grid) // (merge_size * merge_size)
+    if pads == 0 or pads != want:
+        raise InputCheckError(
+            f"case {case_id}: {pads} image tokens in input_ids; the grid {grid} needs {want}"
+        )
+    if noimg_ids is None:
+        raise InputCheckError(f"case {case_id}: no image-withheld input to compare against")
+    if image_pad_id in noimg_ids:
+        raise InputCheckError(f"case {case_id}: the image-withheld input has image tokens")
+    if list(noimg_ids) == list(ids):
+        raise InputCheckError(f"case {case_id}: the image and image-withheld inputs are equal")
+    return pads
+
+
+def input_checker(proc: Any) -> Callable[[Mapping[str, Any], Any], int]:
+    """D-209: the always-on check ``generate`` runs on every input before the model."""
+    pad_id = proc.tokenizer.convert_tokens_to_ids(M.IMAGE_PAD)
+    merge = int(proc.image_processor.merge_size)
+
+    def check(row: Mapping[str, Any], enc: Any) -> int:
+        n_images = len(row["images"])
+        pv = enc.get("pixel_values")
+        g = enc.get("image_grid_thw")
+        noimg = None
+        if n_images:  # same prompt text in every condition (prompts.user_text), image removed
+            noimg = encode(proc, {**row, "images": []})["input_ids"][0].tolist()
+        return check_input_ids(
+            enc["input_ids"][0].tolist(),
+            n_images=n_images,
+            has_pixels=pv is not None and int(pv.numel()) > 0,
+            grid=None if g is None else g.tolist(),
+            image_pad_id=pad_id,
+            merge_size=merge,
+            noimg_ids=noimg,
+            case_id=row["case_id"],
+        )
+
+    return check
+
+
+class MedoidMismatch(RuntimeError):
+    """The medoid input differs from ``medoid-v1/medoid.json`` (D-185)."""
+
+
+def check_medoid_input(
+    row: Mapping[str, Any], grid: Sequence[Sequence[int]] | None, medoid: Mapping[str, Any]
+) -> None:
+    """D-185: every medoid row carries the medoid's id and exactly ``medoid.json``'s grid."""
+    if row["input_condition"] != "medoid" or row["medoid_id"] != int(medoid["medoid_uid"]):
+        raise MedoidMismatch(
+            f"case {row['case_id']}: condition {row['input_condition']!r}, medoid_id "
+            f"{row['medoid_id']!r}; medoid.json has uid {medoid['medoid_uid']}"
+        )
+    want = [[int(x) for x in medoid["grid"]]]
+    got = None if grid is None else [[int(x) for x in g] for g in grid]
+    if got != want:
+        raise MedoidMismatch(
+            f"case {row['case_id']}: the processor's image_grid_thw {got} != medoid.json's {want}"
+        )
+
+
+def load_medoid(cfg: Any, server_root: Path, cases: Iterable[Any]) -> tuple[Any, dict[str, Any]]:
+    """The frozen ``medoid-v1`` record and the medoid's case (its bytes hash-checked; D-185)."""
+    from vlsft import frozen
+    from vlsft.data import cohort
+
+    pin = cfg.get("frozen.medoid")
+    folder = frozen.load_frozen(
+        server_root / "data" / "processed", pin["name"], pin["version"], pin["sha256"]
+    )
+    rec = json.loads((folder / "medoid.json").read_text("utf-8"))
+    uid = int(rec["medoid_uid"])
+    hit = [c for c in cases if c.uid == uid]
+    if len(hit) != 1:
+        raise MedoidMismatch(f"medoid uid {uid}: {len(hit)} matching cases loaded")
+    case = hit[0]
+    if case.frontal_bytes_sha256 != rec["frontal_bytes_sha256"]:
+        raise MedoidMismatch(f"medoid uid {uid}: frontal bytes differ from medoid.json")
+    if cohort.bytes_sha256(case.frontal) != rec["frontal_bytes_sha256"]:
+        raise MedoidMismatch(f"medoid uid {uid}: frontal bytes hash differs from medoid.json")
+    return case, rec
 
 
 def noimg_checker(proc: Any, cases: Sequence[Any]) -> Callable[[Mapping[str, Any], Any], None]:
@@ -103,14 +258,17 @@ def generate(
     amp: bool = False,
     check: Callable[[Mapping[str, Any], Any], None] | None = None,
 ) -> list[dict[str, Any]]:
-    """Greedy, one case at a time. ``check(row, enc)`` runs on each input before the model."""
+    """Greedy, one case at a time. Every input passes D-209's check (always on), then
+    ``check(row, enc)`` if given, before the model sees it."""
     import torch
 
     eos = model.generation_config.eos_token_id
     eos = {eos} if isinstance(eos, int) else set(eos or [])
+    d209 = input_checker(proc)
     out = []
     for r in rows:
         enc = encode(proc, r)
+        n_image_tokens = d209(r, enc)
         if check is not None:
             check(r, enc)
         enc = enc.to(device)
@@ -124,6 +282,7 @@ def generate(
                 "output": proc.tokenizer.decode(new, skip_special_tokens=True),
                 "hit_cap": len(new) >= dec["max_new_tokens"] and (not new or new[-1] not in eos),
                 "seconds": round(time.perf_counter() - t0, 3),
+                "image_tokens": n_image_tokens,
             }
         )
     return out
@@ -141,8 +300,16 @@ def generation_rows(
     cases: Sequence[Any],
     outs: Sequence[Mapping[str, Any]],
     dec: Mapping[str, Any],
+    medoid: Any | None = None,
 ) -> list[dict[str, Any]]:
-    with_image = condition == "real"
+    if (condition == "medoid") != (medoid is not None):
+        raise MedoidMismatch("the medoid case is given exactly for the medoid condition")
+
+    def image_id(c: Any) -> str | None:
+        if medoid is not None:
+            return str(medoid.frontal_bytes_sha256)
+        return c.frontal_bytes_sha256 if condition == "real" else None
+
     return [
         {
             "schema_version": schema.SCHEMA_VERSION,
@@ -156,9 +323,9 @@ def generation_rows(
             "input_condition": condition,
             "donor_pass": None,
             "donor_case_id": None,
-            "frontal_image_id": c.frontal_bytes_sha256 if with_image else None,
+            "frontal_image_id": image_id(c),
             "flipped": False,
-            "medoid_id": None,
+            "medoid_id": None if medoid is None else str(medoid.uid),
             "output": o["output"],
             "n_new_tokens": len(o["ids"]),
             "hit_cap": o["hit_cap"],
@@ -188,8 +355,13 @@ def gen_job(
     checkpoint: str | None,
     device: str = "cuda",
     extra: Mapping[str, Any] | None = None,
+    medoid: tuple[Any, Mapping[str, Any]] | None = None,
+    repetition_penalty: float | None = None,
 ) -> tuple[Path, list[dict[str, Any]]]:
-    """Write one generation pass to its own run folder (D-144)."""
+    """Write one generation pass to its own run folder (D-144). ``medoid`` = (the medoid's case,
+    its ``medoid.json`` record) from ``load_medoid``, for the medoid condition only (D-185)."""
+    if (condition == "medoid") != (medoid is not None):
+        raise MedoidMismatch("a medoid pass needs load_medoid's (case, record), and only it")
     run_id = runs.build_run_id(
         phase=phase, stage="gen", arm=arm, seed=seed, variant=variant, cfg6=cfg.cfg6()
     )
@@ -200,6 +372,8 @@ def gen_job(
     try:
         if noimg:  # inside try: a bad golden file still ends in STATUS failed
             inputs = {**inputs, **NT.golden_input_hash()}
+        if medoid is not None:  # the frozen medoid-v1 pin (D-185) goes in the manifest
+            inputs = {**inputs, "medoid/SHA256SUMS": cfg.get("frozen.medoid")["sha256"]}
         manifest.write_manifest(
             folder,
             cfg,
@@ -211,7 +385,13 @@ def gen_job(
             parent_run=parent_run,
             checkpoint=checkpoint,
         )
-        dec = decoding(cfg)
+        dec = decoding(cfg, repetition_penalty)
+        if repetition_penalty is not None:
+            log.info("D-086 comparison pass: repetition_penalty %s (1.0 stays primary)", dec)
+        eff = effective_generation_config(model, dec)
+        (folder / "effective_generation_config.json").write_text(
+            json.dumps(eff, indent=2, sort_keys=True, default=str) + "\n", "utf-8"
+        )
         amp = bool(cfg.get("generation.autocast_bf16"))
         check = None
         if noimg:  # C-1: every input checked before any generation, then again in the loop
@@ -219,8 +399,25 @@ def gen_job(
             for r in M.iter_rows(cases, arm, condition):
                 check(r, encode(proc, r))
             log.info("no-image template check passed on %d inputs (%s)", len(cases), NT.GOLDEN_NAME)
+        m_case = None
+        if medoid is not None:  # D-185: every medoid input has medoid.json's id and grid
+            m_case, m_rec = medoid
+
+            def medoid_check(r: Mapping[str, Any], enc: Any) -> None:
+                g = enc.get("image_grid_thw")
+                check_medoid_input(r, None if g is None else g.tolist(), m_rec)
+
+            check = medoid_check
+
+            log.info("medoid pass: uid %s, grid %s (medoid-v1)", m_case.uid, m_rec["grid"])
         outs = generate(
-            model, proc, M.iter_rows(cases, arm, condition), device, dec, amp=amp, check=check
+            model,
+            proc,
+            M.iter_rows(cases, arm, condition, medoid=m_case),
+            device,
+            dec,
+            amp=amp,
+            check=check,
         )
         rows = generation_rows(
             run_id=run_id,
@@ -233,19 +430,38 @@ def gen_job(
             cases=cases,
             outs=outs,
             dec=dec,
+            medoid=m_case,
         )
         schema.write_generations(folder / "generations.jsonl", rows)
         summary = {
             "n": len(rows),
+            "input_check_d209": f"passed on {len(outs)} inputs",
+            "image_tokens": sorted({o["image_tokens"] for o in outs}),
             "cap_hits": sum(r["hit_cap"] for r in rows),
             "empty": sum(not r["output"].strip() for r in rows),
             "autocast_bf16": amp,
+            "repetition_penalty": dec["repetition_penalty"],
             **(extra or {}),
         }
         (folder / "gen_summary.json").write_text(json.dumps(summary, indent=2) + "\n", "utf-8")
         runs.set_status(folder, runs.DONE)
     except BaseException as e:
-        runs.set_status(folder, f"failed: {type(e).__name__}: {e}".splitlines()[0][:300])
+        import signal
+        import threading
+
+        # Mask termination signals during failed-STATUS write so a second signal cannot truncate
+        # STATUS or leave the folder at running (p8-guards recheck3 M1 / m-a).
+        saved_handlers: list[tuple[int, Any]] = []
+        if threading.current_thread() is threading.main_thread():
+            for name in ("SIGINT", "SIGHUP", "SIGTERM"):
+                sig = getattr(signal, name, None)
+                if sig is not None:
+                    saved_handlers.append((sig, signal.signal(sig, signal.SIG_IGN)))
+        try:
+            runs.set_status(folder, f"failed: {type(e).__name__}: {e}".splitlines()[0][:300])
+        finally:
+            for sig, prev in saved_handlers:
+                signal.signal(sig, prev)
         raise
     finally:
         manifest.finalize_manifest(folder, cfg)
@@ -263,8 +479,29 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--slice", default="V", choices=sorted(SPLIT_OF_SLICE))
     p.add_argument("--condition", default=None, help="default: real (A1), no_image (Bt)")
     p.add_argument("--n", type=int, default=None, help="first N cases by uid (default: all)")
+    p.add_argument(
+        "--repetition-penalty",
+        type=float,
+        default=None,
+        help="D-086's V comparison only: 1.05 (default: the config's 1.0)",
+    )
+    p.add_argument(
+        "--repeat",
+        type=int,
+        default=None,
+        help="intentional repeat number (>= 2, e.g. D-073's rerun): run-ID variant gets -r<N>",
+    )
     p.add_argument("--out-file", type=Path, default=None, help="write the job folder path here")
     a = p.parse_args(argv)
+    variant_tail = rp_variant(a.repetition_penalty) + repeat_variant(a.repeat)  # refuses early
+    import signal
+
+    def on_signal(signum: int, _frame: object) -> None:  # a closed window: STATUS failed, not
+        raise KeyboardInterrupt(f"signal {signum}")  # left at running (gen_job's except)
+
+    for name in ("SIGHUP", "SIGTERM"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), on_signal)
     import torch
 
     from vlsft.train import job_config, require_one_gpu
@@ -273,8 +510,12 @@ def main(argv: list[str] | None = None) -> int:
     cfg, root, arm, seed, meta = job_config(a.train_run)
     condition = a.condition or ("real" if M.arm_has_image(arm) else "no_image")
     model_dir = root / "models" / M.MODEL_NAME
-    cases, inputs = M.load_cases(cfg, root, [a.slice])
+    slices = [a.slice] + (["V"] if condition == "medoid" and a.slice != "V" else [])
+    cases, inputs = M.load_cases(cfg, root, slices)
     todo = cases[a.slice][: a.n] if a.n else cases[a.slice]
+    medoid = None
+    if condition == "medoid":  # D-185: the medoid is a V frontal, whatever slice is generated
+        medoid = load_medoid(cfg, root, [c for s in slices for c in cases[s]])
     ckpt = a.train_run / "checkpoints" / a.checkpoint
     model, info = M.load_trained(model_dir, ckpt, cfg, torch.bfloat16, "cuda")
     proc = M.load_processor(model_dir, cfg)
@@ -290,11 +531,13 @@ def main(argv: list[str] | None = None) -> int:
         cases=todo,
         slice_=a.slice,
         condition=condition,
-        variant=f"{schema.CONDITION_TO_VARIANT[condition]}-c{step}",
+        variant=f"{schema.CONDITION_TO_VARIANT[condition]}-c{step}{variant_tail}",
         inputs=inputs,
         parent_run=a.train_run.name,
         checkpoint=a.checkpoint,
         extra=info,
+        medoid=medoid,
+        repetition_penalty=a.repetition_penalty,
     )
     print(f"gen job {folder}: {len(rows)} outputs; merger restore {info}", flush=True)
     if a.out_file:
