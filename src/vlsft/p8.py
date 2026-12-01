@@ -9,7 +9,8 @@ alone with its own command (printed in the report).
    and 8000 (from the P7 result), each at its own lowest-val-loss half-epoch checkpoint (from its F5
    job), asserted to exist as ``checkpoint-<step>``.
 2. **Four V passes** (``vlsft.generate``): each seed with its image (``real``) and without
-   (``no_image``), D-145 type (i). With two GPUs, one seed per GPU in parallel.
+   (``no_image``), D-145 type (i); plus Bt's seed-9000 pass with ``--bt-p7`` (D-113). With two
+   GPUs, one seed per GPU in parallel.
 3. **Gates** (``vlsft.p9gates``), read before scoring (D-113, D-114 item 2). An empty-output
    failure stops P8 (hard gate, D-093); an S4 fire is reported and pauses go/no-go for a bug hunt
    at P9 (D-068), but scoring still runs.
@@ -19,9 +20,10 @@ alone with its own command (printed in the report).
 comparison are not P8 stages: ``python -m vlsft.p8extras --p8 <this P8's ID>`` runs them as their
 own job on P8's models, so an extra pass that fails never costs P8's primary results (rule 27).
 
-**Stall check (rule 36):** every stage job runs under ``vlsft.watchdog`` with a status line about
+**Stall check (rule 36):** every stage job and push is watched (``run_cmd``): a status line about
 every 5 min and a diagnosis after 10 min with no CPU progress; warn only (a stopped generation
-job couldn't mark its own folder, so this driver never stops one).
+job couldn't mark its own folder, so this driver never stops one). SIGHUP/SIGTERM end the driver
+like Ctrl-C, so its folder is marked failed.
 
 **D-196 (2026-11-26):** P8 no longer chooses the split (60/10/30 is fixed), so rule S-1 is not a
 stage here. ``vlsft.s1`` stays for ablation A20 (report-only) and runs alone on P8's folders.
@@ -130,24 +132,102 @@ def pick_models(
 
 
 def run_cmd(
-    cmd: list[str], what: str, *, env: Mapping[str, str] | None, log_dir: Path | None
+    cmd: list[str], what: str, *, env: Mapping[str, str] | None, log_dir: Path | None = None
 ) -> int:
-    """One stage job. With ``log_dir`` (every real driver run): under ``vlsft.watchdog``, warn
-    only (rule 36), its output on screen and in ``log_dir/<what>.log``."""
-    if log_dir is None:
-        return subprocess.run(cmd, cwd=REPO, env=env).returncode
+    """One stage job, watched for stalls (rule 36, warn only): a status line about every 5 min,
+    and after 10 min with no CPU progress in its process tree a warning with ``watchdog``'s
+    diagnosis (process states, kernel wait channels, open lock files), on screen and in this
+    driver's log. The job stays in the driver's process group and its output on the terminal, so
+    Ctrl-C or a closed window reaches it and its own handler marks its run folder (review N1); the
+    driver never stops a job, because it could not mark the job's folder. ``log_dir`` is unused
+    (kept for callers)."""
     from vlsft import watchdog
 
-    rc, _secs = watchdog.run_watched(
-        cmd,
-        env=dict(env if env is not None else os.environ),
-        log_file=log_dir / ("step-" + "".join(ch if ch.isalnum() else "-" for ch in what) + ".log"),
-        cwd=REPO,
-        label=what,
-        say=say,
-        kill_s=float("inf"),  # warn only: a stopped job could not mark its own run folder
-    )
-    return rc
+    del log_dir
+    proc = subprocess.Popen(cmd, cwd=REPO, env=None if env is None else dict(env))
+    stall = watchdog.Stall(watchdog.WARN_S, float("inf"))
+    start = last_status = time.monotonic()
+    try:
+        while True:
+            try:
+                return proc.wait(timeout=watchdog.POLL_S)
+            except subprocess.TimeoutExpired:
+                pass
+            now = time.monotonic()
+            cpu = watchdog.tree_cpu_seconds(proc.pid)
+            verdict = stall.update(cpu, now)
+            if now - last_status >= watchdog.STATUS_S:
+                last_status = now
+                shown = "n/a" if cpu is None else f"{cpu:.0f}"
+                say(
+                    f"[{what}] still running: {(now - start) / 60:.0f} min, CPU {shown} s, "
+                    f"no CPU progress for {stall.idle_s(now) / 60:.0f} min"
+                )
+            if verdict == "warn":
+                say(
+                    f"STALL WARNING [{what}]: no CPU progress for {watchdog.WARN_S / 60:.0f} min "
+                    f"(warn only; the step is not stopped).\n{watchdog.diagnose(proc.pid)}"
+                )
+    except BaseException:
+        # Ctrl-C / a signal: the job got the same signal (same process group); give it time
+        # to mark its own folder, then make sure it is not left holding a GPU.
+        try:
+            proc.wait(timeout=watchdog.KILL_WAIT_S)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+        raise
+
+
+class heartbeat:
+    """In-process steps (NFS reads, hashing, bootstrap) watched like a job (rule 36, warn only):
+    a thread prints a status line about every 5 min and warns after 10 min with no CPU progress
+    in this process."""
+
+    def __init__(self, what: str) -> None:
+        import threading
+
+        self.what = what
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        from vlsft import watchdog
+
+        stall = watchdog.Stall(watchdog.WARN_S, float("inf"))
+        start = last_status = time.monotonic()
+        while not self.stop.wait(watchdog.POLL_S):
+            now = time.monotonic()
+            cpu = time.process_time()
+            verdict = stall.update(cpu, now)
+            if now - last_status >= watchdog.STATUS_S:
+                last_status = now
+                say(f"[{self.what}] still running: {(now - start) / 60:.0f} min, CPU {cpu:.0f} s")
+            if verdict == "warn":
+                say(
+                    f"STALL WARNING [{self.what}]: no CPU progress for "
+                    f"{watchdog.WARN_S / 60:.0f} min (warn only).\n{watchdog.diagnose(os.getpid())}"
+                )
+
+    def __enter__(self) -> heartbeat:
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.stop.set()
+        self.thread.join(timeout=5)
+
+
+def signals_raise() -> None:
+    """SIGHUP (a closed tmux window) and SIGTERM end the driver like Ctrl-C, so its own folder is
+    marked failed in its ``finally`` instead of being left at ``running``."""
+    import signal
+
+    def handler(signum: int, _frame: object) -> None:
+        raise KeyboardInterrupt(f"signal {signum}")
+
+    for name in ("SIGHUP", "SIGTERM"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), handler)
 
 
 def run_step(
@@ -241,18 +321,28 @@ def run_gens(
     cmds: Sequence[tuple[int, list[str], str]],
     gpus: Sequence[str],
     log_dir: Path | None = None,
+    done: list[str] | None = None,
 ) -> list[str]:
-    """One seed per GPU in parallel when two GPUs are given; sequential otherwise."""
+    """One seed per GPU in parallel when two GPUs are given; sequential otherwise. Each finished
+    pass's run ID is appended to ``done`` as it ends, so a caller can record them after a
+    failure (resume, rule 27)."""
     seeds = sorted({s for s, _, _ in cmds}, reverse=True)
     lanes = {s: gpus[i % len(gpus)] for i, s in enumerate(seeds)}
+
+    def one(c: list[str], w: str, env: Mapping[str, str]) -> str:
+        name = run_step(c, w, env=env, log_dir=log_dir).name
+        if done is not None:
+            done.append(name)
+        return name
+
     if len(set(lanes.values())) == 1:
         env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpus[0]}
-        return [run_step(c, w, env=env, log_dir=log_dir).name for _, c, w in cmds]
+        return [one(c, w, env) for _, c, w in cmds]
     from concurrent.futures import ThreadPoolExecutor
 
     def lane(seed: int) -> list[str]:
         env = {**os.environ, "CUDA_VISIBLE_DEVICES": lanes[seed]}
-        return [run_step(c, w, env=env, log_dir=log_dir).name for s, c, w in cmds if s == seed]
+        return [one(c, w, env) for s, c, w in cmds if s == seed]
 
     with ThreadPoolExecutor(len(seeds)) as ex:
         results = list(ex.map(lane, seeds))
@@ -409,7 +499,7 @@ def p8_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
     if code == 0 and not a.no_push:
         push = REPO / "scripts" / "push_results.sh"
         for rid in [*rec["gens"], *rec["bt_gens"], rec["gates"], rec["score"], aid]:
-            if subprocess.run(["bash", str(push), rid]).returncode:
+            if run_cmd(["bash", str(push), rid], f"push {rid}", env=None):
                 say(f"push of {rid} failed: push it alone with bash scripts/push_results.sh {rid}")
     print(report(rec), flush=True)
     return code
@@ -428,6 +518,7 @@ def main(argv: list[str] | None = None) -> int:
     a = p.parse_args(argv)
     from vlsft.train import load_cfg
 
+    signals_raise()
     cfg = load_cfg("A1")
     root = a.server_root or Path(cfg.get("paths.server_root"))
     return p8_job(cfg, root, a)

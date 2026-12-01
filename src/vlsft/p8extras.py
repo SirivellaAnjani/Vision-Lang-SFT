@@ -19,10 +19,15 @@ one M5 job and Bt's 1.0 pass in another (P8 never scores Bt), then reads the str
 form of those and P8's own scoring job. A failure here never touches P8's folders (rule 27).
 Every step runs under ``vlsft.watchdog`` (rule 36, warn only). Bootstrap: 10,000
 duplicate-group resamples (D-100's unit), stream ``bootstrap/p8_extras``.
-Cost: 5 extra V passes (A1 medoid and 1.05 real + no-image per pilot seed, plus Bt 1.05 at
-seed 9000) of ≈ 320 cases at batch 1, and their GREEN scoring.
+Cost: 7 extra V passes (per pilot seed, A1 medoid and A1 1.05 real + no-image; plus Bt 1.05 at
+seed 9000) of ≈ 320 cases at batch 1, their GREEN scoring, and the scoring of Bt's 1.0 pass.
 
     python -m vlsft.p8extras --p8 <P8 analysis ID> --gpus 0 1
+
+Resume (rule 27): a failed run's record (``p8extras_record.json``) names the passes and scoring
+jobs that finished; pass them back so nothing done is redone:
+
+    python -m vlsft.p8extras --p8 <ID> --gens <extra gen IDs ...> [--scores <score IDs ...>]
 """
 
 from __future__ import annotations
@@ -269,9 +274,11 @@ def rp_readout(
         groups = [int(group_of[i]) for i in ids]
         out["delta_change"][label] = dict(zip(PRIMARIES, interval(mat, groups, rng), strict=True))
 
+    bt_seeds = {s for a, s, _ in pairs if a == "Bt"}  # P8 runs Bt at seed 9000 only (D-113)
     for s in sorted({s for a, s, _ in pairs if a == "A1"}, reverse=True):
         change(("A1", s, "real"), ("A1", s, "no_image"), f"type (i) A1 s{s}: real - no_image")
-        change(("A1", s, "real"), ("Bt", s, "no_image"), f"type (ii) s{s}: A1 real - Bt")
+        if s in bt_seeds:
+            change(("A1", s, "real"), ("Bt", s, "no_image"), f"type (ii) s{s}: A1 real - Bt")
     rates = [p["rate"] for p in out["passes"].values()]
     moves = [
         m
@@ -303,6 +310,8 @@ def report(res: Mapping[str, Any]) -> str:
     lines = ["# P8 extras: medoid triad and the 1.05 comparison (V, pilot, descriptive)", ""]
     t = res["triad"]
     lines += [f"## Medoid triad (medoid uid {t['medoid_uid']}; D-149, D-185, D-240)", ""]
+    if t.get("off"):
+        lines.append(f"- not run: `{t['off']}` is false for this arm")
     for s, r in t["seeds"].items():
         lines.append(
             f"- seed {s}: {r['n_cases']} cases; {r['n_dropped']} dropped (D-037 group(s) "
@@ -380,12 +389,12 @@ def extras_job(
     gpus: Sequence[str] = ("0",),
     push: bool = True,
     tokenizer_factory: Any = None,
+    reuse_gens: Sequence[str] = (),
+    reuse_scores: Sequence[str] = (),
 ) -> Path:
     """Generate the medoid and 1.05 passes on P8's models, score them (and Bt's 1.0 pass), read
     both readouts, write ``p8extras_report.md``. Every step under the stall watchdog (rule 36,
     warn only), each its own job folder (rule 27); P8's own folders are only read."""
-    import subprocess
-
     from vlsft import frozen, p8
     from vlsft import model as M
     from vlsft.copy_measures import case_measures, trienes_tokenizer
@@ -405,13 +414,24 @@ def extras_job(
         root / "data" / "processed", pin["name"], pin["version"], pin["sha256"]
     )
     medoid = json.loads((mfolder / "medoid.json").read_text("utf-8"))
-    cmds = extra_cmds(rec, root, medoid=bool(cfg.get("passes.medoid")))
+    use_medoid = bool(cfg.get("passes.medoid"))
+    cmds = extra_cmds(rec, root, medoid=use_medoid)
+    if reuse_scores and not reuse_gens:
+        raise P8ExtrasError("--scores needs the --gens they scored")
+    # the cheap inputs load before any GPU work, so a missing file fails in seconds (review N2)
+    with p8.heartbeat("p8extras inputs"):
+        findings = read_findings(cfg, root, sorted(group_of, key=int))
+        tok = (
+            tokenizer_factory()
+            if tokenizer_factory is not None
+            else trienes_tokenizer(root / cfg.get("copy.punkt_dir"))
+        )
 
     runs.pin_code(REPO)  # every step runs the same commit
     aid = runs.build_analysis_id(phase="pilot", what="p8extras")
     folder = runs.create_job_folder(root / "analysis", aid)
     handler = manifest.setup_job_logging(folder)
-    job: dict[str, Any] = {"p8": p8_id}
+    job: dict[str, Any] = {"p8": p8_id, "extra_gens": [], "scores": []}
     res: dict[str, Any] | None = None
     try:
         manifest.write_manifest(
@@ -423,60 +443,77 @@ def extras_job(
             inputs_sha256={"medoid/SHA256SUMS": pin["sha256"]},
             determinism="bootstrap stream bootstrap/p8_extras (D-158)",
         )
-        extra = p8.run_gens(cmds, gpus, log_dir=folder)
-        if len(extra) != len(cmds):
-            raise P8ExtrasError(f"expected {len(cmds)} extra passes, got {len(extra)}")
+        if reuse_gens:
+            extra = list(reuse_gens)
+            for g in extra:
+                if runs.read_status(root / "runs" / g) != runs.DONE:
+                    raise P8ExtrasError(f"--gens {g}: STATUS is not done")
+        else:
+            extra = p8.run_gens(cmds, gpus, done=job["extra_gens"])
         heads = [p8.gen_head(root, g) for g in extra]
         if any(p8.is_primary(h, primary_rp) for h in heads):
             raise P8ExtrasError("a primary pass among the extras")
+        want = sorted(w.removeprefix("gen ") for _, _, w in cmds)
+        got = sorted(
+            f"{h['arm']} s{h['seed']} {h['condition']}"
+            + (f" rp{h['repetition_penalty']:g}" if h["repetition_penalty"] != primary_rp else "")
+            for h in heads
+        )
+        if got != want:
+            raise P8ExtrasError(f"extra passes {got}, expected {want}")
         job["extra_gens"] = extra
-        job["scores"] = []
-        for what, ids in score_groups(heads, rec.get("bt_gens", [])):
-            job["scores"].append(p8.score_runs(ids, what, gpu=gpus[0], log_dir=folder))
+        groups = score_groups(heads, rec.get("bt_gens", []))
+        if reuse_scores:
+            if len(reuse_scores) != len(groups):
+                raise P8ExtrasError(f"--scores: {len(groups)} scoring jobs expected")
+            job["scores"] = list(reuse_scores)
+        else:
+            for what, ids in groups:
+                job["scores"].append(p8.score_runs(ids, what, gpu=gpus[0], log_dir=None))
         gens = [*rec["gens"], *rec.get("bt_gens", []), *extra]
         score_ids = [rec["score"], *job["scores"]]
 
         rp_of: dict[str, float] = {}
         outputs: dict[tuple[str, int, str, float], dict[str, str]] = {}
         inputs: dict[str, str] = {}
-        for g in gens:
-            gf = root / "runs" / g
-            if runs.read_status(gf) != runs.DONE:
-                raise P8ExtrasError(f"{g}: STATUS is not done")
-            rows = _rows(gf / "generations.jsonl")
-            rp = float(rows[0]["decoding"]["repetition_penalty"])
-            rp_of[g] = rp
-            key = (rows[0]["arm"], int(rows[0]["seed"]), rows[0]["input_condition"], rp)
-            if key in outputs:
-                raise P8ExtrasError(f"two passes for {key}")
-            outputs[key] = {str(r["case_id"]): r["output"] for r in rows}
-            inputs[f"{g}/generations.jsonl"] = frozen.sha256_file(gf / "generations.jsonl")
         score_rows: list[dict[str, Any]] = []
-        for sid in score_ids:
-            sf = root / "runs" / sid
-            if runs.read_status(sf) != runs.DONE:
-                raise P8ExtrasError(f"{sid}: STATUS is not done")
-            score_rows += _rows(sf / "scores.jsonl")
-            inputs[f"{sid}/scores.jsonl"] = frozen.sha256_file(sf / "scores.jsonl")
+        with p8.heartbeat("p8extras reads"):
+            for g in gens:
+                gf = root / "runs" / g
+                if runs.read_status(gf) != runs.DONE:
+                    raise P8ExtrasError(f"{g}: STATUS is not done")
+                rows = _rows(gf / "generations.jsonl")
+                rp = float(rows[0]["decoding"]["repetition_penalty"])
+                rp_of[g] = rp
+                key = (rows[0]["arm"], int(rows[0]["seed"]), rows[0]["input_condition"], rp)
+                if key in outputs:
+                    raise P8ExtrasError(f"two passes for {key}")
+                outputs[key] = {str(r["case_id"]): r["output"] for r in rows}
+                inputs[f"{g}/generations.jsonl"] = frozen.sha256_file(gf / "generations.jsonl")
+            for sid in score_ids:
+                sf = root / "runs" / sid
+                if runs.read_status(sf) != runs.DONE:
+                    raise P8ExtrasError(f"{sid}: STATUS is not done")
+                score_rows += _rows(sf / "scores.jsonl")
+                inputs[f"{sid}/scores.jsonl"] = frozen.sha256_file(sf / "scores.jsonl")
         (folder / "inputs_read.json").write_text(json.dumps(inputs, indent=2) + "\n", "utf-8")
         cells = score_cells(score_rows, rp_of, form)
 
         rng = seeds.stream(cfg, "bootstrap", "p8_extras")
-        triad = triad_readout(cells, medoid, group_of, rng, primary_rp)
-        findings = read_findings(cfg, root, sorted(group_of, key=int))
-        tok = (
-            tokenizer_factory()
-            if tokenizer_factory is not None
-            else trienes_tokenizer(root / cfg.get("copy.punkt_dir"))
-        )
 
         def copy_of(outs: Mapping[str, str]) -> dict[str, dict[str, float]]:
             return copy_means(outs, findings, lambda f, o: case_measures(f, o, tok))
 
-        rp_vals = sorted({rp for *_, rp in outputs if rp != primary_rp})
-        if len(rp_vals) != 1:
-            raise P8ExtrasError(f"expected one comparison penalty, got {rp_vals}")
-        rpr = rp_readout(cells, outputs, group_of, rng, primary_rp, rp_vals[0], copy_of)
+        with p8.heartbeat("p8extras readouts"):
+            triad = (
+                triad_readout(cells, medoid, group_of, rng, primary_rp)
+                if use_medoid
+                else {"medoid_uid": medoid["medoid_uid"], "seeds": {}, "off": "passes.medoid"}
+            )
+            rp_vals = sorted({rp for *_, rp in outputs if rp != primary_rp})
+            if len(rp_vals) != 1:
+                raise P8ExtrasError(f"expected one comparison penalty, got {rp_vals}")
+            rpr = rp_readout(cells, outputs, group_of, rng, primary_rp, rp_vals[0], copy_of)
         res = {"p8": p8_id, "triad": triad, "rp": rpr}
         (folder / "p8extras.json").write_text(
             json.dumps(res, indent=2, sort_keys=True) + "\n", "utf-8"
@@ -498,7 +535,7 @@ def extras_job(
     if push:
         script = REPO / "scripts" / "push_results.sh"
         for rid in [*job["extra_gens"], *job["scores"], aid]:
-            if subprocess.run(["bash", str(script), rid]).returncode:
+            if p8.run_cmd(["bash", str(script), rid], f"push {rid}", env=None):
                 print(f"push of {rid} failed: bash scripts/push_results.sh {rid}", flush=True)
     print(report(res), flush=True)
     return folder
@@ -511,13 +548,25 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--p8", required=True, help="the P8 analysis ID (its record names the models)")
     p.add_argument("--gpus", nargs="+", default=["0"], help="GPU indices; two = one seed each")
     p.add_argument("--no-push", action="store_true")
+    p.add_argument("--gens", nargs="*", default=[], help="resume: finished extra gen run IDs")
+    p.add_argument("--scores", nargs="*", default=[], help="resume: finished extra score run IDs")
     p.add_argument("--server-root", type=Path, default=None)
     a = p.parse_args(argv)
+    from vlsft import p8
     from vlsft.train import load_cfg
 
+    p8.signals_raise()
     cfg = load_cfg("A1")
     root = a.server_root or Path(cfg.get("paths.server_root"))
-    extras_job(cfg, root, a.p8, gpus=a.gpus, push=not a.no_push)
+    extras_job(
+        cfg,
+        root,
+        a.p8,
+        gpus=a.gpus,
+        push=not a.no_push,
+        reuse_gens=a.gens,
+        reuse_scores=a.scores,
+    )
     return 0
 
 

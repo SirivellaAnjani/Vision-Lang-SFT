@@ -704,17 +704,83 @@ def test_p8_report_points_to_the_extras_job() -> None:
     assert "vlsft.p8extras" in p8.report({"p7": "x", "gates_result": gates})
 
 
-def test_stage_jobs_run_under_the_watchdog_with_a_log(tmp_path: Path) -> None:
+def test_stage_jobs_run_watched_and_return_their_exit_code() -> None:
     import sys
 
     from vlsft import p8
 
-    rc = p8.run_cmd(
-        [sys.executable, "-c", "print('hello from the step')"],
-        "D-113 gates",
-        env=None,
-        log_dir=tmp_path,
-    )
+    rc = p8.run_cmd([sys.executable, "-c", "print('hello')"], "D-113 gates", env=None)
     assert rc == 0
-    (log,) = tmp_path.glob("step-*.log")
-    assert "hello from the step" in log.read_text("utf-8")
+
+
+# ----- re-check fixes (2026-12-01): jobs in the driver's group, resume, P8 refuses extras -----
+
+
+def test_run_gens_records_each_finished_pass(monkeypatch) -> None:
+    from vlsft import p8
+
+    seen: list[str] = []
+    monkeypatch.setattr(p8, "run_step", lambda _c, w, **_kw: Path(f"/runs/{w.replace(' ', '_')}"))
+    cmds = [(9000, ["x"], "gen a"), (9000, ["y"], "gen b")]
+    assert p8.run_gens(cmds, ["0"], done=seen) == ["gen_a", "gen_b"]
+    assert seen == ["gen_a", "gen_b"]
+
+
+def test_a_failed_job_is_reported_and_a_heartbeat_stops() -> None:
+    import sys
+
+    from vlsft import p8
+
+    assert p8.run_cmd([sys.executable, "-c", "raise SystemExit(3)"], "x", env=None) == 3
+    with p8.heartbeat("reads") as hb:
+        assert hb.thread.is_alive()
+    assert not hb.thread.is_alive()
+
+
+def test_p8_refuses_a_non_primary_pass(tmp_path: Path, monkeypatch) -> None:
+    """P8 never hands a medoid or 1.05 pass to the gates or the D-023 scoring job (review M1)."""
+    import argparse
+
+    from vlsft import manifest, p8, runs
+
+    (tmp_path / "analysis").mkdir()
+    rows = {
+        "g1": ("real", 1.0),
+        "g2": ("no_image", 1.0),
+        "g3": ("medoid", 1.0),
+    }
+    for g, (cond, rp) in rows.items():
+        d = tmp_path / "runs" / g
+        d.mkdir(parents=True)
+        row = {
+            "arm": "A1",
+            "seed": 9000,
+            "parent_run": "a9",
+            "input_condition": cond,
+            "decoding": {"repetition_penalty": rp},
+        }
+        (d / "generations.jsonl").write_text(json.dumps(row) + "\n", "utf-8")
+    monkeypatch.setattr(runs, "pin_code", lambda *_a: "x")
+    monkeypatch.setattr(manifest, "write_manifest", lambda *_a, **_k: None)
+    monkeypatch.setattr(manifest, "finalize_manifest", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        p8,
+        "pick_models",
+        lambda *_a, **_k: [
+            {
+                "arm": "A1",
+                "conditions": ["real", "no_image"],
+                "seed": 9000,
+                "train_run": "a9",
+                "checkpoint": "checkpoint-1",
+                "best_epoch": 1.0,
+            }
+        ],
+    )
+    monkeypatch.setattr(p8, "run_gens", lambda _cmds, _gpus, **_k: ["g1", "g3"])
+    cfg = Cfg()
+    ns = argparse.Namespace(p7="p7x", bt_p7=None, exclude=[], gpus=["0"], no_push=True)
+    assert p8.p8_job(cfg, tmp_path, ns) == 1
+    (folder,) = (tmp_path / "analysis").iterdir()
+    assert "non-primary" in (folder / "p8_report.md").read_text("utf-8")
+    assert (folder / "STATUS").read_text("utf-8").startswith("failed")

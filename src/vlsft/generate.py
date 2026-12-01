@@ -479,6 +479,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out-file", type=Path, default=None, help="write the job folder path here")
     a = p.parse_args(argv)
     variant_tail = rp_variant(a.repetition_penalty) + repeat_variant(a.repeat)  # refuses early
+    import signal
+
+    def on_signal(signum: int, _frame: object) -> None:  # a closed window: STATUS failed, not
+        raise KeyboardInterrupt(f"signal {signum}")  # left at running (gen_job's except)
+
+    for name in ("SIGHUP", "SIGTERM"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), on_signal)
     import torch
 
     from vlsft.train import job_config, require_one_gpu
