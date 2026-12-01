@@ -32,7 +32,6 @@ import json
 import logging
 import os
 import re
-import subprocess
 import sys
 import tempfile
 import time
@@ -395,13 +394,14 @@ def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
     STOPPED_FOLDERS.clear()  # per job (re-check m1)
     gen_ids = select_runs(root / "runs", a.select)
     aid = runs.build_analysis_id(phase="pilot", what="p2")
-    folder = runs.create_job_folder(root / "analysis", aid)
-    handler = manifest.setup_job_logging(folder)
-    work = folder / "work"  # T-RE-3 writes GREEN files to its working folder; never pushed
-    work.mkdir()
     rec: dict[str, Any] = {"select": list(a.select), "gen_runs": gen_ids, "gpu": a.gpu}
     code = 1
+    handler: logging.Handler | None = None
+    folder = runs.create_job_folder(root / "analysis", aid)
     try:
+        handler = manifest.setup_job_logging(folder)
+        work = folder / "work"  # T-RE-3 writes GREEN files to its working folder; never pushed
+        work.mkdir()
         scorers = prepare_scorers(root, folder / "scorers_copy.log", work)
         rec["scorers_read_from"] = str(scorers)
         env = score_env(root, a.gpu, scorers)
@@ -489,26 +489,44 @@ def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
         say(f"P2 STOPPED: {rec['error']}")
     except BaseException as e:  # Ctrl-C, SIGHUP/SIGTERM (as SystemExit): record, then re-raise
         rec["error"] = f"{type(e).__name__}: {e}"
+        log.error("P2 STOPPED: %s", rec["error"])  # R6: the stop is in log.txt too
         raise
     finally:
-        rec.setdefault("score_runs", [j["score_run"] for j in rec.get("jobs", [])])
-        if STOPPED_FOLDERS:
-            rec["stopped_folders"] = list(STOPPED_FOLDERS)  # marked failed, not left running
-        extra = [rec["refcheck_run"]] if "refcheck_run" in rec else []
-        runs.write_sources(folder, [*gen_ids, *extra, *rec["score_runs"]])
-        (folder / "p2_summary.txt").write_text(report(rec), encoding="utf-8")
-        (folder / "p2_result.json").write_text(
-            json.dumps(rec, indent=2, default=str) + "\n", "utf-8"
-        )
-        runs.set_status(folder, runs.DONE if code == 0 else failed_status(rec.get("error")))
-        manifest.finalize_manifest(folder, cfg)
-        logging.getLogger().removeHandler(handler)
-        handler.close()
+        _ignore_stop_signals()  # R1: a second Ctrl-C/SIGHUP must not cut the cleanup short
+        try:
+            rec.setdefault("score_runs", [j["score_run"] for j in rec.get("jobs", [])])
+            if STOPPED_FOLDERS:
+                rec["stopped_folders"] = list(STOPPED_FOLDERS)  # marked failed, not running
+            extra = [rec["refcheck_run"]] if "refcheck_run" in rec else []
+            runs.write_sources(folder, [*gen_ids, *extra, *rec["score_runs"]])
+            (folder / "p2_summary.txt").write_text(report(rec), encoding="utf-8")
+            (folder / "p2_result.json").write_text(
+                json.dumps(rec, indent=2, default=str) + "\n", "utf-8"
+            )
+        finally:
+            # R1: always reached, even if a report write raised: never leave `running`
+            runs.set_status(folder, runs.DONE if code == 0 else failed_status(rec.get("error")))
+            manifest.finalize_manifest(folder, cfg)
+            if handler is not None:
+                logging.getLogger().removeHandler(handler)
+                handler.close()
     if not a.no_push:
         push = REPO / "scripts" / "push_results.sh"
         refc = [rec["refcheck_run"]] if "refcheck_run" in rec else []
         for rid in [*refc, *rec["score_runs"], aid]:
-            if subprocess.run(["bash", str(push), rid]).returncode:
+            # B-R1: `git push` over the network can hang; it runs watched like every step
+            try:
+                prc, _s = watchdog.run_watched(
+                    ["bash", str(push), rid],
+                    env=dict(os.environ),
+                    log_file=root / "scratch" / f"p2-push-{aid}.log",
+                    cwd=REPO,
+                    label=f"push {rid}",
+                    say=say,
+                )
+            except watchdog.StallError:
+                prc = -1
+            if prc:
                 say(f"push of {rid} failed: push it alone with bash scripts/push_results.sh {rid}")
     print(report(rec), flush=True)
     print(f"P2 {'done' if code == 0 else 'STOPPED'}: analysis/{aid}", flush=True)
@@ -517,6 +535,18 @@ def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
 
 def _exit_on_signal(signum: int, _frame: object) -> None:
     raise SystemExit(f"signal {signum}")
+
+
+def _ignore_stop_signals() -> None:
+    """Once cleanup starts, further Ctrl-C/SIGHUP/SIGTERM are ignored (re-check R1)."""
+    import signal
+
+    for name in ("SIGINT", "SIGHUP", "SIGTERM"):
+        if hasattr(signal, name):
+            try:
+                signal.signal(getattr(signal, name), signal.SIG_IGN)
+            except ValueError:  # not the main thread (tests)
+                pass
 
 
 def main(argv: list[str] | None = None) -> int:

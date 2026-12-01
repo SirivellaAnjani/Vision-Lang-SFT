@@ -29,6 +29,7 @@ KILL_S = 1800.0  # 30 min: stop the step (a lock on NFS never returns, D-173)
 POLL_S = 30.0
 STATUS_S = 300.0  # a status line every 5 min, so the screen shows the step is alive
 MIN_PROGRESS_S = 1.0  # CPU seconds that count as progress since the last progress point
+KILL_WAIT_S = 60.0  # how long to wait for a stopped process to exit
 
 
 class StallError(RuntimeError):
@@ -183,6 +184,8 @@ def run_watched(
             while True:
                 try:
                     rc = proc.wait(timeout=poll_s)  # sleeps; never spins once output ends
+                    if rc:
+                        _stop(proc)  # R4: no child of a failed step may live on
                     break
                 except subprocess.TimeoutExpired:
                     pass
@@ -205,9 +208,9 @@ def run_watched(
                     info = diag(proc.pid)
                     _stop(proc)
                     try:
-                        proc.wait(timeout=60)
+                        proc.wait(timeout=KILL_WAIT_S)
                     except subprocess.TimeoutExpired:
-                        info += "\n(the stopped process had not exited after 60 s)"
+                        info += "\n(the stopped process had not exited after the kill wait)"
                     reader.join(timeout=5)
                     msg = f"[{label}] no CPU progress for {kill_s / 60:.0f} min; stopped.\n{info}"
                     fh.write(f"\n=== STALLED: {msg}\n")
@@ -216,7 +219,10 @@ def run_watched(
         except BaseException:
             if proc.poll() is None:
                 _stop(proc)
-                proc.wait(timeout=60)
+                try:
+                    proc.wait(timeout=KILL_WAIT_S)
+                except subprocess.TimeoutExpired:
+                    pass  # keep the original exception (StallError, Ctrl-C), re-check R2
             raise
         reader.join(timeout=30)
     return rc, time.perf_counter() - start

@@ -116,3 +116,31 @@ def test_an_interrupt_stops_the_child_instead_of_orphaning_it(tmp_path) -> None:
         )
     time.sleep(3)
     assert not marker.exists()  # the child was stopped before it could write
+
+
+def test_an_interrupt_keeps_its_type_when_the_child_ignores_the_stop(tmp_path, monkeypatch):
+    """Re-check R2: if the stopped child is still alive after the kill wait, the original
+    exception (here Ctrl-C) still propagates, not TimeoutExpired."""
+    import os
+
+    monkeypatch.setattr(watchdog, "_stop", lambda _proc: None)  # the child survives the stop
+    monkeypatch.setattr(watchdog, "KILL_WAIT_S", 0.2)
+    calls = {"n": 0}
+
+    def probe(_pid):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise KeyboardInterrupt
+        return 1.0
+
+    with pytest.raises(KeyboardInterrupt):
+        watchdog.run_watched(
+            [sys.executable, "-c", "import time; time.sleep(3)"],
+            env=dict(os.environ),
+            log_file=tmp_path / "s.log",
+            cwd=tmp_path,
+            label="r2",
+            say=lambda _m: None,
+            poll_s=0.1,
+            cpu_probe=probe,
+        )

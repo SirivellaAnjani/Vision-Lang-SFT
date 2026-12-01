@@ -410,3 +410,39 @@ def test_a_step_killed_from_outside_marks_its_folder(tmp_path, monkeypatch) -> N
     monkeypatch.setattr(watchdog, "run_watched", killed)
     assert p2.run_logged(["score.py"], {}, tmp_path / "s.log", tmp_path)[0] == -9
     assert runs.read_status(job).startswith("failed: exit -9")
+
+
+def test_a_second_interrupt_during_cleanup_still_marks_the_folder(tmp_path, monkeypatch) -> None:
+    """Re-check R1 (probe B): a KeyboardInterrupt while the report is written still ends with
+    STATUS failed, never running."""
+    from vlsft import runs
+    from vlsft.config import load_config
+
+    monkeypatch.delenv("VLSFT_CODE_PIN", raising=False)
+    monkeypatch.setattr(p2, "prepare_scorers", lambda root, *_a: root / "local-scorers")
+    (tmp_path / "analysis").mkdir()
+    _gen(tmp_path / "runs", GEN.format(60, 1))
+
+    def first(*_a, **_k):
+        raise KeyboardInterrupt
+
+    def second(*_a, **_k):
+        raise KeyboardInterrupt  # a second Ctrl-C lands while the report is written
+
+    monkeypatch.setattr(p2, "run_logged", first)
+    monkeypatch.setattr(p2, "report", second)
+    cfg = load_config(
+        p2.REPO / "configs" / "base.yaml",
+        p2.REPO / "configs" / "arms" / "Bt.yaml",
+        stage="pilot",
+        pilot=True,
+    )
+    with pytest.raises(KeyboardInterrupt):
+        p2.p2_job(cfg, tmp_path, _job_args(select=["pilot-gen-Bt-"]))
+    folder = next((tmp_path / "analysis").iterdir())
+    assert runs.read_status(folder).startswith("failed: ")
+
+
+def test_signals_become_system_exit() -> None:
+    with pytest.raises(SystemExit, match="signal 15"):
+        p2._exit_on_signal(15, None)
