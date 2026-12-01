@@ -30,6 +30,7 @@ USE_INDEX: Mapping[str, Mapping[str, int]] = {
         "sched_readouts": 5,  # D-220 readouts (a)-(d) (track readout-c, appended 2026-11-27)
         "p7_monitor": 6,  # P7 monitor extras + pick stability (bt-monitor-score, 2026-11-27)
         "d023_case_bootstrap": 7,  # D-231 D-023 read (track m6, appended 2026-11-27)
+        "p8_extras": 8,  # P8 medoid triad + D-086 1.05 readouts (track p8-guards, 2026-11-30)
     },
     "permutation": {"sign_flip_confirmatory": 0, "helped_hurt": 1, "mismatched_family": 2, "n5": 3},
     "positive_control": {"injection": 0, "read_sample": 1},  # D-147; 1: D-212 (the D-200 read)

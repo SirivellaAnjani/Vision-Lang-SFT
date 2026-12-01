@@ -84,22 +84,36 @@ def arm_has_image(arm: str) -> bool:
 
 
 def make_rows(
-    cases: Sequence[cohort.Case], arm: str, condition: str | None = None
+    cases: Sequence[cohort.Case],
+    arm: str,
+    condition: str | None = None,
+    *,
+    medoid: cohort.Case | None = None,
 ) -> list[dict[str, Any]]:
-    """M1's row builder; the only arm difference is the image (D-116)."""
+    """M1's row builder; the only arm difference is the image (D-116). ``medoid`` condition
+    (D-149, D-185): every case gets the medoid case's frontal and ``medoid_id`` = its uid."""
     from PIL import Image
 
     has_image = arm_has_image(arm)
     condition = condition or ("real" if has_image else "no_image")
-    with_image = condition == "real"
+    if (condition == "medoid") != (medoid is not None):
+        raise ModelCheckError("the medoid case is given exactly for the medoid condition")
+    with_image = condition in ("real", "medoid")
+
+    def image_of(c: cohort.Case) -> Any:
+        if not with_image:
+            return None
+        return Image.open(io.BytesIO(medoid.frontal if medoid is not None else c.frontal))
+
     rows = [
         prompts.build_row(
             case_id=c.uid,
             findings=c.findings,
             impression=c.impression,
             condition=condition,
-            image=Image.open(io.BytesIO(c.frontal)) if with_image else None,
+            image=image_of(c),
             arm_has_image=has_image,
+            medoid_id=None if medoid is None else medoid.uid,
         )
         for c in cases
     ]
@@ -108,12 +122,16 @@ def make_rows(
 
 
 def iter_rows(
-    cases: Sequence[cohort.Case], arm: str, condition: str | None = None
+    cases: Sequence[cohort.Case],
+    arm: str,
+    condition: str | None = None,
+    *,
+    medoid: cohort.Case | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Rows one case at a time, so at most one decoded X-ray is held (a full-size frontal is
     ~5 MB once PIL decodes it; ~2,000 kept rows would hold ~10 GB) [inferred arithmetic]."""
     for c in cases:
-        yield make_rows([c], arm, condition)[0]
+        yield make_rows([c], arm, condition, medoid=medoid)[0]
 
 
 class CaseDataset:
@@ -256,6 +274,40 @@ class StartupReport:
     expected_count: int
     n_wrappers: int
     merger_dtype: str | None
+
+
+def lora_init_sha256(peft_model: Any) -> dict[str, Any]:
+    """D-087: a read-only fingerprint of the LoRA tensors (name, dtype, shape, raw bytes, in name
+    order). Taken right after the trainer wraps the model, before any step, it is the step-0
+    LoRA init the seed set. Reads ``detach().cpu()`` copies only: no RNG, no change to any
+    parameter."""
+    import hashlib
+
+    import torch
+
+    h = hashlib.sha256()
+    n = 0
+    for name, p in sorted(peft_model.named_parameters(), key=lambda kv: kv[0]):
+        if "lora_A" not in name and "lora_B" not in name:
+            continue
+        t = p.detach().to("cpu").contiguous()
+        h.update(f"{name}|{t.dtype}|{tuple(t.shape)}\n".encode())
+        h.update(t.reshape(-1).view(torch.uint8).numpy().tobytes())
+        n += 1
+    if not n:
+        raise ModelCheckError("no LoRA tensors to hash (D-087)")
+    return {"sha256": h.hexdigest(), "n_tensors": n}
+
+
+def check_distinct_lora_inits(by_seed: Mapping[int, str]) -> None:
+    """D-087: runs with different seeds must start from different LoRA inits."""
+    seen: dict[str, int] = {}
+    for seed, sha in sorted(by_seed.items()):
+        if sha in seen:
+            raise ModelCheckError(
+                f"seeds {seen[sha]} and {seed} share the step-0 LoRA hash {sha[:12]} (D-087)"
+            )
+        seen[sha] = seed
 
 
 def startup_asserts(peft_model: Any, cfg: Any, expected_count: int) -> StartupReport:
