@@ -33,10 +33,11 @@ USE_INDEX: Mapping[str, Mapping[str, int]] = {
         # Final analysis (track final-analysis-code, appended 2026-11-30). One index draw per
         # contrast family, shared by every interval of that family (I-R2): type (i) keeps
         # final_intervals; the gate, the C-2 split, the views and section 7.5a reuse their family's.
-        "type_ii": 8,  # D-135 type (ii) case-level intervals and TOST (Bt vs A1)
-        "mismatched": 9,  # D-134/D-245 pooled real-vs-donor family (D-037 groups)
-        "mismatched_donor": 10,  # D-245 donor-cluster bootstraps (per direction, invariance)
-        "two_level": 11,  # D-126 item 3 two-level (group x seed) sensitivity view
+        # index 8 is "p8_extras" (track p8-guards, branch p8-guards-v2, 2026-11-30)
+        "type_ii": 9,  # D-135 type (ii) case-level intervals and TOST (Bt vs A1)
+        "mismatched": 10,  # D-134/D-245 pooled real-vs-donor family (D-037 groups)
+        "mismatched_donor": 11,  # D-245 donor-cluster bootstraps (per direction, invariance)
+        "two_level": 12,  # D-126 item 3 two-level (group x seed) sensitivity view
     },
     "permutation": {"sign_flip_confirmatory": 0, "helped_hurt": 1, "mismatched_family": 2, "n5": 3},
     "positive_control": {"injection": 0, "read_sample": 1},  # D-147; 1: D-212 (the D-200 read)
