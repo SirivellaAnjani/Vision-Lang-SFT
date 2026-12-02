@@ -408,7 +408,11 @@ def make_masked_gate_fn(
     *,
     rate: float,
 ) -> Callable[[str, float, np.ndarray, np.ndarray | None], dict[str, Any]]:
-    """``gate_fn(metric, level, case_mask, direction_mask)`` for the mismatched family (D-245)."""
+    """``gate_fn(metric, level, case_mask, subset_mask)`` for the mismatched family (D-245, D-280).
+
+    When ``subset_mask`` is provided (a direction or a D-280 conditional subset), the pooled
+    perturbation run is restricted to ``subset_mask`` so ``N``, ``n_inj``, and dose shortfall apply
+    per subset."""
 
     def fn(metric: str, level: float, case_mask: np.ndarray, direction: np.ndarray | None):
         pert = perturbed[metric]

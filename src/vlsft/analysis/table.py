@@ -157,7 +157,9 @@ class Table:
             if arr[idx[c], sidx[s]] is not None:
                 raise TableError(f"case {c} seed {s} twice in {what} cell {key}")
             arr[idx[c], sidx[s]] = r
-            runs_of.setdefault((what, key, s), set()).add(str(r.get("run_id")))
+            runs_of.setdefault((what, key, cases.slices[idx[c]], s), set()).add(
+                str(r.get("run_id"))
+            )
 
         for r in score_rows:
             place(
@@ -165,9 +167,9 @@ class Table:
             )
         for r in gen_rows:
             place(gens, (r["arm"], r["input_condition"], r.get("donor_pass")), r, "generation")
-        for (what, key, s), rids in runs_of.items():
+        for (what, key, sl, s), rids in runs_of.items():
             if len(rids) != 1:
-                raise TableError(f"{what} cell {key} seed {s} mixes runs {sorted(rids)}")
+                raise TableError(f"{what} cell {key} slice {sl} seed {s} mixes runs {sorted(rids)}")
         return cls(cases, seeds, primary_form, scores, gens)
 
     # ----- reading -----

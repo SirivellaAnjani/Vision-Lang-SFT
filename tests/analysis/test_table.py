@@ -70,6 +70,36 @@ def test_refuses_duplicates_unknown_seed_foreign_case_and_mixed_runs() -> None:
     with pytest.raises(T.TableError, match="mixes runs"):
         T.Table.build(two, [1000], [base, dict(base, case_id="2", run_id="g2")])
 
+    # Sonnet m-4: separate T20 and T10 runs of the same cell/seed merge cleanly, while mixing
+    # two runs within the same slice still raises TableError.
+    split_cases = T.Cases.from_split_rows(
+        [
+            {"uid": "1", "slice": "T20", "group_id": "1", "label_normal": "True"},
+            {"uid": "2", "slice": "T20", "group_id": "2", "label_normal": "True"},
+            {"uid": "3", "slice": "T10", "group_id": "3", "label_normal": "False"},
+        ]
+    )
+    tbl = T.Table.build(
+        split_cases,
+        [1000],
+        [
+            dict(base, case_id="1", run_id="gen-t20"),
+            dict(base, case_id="2", run_id="gen-t20"),
+            dict(base, case_id="3", run_id="gen-t10"),
+        ],
+    )
+    assert tbl.values("rougeL_f1", T.IMAGE).shape == (3, 1)
+    with pytest.raises(T.TableError, match=r"slice T20.*mixes runs"):
+        T.Table.build(
+            split_cases,
+            [1000],
+            [
+                dict(base, case_id="1", run_id="gen-t20-a"),
+                dict(base, case_id="2", run_id="gen-t20-b"),
+                dict(base, case_id="3", run_id="gen-t10"),
+            ],
+        )
+
 
 def test_load_reads_score_and_generation_runs(tmp_path) -> None:
     runs_dir, split = tmp_path / "runs", tmp_path / "split"

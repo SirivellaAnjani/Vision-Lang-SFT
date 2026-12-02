@@ -582,13 +582,14 @@ def test_validate_checkpoints_refuses_d055_or_incomplete(tmp_path: Path) -> None
 
 
 def test_probe_evaluate_skips_sparse_v_without_aborting_r_and_effusion_config() -> None:
-    """PR 3 review m-2 & m-4: sparse validation labels skip V without discarding R, and
-    _effusion_min_positives honors decided analysis.final.ir_candidates without failing D-262."""
-    from vlsft.config import Leaf
+    """PR 3/4 m-2 & Opus m-4/n-4: sparse validation labels skip V without discarding R,
+    _effusion_min_positives enforces D-262 finality on analysis.final.ir_candidates, and
+    _probe_wording uses grammatical 'within the seed spread' phrasing."""
+    from vlsft.config import Leaf, NotFinalError
 
     cfg = load_cfg("A1", "main", False)
-    assert P._effusion_min_positives(cfg) == 30
-    assert "analysis.final.ir_candidates" not in cfg.keys_read  # pre-F5 candidate stays untouched
+    with pytest.raises(NotFinalError, match=r"analysis\.final\.ir_candidates"):
+        P._effusion_min_positives(cfg)
     leaf = cfg.leaf("analysis.final.ir_candidates")
     assert leaf is not None
     cfg.entries[leaf.key] = Leaf(
@@ -601,6 +602,11 @@ def test_probe_evaluate_skips_sparse_v_without_aborting_r_and_effusion_config() 
         }
     )
     assert P._effusion_min_positives(cfg) == 15
+    assert "analysis.final.ir_candidates" in cfg.keys_read
+    assert (
+        "the change in linear signal vs the base merger is within the seed spread"
+        in P._probe_wording("abnormal", [0.6, 0.8], "within the seed spread")
+    )
 
     rng = np.random.default_rng(7)
     splits = (["R"] * 60) + (["V"] * 30) + (["T20"] * 20) + (["T10"] * 20)
@@ -678,6 +684,61 @@ def test_probe_main_installs_stop_signal_handlers(
     assert signal.SIGTERM in installed
     with pytest.raises(KeyboardInterrupt, match="signal"):
         installed[signal.SIGTERM](signal.SIGTERM, None)
+
+
+def test_nll_main_propagates_d055_merger_lr_and_atomic_grid_csv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sonnet m-3 & n-1: nll.main propagates D-055 merger.lr (distinct cfg6 + run_kind/merger_lr
+    in metadata) and write_grid_csv writes atomically via temp file without overwriting."""
+    from vlsft import model as M
+    from vlsft import train as T
+
+    (tmp_path / "runs").mkdir()
+    d055_dir = _fake_train_run(
+        tmp_path,
+        arm="A1",
+        seed=1000,
+        stamp="000777",
+        merger_lr=1e-4,
+        run_kind="pre-registered sensitivity (D-055)",
+    )
+    head_dir = _fake_train_run(tmp_path, arm="A1", seed=1000, stamp="000778", merger_lr=1e-5)
+
+    captured: list[dict[str, Any]] = []
+    monkeypatch.setattr(T, "require_one_gpu", lambda: None)
+    monkeypatch.setattr(
+        M,
+        "load_cases",
+        lambda _cfg, _root, slices: ({s: [_fake_case(101)] for s in slices}, {"s": "0" * 64}),
+    )
+
+    def fake_nll_job(cfg, _root, **kw):
+        captured.append(
+            {
+                "merger_lr_cfg": cfg.get("merger.lr"),
+                "cfg6": cfg.cfg6(),
+                "run_kind": kw.get("run_kind"),
+                "merger_lr": kw.get("merger_lr"),
+            }
+        )
+        out = tmp_path / "runs" / f"main-nll-fake-{len(captured)}"
+        out.mkdir()
+        return out
+
+    monkeypatch.setattr(nll, "nll_job", fake_nll_job)
+    assert nll.main(["--train-run", str(d055_dir), "--slice", "V", "--condition", "no_image"]) == 0
+    assert nll.main(["--train-run", str(head_dir), "--slice", "V", "--condition", "no_image"]) == 0
+    assert captured[0]["merger_lr_cfg"] == pytest.approx(1e-4)
+    assert captured[0]["run_kind"] == "pre-registered sensitivity (D-055)"
+    assert captured[0]["merger_lr"] == pytest.approx(1e-4)
+    assert captured[0]["cfg6"] != captured[1]["cfg6"]
+
+    gpath = tmp_path / "grid.csv"
+    nll.write_grid_csv(gpath, [["101", 1, 2, 28, 14]])
+    assert gpath.is_file() and not (tmp_path / "grid.csv.tmp").exists()
+    with pytest.raises(FileExistsError):
+        nll.write_grid_csv(gpath, [["101", 1, 2, 28, 14]])
 
 
 def test_push_results_allows_grid_csv_and_probe_outputs() -> None:
@@ -896,6 +957,23 @@ def test_probe_job_end_to_end_tiny_hf_and_final_keys(tmp_path: Path, hf_assets) 
     C.override(
         probe_cfg, "frozen.split", {"name": "split", "version": 1, "sha256": split_sha}, "tiny test"
     )
+    # Opus m-4: D-262 refuses while analysis.final.ir_candidates is still candidate
+    with pytest.raises(C.NotFinalError, match=r"analysis\.final\.ir_candidates"):
+        P.probe_job(
+            probe_cfg,
+            tmp_path,
+            v_from=v_dir.name,
+            f6_tag=_F6,
+            model_dir=model_dir,
+            device="cpu",
+            dtype=torch.float32,
+            now=datetime(2026, 12, 1, 14, 0, 0, tzinfo=UTC),
+        )
+    ir_leaf = probe_cfg.leaf("analysis.final.ir_candidates")
+    assert ir_leaf is not None
+    probe_cfg.entries[ir_leaf.key] = C.Leaf(
+        **{**ir_leaf.as_dict(), "key": ir_leaf.key, "status": "decided", "decision": "D-999"}
+    )
     out_dir = P.probe_job(
         probe_cfg,
         tmp_path,
@@ -912,10 +990,12 @@ def test_probe_job_end_to_end_tiny_hf_and_final_keys(tmp_path: Path, hf_assets) 
     assert (out_dir / "probe_result.json").is_file()
     assert (out_dir / "probe_summary.txt").is_file()
     res = json.loads((out_dir / "probe_result.json").read_text("utf-8"))
+    assert res["ir_candidates_key"] == "analysis.final.ir_candidates"
     assert res["evaluated_labels"] == [
         "abnormal",
         "cardiomegaly",
         "pulmonary atelectasis",
         "opacity",
     ]
+    assert "analysis.final.ir_candidates" in probe_cfg.keys_read
     assert all(probe_cfg.leaf(k) is None or probe_cfg.leaf(k).is_final for k in probe_cfg.keys_read)
