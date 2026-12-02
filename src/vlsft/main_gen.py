@@ -818,6 +818,41 @@ def generate_all(
     return run_lanes(lanes(passes, gpus), one, sink)
 
 
+def _check_wave_ic2(runs_dir: Path, run_ids: Sequence[str]) -> None:
+    """Verify same-lineage pair caches written in the same parallel wave agree on every shared key.
+
+    Closes the sub-millisecond ``check_ic2``-before-``write_new`` window across concurrent cards
+    on every wave (including the final wave, which otherwise has no Wave k+1 reader).
+    """
+    if len(run_ids) <= 1:
+        return
+    seen: dict[tuple[str, str], dict[str, str]] = {}
+    for rid in run_ids:
+        path = runs_dir / rid / "pair_cache.jsonl"
+        if not path.is_file():
+            continue
+        header: dict[str, Any] | None = None
+        lineage_map: dict[str, str] | None = None
+        with path.open(encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                obj = json.loads(line)
+                if header is None:
+                    header = obj["header"]
+                    lineage = (str(header.get("fingerprint")), str(header.get("key_rule")))
+                    lineage_map = seen.setdefault(lineage, {})
+                    continue
+                key = obj["key"]
+                val = json.dumps(obj["value"], sort_keys=True, ensure_ascii=False, allow_nan=False)
+                prev = lineage_map.get(key)
+                if prev is not None and prev != val:
+                    raise MainGenError(
+                        f"I-C2: parallel wave conflict on key {key[:12]}... at {rid}"
+                    )
+                lineage_map[key] = val
+
+
 def score_all(
     gen_ids: Sequence[str],
     root: Path,
@@ -831,15 +866,16 @@ def score_all(
 ) -> list[dict]:
     """Score each generation run, reading earlier waves' pair caches (M5 spec §3.5).
 
-    With ``parallel_cards`` false (default until §3.9 B1c check == 1.0), jobs run one after
-    another on ``gpus[0]``. With ``parallel_cards`` true, waves of up to ``len(gpus)`` jobs run
-    concurrently reading the same frozen ``--cache-from`` snapshot of all prior completed waves
-    so parallel jobs never race on partial pair caches and keep deterministic ``I-C2`` parity.
+    With ``parallel_cards`` false, jobs run one after another on ``gpus[0]``. With
+    ``parallel_cards`` true, waves of up to ``len(gpus)`` jobs run concurrently reading the same
+    frozen ``--cache-from`` snapshot of all prior completed waves, verified at each wave barrier.
     """
     from vlsft.p2 import prepare_scorers, score_env
 
     if not gpus:
         raise ValueError("gpus must be non-empty")
+    if len(set(gpus)) != len(gpus):
+        raise ValueError(f"duplicate gpus: {list(gpus)!r}")
     sink = [] if sink is None else sink
     if not gen_ids:
         return sink
@@ -880,7 +916,13 @@ def score_all(
             return rec
 
         run_lanes(per_gpu, one, sink)
-        done.extend(wave_done[gid] for gid in wave if gid in wave_done)
+        ordered = [wave_done[gid] for gid in wave if gid in wave_done]
+        if parallel_cards:
+            _check_wave_ic2(root / "runs", ordered)
+        done.extend(ordered)
+        if parallel_cards and len(wave_done) < len(wave):
+            say("parallel scoring wave had failed job(s); stopping remaining waves")
+            break
 
     return sink
 

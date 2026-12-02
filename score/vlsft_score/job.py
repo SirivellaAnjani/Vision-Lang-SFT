@@ -74,6 +74,8 @@ def run_unique_job(
     parent: Path, make_id: Callable[[], str], *, retries: int = 0
 ) -> Iterator[tuple[str, Path]]:
     """Claim a unique job folder (retrying on 1-second timestamp collision when parallel)."""
+    if retries < 0:
+        raise ValueError(f"retries must be >= 0, got {retries}")
     parent_p = Path(parent)
     for attempt in range(retries + 1):
         job_id = make_id()
@@ -85,9 +87,6 @@ def run_unique_job(
                 raise
             time.sleep(1.05)
     try:
-        announce = os.environ.get(ANNOUNCE_ENV)
-        if announce:
-            Path(announce).write_text(str(folder) + "\n", encoding="utf-8")
         yield job_id, folder
     except BaseException as exc:
         set_status(folder, _failure_text(exc))

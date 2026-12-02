@@ -306,8 +306,20 @@ def test_run_unique_job_retries_on_timestamp_collision(tmp_path, monkeypatch) ->
     assert len(sleeps) == 1
     assert read_status(folder) == "done"
 
+    with pytest.raises(ValueError, match="retries"):
+        with job.run_unique_job(tmp_path / "runs", lambda: "never", retries=-1):
+            pass
 
-def test_pair_cache_write_new_is_atomic_and_rejects_existing(tmp_path: Path) -> None:
+    def fail_create(*_a):
+        raise FileExistsError
+
+    monkeypatch.setattr(job, "create_job_folder", fail_create)
+    with pytest.raises(FileExistsError):
+        with job.run_unique_job(tmp_path / "runs", lambda: second, retries=1):
+            pass
+
+
+def test_pair_cache_write_new_is_atomic_and_rejects_existing(tmp_path: Path, monkeypatch) -> None:
     fp = cache_mod.fingerprint({"v": 3})
     c = cache_mod.PairCache(fp, "scored_strings")
     k = c.key("Clear lungs.", "Clear.", "stripped")
@@ -320,3 +332,14 @@ def test_pair_cache_write_new_is_atomic_and_rejects_existing(tmp_path: Path) -> 
     assert c2.get(k) == {"rougeL_f1": 0.5}
     with pytest.raises(FileExistsError):
         c.write_new(out)
+
+    def fail_replace(*_a):
+        raise OSError("disk full")
+
+    # Temp file is cleaned up if rename fails mid-publish
+    c.put(c.key("A", "B", "raw"), {"rougeL_f1": 0.1})
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(OSError, match="disk full"):
+        c.write_new(tmp_path / "pair_cache_fail.jsonl")
+    assert not list(tmp_path.glob(".pair_cache_fail.jsonl.tmp-*"))
+    assert not (tmp_path / "pair_cache_fail.jsonl").exists()

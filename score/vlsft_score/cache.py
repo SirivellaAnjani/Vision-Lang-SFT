@@ -19,6 +19,8 @@ import hashlib
 import json
 import math
 import os
+import threading
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -152,7 +154,8 @@ class PairCache:
             "fingerprint": self.fingerprint,
             "key_rule": self.key_rule,
         }
-        tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}")
+        tmp_name = f".{target.name}.tmp-{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
+        tmp = target.with_name(tmp_name)
         try:
             with tmp.open("x", encoding="utf-8", newline="\n") as fh:
                 fh.write(json.dumps({"header": header}, sort_keys=True) + "\n")

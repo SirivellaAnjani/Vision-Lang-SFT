@@ -1498,6 +1498,69 @@ def test_scoring_waves_run_parallel_cards_with_barrier_and_single_gpu_fallback(
     assert calls["g6"] == ("0", ["--cache-from", "old", "sc-g5"])
 
 
+def test_scoring_waves_fail_fast_ic2_conflict_and_duplicate_gpus(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import json
+
+    import vlsft.p2 as P2
+
+    with pytest.raises(ValueError, match="duplicate gpus"):
+        MG.score_all(["g1"], tmp_path, ["0", "0"], tmp_path, tmp_path, [], parallel_cards=True)
+
+    monkeypatch.setattr(P2, "prepare_scorers", lambda *_a: tmp_path / "scorers")
+    monkeypatch.setattr(P2, "score_env", lambda _root, gpu, _s: {"GPU": gpu})
+
+    # Partial failure inside Wave 0 stops Wave 1 and excludes failed pass from done/sink score_run
+    ran: list[str] = []
+
+    def partial_step(cmd, **_kw):
+        gid = cmd[cmd.index("--runs") + 1]
+        ran.append(gid)
+        return (None, 1.0) if gid == "g2" else (tmp_path / f"sc-{gid}", 1.0)
+
+    monkeypatch.setattr(MG, "run_step", partial_step)
+    sink: list = []
+    MG.score_all(
+        ["g1", "g2", "g3", "g4"],
+        tmp_path,
+        ["0", "1"],
+        tmp_path,
+        tmp_path,
+        sink,
+        parallel_cards=True,
+    )
+    assert ran == ["g1", "g2"]
+    assert [(x["gen_run"], x["score_run"]) for x in sink] == [("g1", "sc-g1"), ("g2", None)]
+
+    # Same-wave I-C2 conflict across sibling pair_cache.jsonl files fails at wave barrier
+    runs = tmp_path / "runs"
+    for gid, val in (("g1", 0.5), ("g2", 0.9)):
+        d = runs / f"sc-{gid}"
+        d.mkdir(parents=True)
+        lines = [
+            json.dumps({"header": {"fingerprint": "fp1", "key_rule": "scored_strings"}}),
+            json.dumps({"key": "k" * 64, "value": {"rougeL_f1": val}}),
+        ]
+        (d / "pair_cache.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        MG,
+        "run_step",
+        lambda cmd, **_kw: (runs / f"sc-{cmd[cmd.index('--runs') + 1]}", 1.0),
+    )
+    with pytest.raises(MG.MainGenError, match="I-C2"):
+        MG.score_all(
+            ["g1", "g2", "g3"],
+            tmp_path,
+            ["0", "1"],
+            tmp_path,
+            tmp_path,
+            [],
+            parallel_cards=True,
+        )
+
+
 def test_main_gen_job_forwards_parallel_cards_when_enabled(tree: Path, cfgs, monkeypatch) -> None:
     from vlsft.config import override
 
@@ -1509,7 +1572,8 @@ def test_main_gen_job_forwards_parallel_cards_when_enabled(tree: Path, cfgs, mon
 
     seen: list[bool] = []
 
-    def fake_score(ids, root, gpus, logs, work, sink, cache_from=(), *, parallel_cards=False):  # noqa: ARG001
+    def fake_score(ids, root, gpus, logs, work, sink, cache_from=(), *, parallel_cards=False):
+        _ = (root, gpus, logs, work, cache_from)
         seen.append(parallel_cards)
         sink.extend({"gen_run": g, "score_run": f"s-{g}", "result": "done"} for g in ids)
 

@@ -30,7 +30,7 @@ for _p in (REPO / "score", REPO / "src"):
         sys.path.insert(0, str(_p))
 
 from vlsft_score import cache as cache_mod  # noqa: E402
-from vlsft_score import job, load, models, modes, pipeline, table  # noqa: E402
+from vlsft_score import job, load, models, modes, pipeline, radeval_run, table  # noqa: E402
 from vlsft_score.green_parse import PARSE_RULE  # noqa: E402
 from vlsft_score.text import (  # noqa: E402
     TEXT_RULES_VERSION,
@@ -285,10 +285,10 @@ def _score(
         )
         try:
             res = pipeline.score_items(items, scorers=scorers, cache=cache, settings=settings)
-            # Checks first, writes last: a failed job leaves no reusable cache (S4 F-1, F-2).
-            cache.check_ic2(_other_caches(root / "runs", folder), skip_other_fingerprints=True)
+            # Verify models, then check I-C2 right before atomic publish (minimizes TOCTOU).
             for d, snap in before.items():
                 models.check_unchanged(d, snap)
+            cache.check_ic2(_other_caches(root / "runs", folder), skip_other_fingerprints=True)
             cache.write_new(folder / "pair_cache.jsonl")
             header = {
                 "radeval": installed,
@@ -417,13 +417,13 @@ def ratescore_zero(scored: list[str], optional: Any) -> tuple[list[bool] | None,
     must not cost the RadGraph-XL numbers of the same check (P2 warm-up 2026-11-27: medspacy's
     spaCy 3.7.5 / thinc 8.2.4 don't import under numpy 2.4.6).
     """
-    # Empty or punctuation-only text has no entities and makes RaTEScore raise IndexError (S4 F-13)
-    filled = [t for t in scored if any(ch.isalnum() for ch in t)]
+    # Empty, punctuation-only, or <3-char strings leave no RaTEScore sentences (IndexError, S4 F-13)
+    filled = [t for t in scored if radeval_run.has_ratescore_content(t)]
     try:
         rate = iter(optional("ratescore", filled, filled))
         return [
-            next(rate) == 0 if any(ch.isalnum() for ch in t) else True for t in scored
-        ], None  # non-alphanumeric reference: no entity
+            next(rate) == 0 if radeval_run.has_ratescore_content(t) else True for t in scored
+        ], None  # no usable RaTEScore segment -> zero entity credit
     except Exception as e:  # reported in refcheck.json, never silent
         return None, f"{type(e).__name__}: {e}"[:300]
 

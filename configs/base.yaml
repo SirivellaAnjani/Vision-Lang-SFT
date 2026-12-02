@@ -329,7 +329,7 @@ scoring:
   cache:
     key: {value: scored_strings, status: decided, decision: D-172, source: "D-172 R5 (amends D-104)", proposed_by: ours, decides: user, needed_by: P2}
   device: cuda:0
-  parallel_cards: {value: false, status: decided, decision: D-283, source: "D-283 (Rule 19); single card for Main V (~5-12 h); revisit via M5 §3.9 B1c cross-card check at pre-Main-T user pause", proposed_by: ours, decides: user, needed_by: main-run scoring}
+  parallel_cards: {value: true, status: decided, decision: D-283, source: "D-283 (Rule 19) + M5 §3.9 B1c parity confirmed 640/640 = 1.0 (cuda:0 vs cuda:1, main-score-report-s0-batchcheck-report-20261202-095542-5b90fe); wave-based 2-card Stage-T scoring", proposed_by: ours, decides: user, needed_by: main-run scoring}
   offline: true
   metrics:
     must_have: {value: [rougeL_f1, radgraph_partial, green_sig_count, green_score, green_total_count, green_insig_count, green_categories, radgraph_simple, radgraph_complete, radgraph_relation_f1, bertscore_f1, chexbert_labels_corpus_f1, bleu4_corpus], status: decided, decision: D-172, source: "D-079 must-have list; D-172 R3/R4 (entity F1 = radgraph_simple; the left/right diff moves to F11)", proposed_by: ours, decides: user, needed_by: P2}

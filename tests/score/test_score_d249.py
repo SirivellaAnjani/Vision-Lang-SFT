@@ -86,7 +86,7 @@ def test_d283_scoring_code_version_and_all_scoring_keys_decided() -> None:
     assert cfg.get("scoring.green.none_pattern") == dict(DEFAULT_NONE_PATTERNS)
     assert cfg.get("scoring.too_short.as_missing") is False
     assert cfg.get("scoring.green.fallback_trigger_hours") == 48
-    assert cfg.get("scoring.parallel_cards") is False
+    assert cfg.get("scoring.parallel_cards") is True
     assert cfg.get("scoring.green.near_cap_margin") == 8
     assert cfg.get("scoring.models.scorers_dir") == "models/scorers-v1"
     assert len(cfg.get("scoring.models.pins")) == 11
@@ -183,7 +183,7 @@ def test_d283_ratescore_empty_string_guard_partial_and_all_empty(tmp_path, monke
 
 
 def test_ratescore_non_alnum_punctuation_only_guard(tmp_path, monkeypatch) -> None:
-    """Punctuation-only texts (Main V s4000 case_id=2322 'XXXX .' -> '.') return NaN cleanly."""
+    """Punctuation-only & <3-char strings ('XXXX .' -> '.', 'No', '1.', 'A. B.') return NaN."""
     import math
     import sys
     import types
@@ -202,10 +202,10 @@ def test_ratescore_non_alnum_punctuation_only_guard(tmp_path, monkeypatch) -> No
         def __call__(self, *, refs, hyps):
             calls.append((list(refs), list(hyps)))
             if any(
-                not any(ch.isalnum() for ch in r) or not any(ch.isalnum() for ch in h)
+                not radeval_run.has_ratescore_content(r) or not radeval_run.has_ratescore_content(h)
                 for r, h in zip(refs, hyps, strict=True)
             ):
-                raise RuntimeError("RaTEScore dropped non-alnum pair")
+                raise RuntimeError("RaTEScore dropped non-alnum or <3-char pair")
             return {"ratescore": [0.85 for _ in refs]}
 
     fake_mod = types.ModuleType("radeval")
@@ -214,16 +214,24 @@ def test_ratescore_non_alnum_punctuation_only_guard(tmp_path, monkeypatch) -> No
 
     partial = radeval_run.optional(
         "ratescore",
-        ["Clear lungs.", "Clear lungs.", ".", "Normal.", "Normal."],
-        ["Clear.", ".", "Normal.", "!?", "---"],
+        ["Clear lungs.", "Clear lungs.", ".", "Normal.", "Normal.", "Normal.", "Normal."],
+        ["Clear.", ".", "Normal.", "!?", "No", "1.", "A. B."],
     )
     assert partial[0] == 0.85
-    assert all(math.isnan(partial[i]) for i in (1, 2, 3, 4))
+    assert all(math.isnan(partial[i]) for i in range(1, 7))
     assert calls == [(["Clear lungs."], ["Clear."])]
 
-    all_non_alnum = radeval_run.optional("ratescore", ["Clear lungs.", "."], [".", " !?"])
-    assert len(all_non_alnum) == 2 and all(math.isnan(v) for v in all_non_alnum)
+    all_degenerate = radeval_run.optional(
+        "ratescore", ["Clear lungs.", ".", "No"], [".", "A. B.", "1."]
+    )
+    assert len(all_degenerate) == 3 and all(math.isnan(v) for v in all_degenerate)
     assert len(calls) == 1
+
+    entry = _module("score_entry_ratescore_zero", "score/score.py")
+    assert entry.ratescore_zero(
+        ["No effusion.", ".", "No", "1.", "A. B.", "", "Normal heart."],
+        radeval_run.optional,
+    ) == ([False, True, True, True, True, True, False], None)
 
     scorers = FakeScorers()
     scorers.optional = radeval_run.optional

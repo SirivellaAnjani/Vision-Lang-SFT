@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Sequence
 from typing import Any
 
@@ -67,8 +68,24 @@ def bleu_corpus(refs: Sequence[str], hyps: Sequence[str]) -> float:
     return float(score)
 
 
-def _has_alnum(text: str) -> bool:
-    return any(ch.isalnum() for ch in text)
+_RATESCORE_SENT_SPLIT = re.compile(r"(?<=[.!?;])\s+|\n+")
+
+
+def has_ratescore_content(text: str) -> bool:
+    """True iff ``text`` has >= 1 alphanumeric segment of >= 3 chars for RaTEScore.
+
+    RadEval's ``RaTEScore/utils.py`` ``sentence_split()`` keeps medspacy sentences only when
+    ``len(s.split()) > 0 and len(s) >= 3`` (``score/ratescore_split_check.py``); empty,
+    punctuation-only (Main V s4000 case_id=2322 ``"XXXX ." -> "."``), or all-<3-char texts
+    (``"No"``, ``"OK"``, ``"1."``, ``"A. B."``) filter down to ``[]`` and raise ``IndexError``.
+    """
+    stripped = text.strip()
+    if len(stripped) < 3 or not any(ch.isalnum() for ch in stripped):
+        return False
+    return any(
+        len(s.strip()) >= 3 and any(ch.isalnum() for ch in s)
+        for s in _RATESCORE_SENT_SPLIT.split(stripped)
+    )
 
 
 def optional(name: str, refs: Sequence[str], hyps: Sequence[str]) -> list[float]:
@@ -76,14 +93,12 @@ def optional(name: str, refs: Sequence[str], hyps: Sequence[str]) -> list[float]
 
     key = OPTIONAL_KEYS[name]
     if name == "ratescore":
-        # RaTEScore raises IndexError on empty or punctuation-only strings (empty in cecc7e9,
-        # D-283; bare "." after XXXX stripping in Main V s4000 case_id=2322).
-        # Short-circuit all-degenerate batches; score alphanumeric pairs normally and return NaN
-        # (D-241) for non-alphanumeric pairs so B76 does not drop ratescore for the whole job.
+        # Short-circuit degenerate/all-short batches; score valid pairs normally and return NaN
+        # (D-241) for guarded pairs so B76 does not drop ratescore for the whole job.
         keep = [
             i
             for i, (r, h) in enumerate(zip(refs, hyps, strict=True))
-            if _has_alnum(r) and _has_alnum(h)
+            if has_ratescore_content(r) and has_ratescore_content(h)
         ]
         if not keep:
             return [math.nan] * len(refs)
