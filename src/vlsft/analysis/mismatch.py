@@ -442,10 +442,12 @@ def mismatched(
     entity_mask: Sequence[bool] | np.ndarray | None = None,
     worst_case_quantile: float = DEFAULT_QUANTILE,
 ) -> dict[str, Any]:
-    """The whole §7.4 section. ``gate_fn(metric, level, case_mask, direction_mask)`` runs D-147's
+    """The whole §7.4 section. ``gate_fn(metric, level, case_mask, subset_mask)`` runs D-147's
     gate on the opposite-label donor outputs: ``case_mask`` = the TOST's case set, and
-    ``direction_mask`` (None when pooled) restricts the one pooled perturbation run to a direction,
-    whose dose is then counted against that direction's own n_inj (D-245)."""
+    ``subset_mask`` (None for the pooled full-set gate; a direction mask for full-set direction
+    gates; or the complete conditional subset ``cond & finite(dbar_rg)`` for D-280 conditional
+    gates) restricts the one pooled perturbation run to that subset so ``N`` and ``n_inj`` apply
+    per subset (D-245, D-280)."""
     groups = table.cases.group
     if family_size is not None and len(metrics) != family_size:
         raise StatsError(f"a Holm family has {family_size} members (plan §8), got {metrics}")

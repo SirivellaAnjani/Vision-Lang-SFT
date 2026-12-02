@@ -154,3 +154,82 @@ def test_load_reads_score_and_generation_runs(tmp_path) -> None:
     (runs_dir / "gen1" / "STATUS").write_text("running\n", "utf-8")
     with pytest.raises(T.TableError, match="not done"):
         T.load(runs_dir, split, ["score1"], [1000], primary_form="stripped")
+
+
+def test_table_build_rejects_mixed_models_across_slices() -> None:
+    """Opus R-m1 / Sonnet N-m3: T20 + T10 runs may merge per (cell, seed) only when they share
+    the same (parent_run, checkpoint)."""
+    cases = T.Cases.from_split_rows(
+        [
+            {"uid": "1", "slice": "T20", "group_id": "1", "label_normal": "True"},
+            {"uid": "2", "slice": "T10", "group_id": "2", "label_normal": "False"},
+        ]
+    )
+    base_score = [
+        {
+            "run_id": "gen-t20",
+            "arm": "A1",
+            "seed": 1000,
+            "case_id": "1",
+            "input_condition": "real",
+            "donor_pass": None,
+            "form": "stripped",
+            "rougeL_f1": 0.4,
+        },
+        {
+            "run_id": "gen-t10",
+            "arm": "A1",
+            "seed": 1000,
+            "case_id": "2",
+            "input_condition": "real",
+            "donor_pass": None,
+            "form": "stripped",
+            "rougeL_f1": 0.5,
+        },
+    ]
+    same_model_gens = [
+        {
+            "run_id": "gen-t20",
+            "parent_run": "main-train-A1-s1000-HEADLINE",
+            "checkpoint": "checkpoint-5",
+            "arm": "A1",
+            "seed": 1000,
+            "case_id": "1",
+            "input_condition": "real",
+            "donor_pass": None,
+            "output": "a",
+        },
+        {
+            "run_id": "gen-t10",
+            "parent_run": "main-train-A1-s1000-HEADLINE",
+            "checkpoint": "checkpoint-5",
+            "arm": "A1",
+            "seed": 1000,
+            "case_id": "2",
+            "input_condition": "real",
+            "donor_pass": None,
+            "output": "b",
+        },
+    ]
+    t_ok = T.Table.build(cases, [1000], base_score, same_model_gens)
+    assert t_ok.values("rougeL_f1", T.IMAGE).tolist() == [[0.4], [0.5]]
+
+    # Mixed training run (headline T20 + D-055 T10) -> refused
+    mixed_parent = [
+        same_model_gens[0],
+        {
+            **same_model_gens[1],
+            "parent_run": "main-train-A1-s1000-D055",
+            "checkpoint": "checkpoint-10",
+        },
+    ]
+    with pytest.raises(T.TableError, match="mixes models across slices"):
+        T.Table.build(cases, [1000], base_score, mixed_parent)
+
+    # Mixed checkpoint (pick T20 + e5 T10) -> refused
+    mixed_ckpt = [
+        same_model_gens[0],
+        {**same_model_gens[1], "checkpoint": "checkpoint-10"},
+    ]
+    with pytest.raises(T.TableError, match="mixes models across slices"):
+        T.Table.build(cases, [1000], base_score, mixed_ckpt)

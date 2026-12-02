@@ -866,12 +866,12 @@ def test_score_from_refuses_incomplete_stage_t_and_empty_stage_v(tree, cfgs, mon
     # Probe M-1b: Stage T --score-from with 12/60 done passes must fail and hold scoring
     v = tree / "analysis" / "main-mgenv-done"
     v.mkdir()
-    _json(v / "main_gen_result.json", _v_record())
+    models = MG.pick_models(cfgs, tree)
+    _json(v / "main_gen_result.json", _v_record(models=models))
     runs.set_status(v, runs.DONE)
 
     t_partial = tree / "analysis" / "main-mgent-20990101-000000"
     t_partial.mkdir()
-    models = MG.pick_models(cfgs, tree)
     t_passes = MG.plan_passes(models, "T")
     _json(
         t_partial / "main_gen_result.json",
@@ -880,6 +880,7 @@ def test_score_from_refuses_incomplete_stage_t_and_empty_stage_v(tree, cfgs, mon
             "f6_tag": "a" * 40,
             "v_from": v.name,
             "models": models,
+            "d055_waived": True,
             "gens": _gen_rows(t_passes[:12]),
         },
     )
@@ -1815,8 +1816,329 @@ def test_cli_refuses_test_outputs_without_the_f6_tag() -> None:
         MG.main(["--stage", "V", "--no-score", "--score-from", "x"])
     with pytest.raises(SystemExit, match="exclude each other"):
         MG.main(["--stage", "V", "--fill-from", "x", "--score-from", "y"])
+    with pytest.raises(SystemExit, match="for --fill-from only"):
+        MG.main(["--stage", "V", "--allow-code-change"])
     with pytest.raises(SystemExit, match="repeats a card"):
         MG.main(["--stage", "V", "--gpus", "0", "0"])
+
+
+def test_sonnet_recheck_fill_card_affinity_carried_scores_code_guard_and_selector(
+    tree: Path, cfgs, monkeypatch
+) -> None:
+    """Sonnet N-M1, N-m1, N-m2, N-m3, N-n1, N-n2, N-n3:
+    1) --fill-from pins refilled passes to their seed's / D-055's carried GPU card and refuses if
+       that card is absent from --gpus;
+    2) --fill-from --no-score preserves carried scores so a later --score-from scores only new gens;
+    3) --fill-from refuses mixed code commits unless --allow-code-change is passed;
+    4) select_score_runs enforces completeness, D-238 e5->pick fallback, and excludes repeats;
+    5) Stage-T fill/score refuses legacy waiver-less records and V/T model-signature drift."""
+    import time as _t
+
+    monkeypatch.setattr(runs, "pin_code", lambda _repo=None: "a" * 40)
+    monkeypatch.setattr(MG, "push_all", lambda *_a: None)
+    d055_tr = make_run(
+        tree,
+        "A1",
+        1000,
+        curve_best_at(6),
+        stamp="000999",
+        merger_lr=1e-4,
+        run_kind="d055_sensitivity",
+    )
+    dm_id = "main-donormap-20261202-000001-deadbe"
+    dm_dir = tree / "runs" / dm_id
+    dm_dir.mkdir(parents=True)
+    for fn in ("opposite_label.csv", "same_label.csv", "summary.json"):
+        (dm_dir / fn).write_text("case_id,donor_case_id\n", encoding="utf-8")
+    runs.set_status(dm_dir, runs.DONE)
+
+    real_models = MG.pick_models(cfgs, tree)
+    v_dir = tree / "analysis" / "main-mgenv-20261202-000001"
+    v_dir.mkdir(parents=True)
+    _json(v_dir / "main_gen_result.json", _v_record(models=real_models))
+    runs.set_status(v_dir, runs.DONE)
+    d055 = MG.pick_d055_model(cfgs, tree)
+    assert d055["train_run"] == d055_tr.name
+    all_passes = MG.plan_passes(real_models, "T", donor_map=dm_id, d055_model=d055)
+    orig_lanes = MG.lanes(all_passes, ["0", "1"])
+
+    # Assign exact original GPU card to each pass; drop 1 pass from seed 2000 (card 1) and
+    # 1 D-055 pass (forcing D-055 to card 1 for a clean non-default pin check) so fresh balancing
+    # would wrongly put both on card 0.
+    pass_to_gpu = {
+        MG._pass_key(p): ("1" if p.is_d055 else g) for g, ps in orig_lanes.items() for p in ps
+    }
+    missing_s2000 = next(p for p in all_passes if not p.is_d055 and p.seed == 2000)
+    missing_d055 = next(p for p in all_passes if p.is_d055)
+    assert pass_to_gpu[MG._pass_key(missing_s2000)] == "1"
+    assert pass_to_gpu[MG._pass_key(missing_d055)] == "1"
+
+    kept_passes = [p for p in all_passes if p not in (missing_s2000, missing_d055)]
+    done_rows = [
+        {**r, "gpu": pass_to_gpu[MG._pass_key(p)]}
+        for p, r in zip(kept_passes, _gen_rows(kept_passes), strict=True)
+    ]
+    done_scores = [
+        {"gen_run": r["gen_run"], "score_run": f"s-{r['gen_run']}", "result": "done"}
+        for r in done_rows
+    ]
+
+    # Direct lanes() check (N-M1): pinned seed 2000 & D-055 stay on card 1; missing card 1 refuses
+    pinned_s, pinned_d = MG._pinned_cards(done_rows)
+    assert pinned_s[2000] == "1" and pinned_d == "1"
+    pinned_lanes = MG.lanes(
+        [missing_s2000, missing_d055], ["0", "1"], pinned_seeds=pinned_s, pinned_d055=pinned_d
+    )
+    assert list(pinned_lanes) == ["1"] and len(pinned_lanes["1"]) == 2
+    with pytest.raises(MG.MainGenError, match="D-073 card affinity"):
+        MG.lanes([missing_s2000, missing_d055], ["0"], pinned_seeds=pinned_s, pinned_d055=pinned_d)
+
+    prev_dir = tree / "analysis" / "main-mgent-20261202-010010"
+    prev_dir.mkdir(parents=True)
+    _json(
+        prev_dir / "main_gen_result.json",
+        {
+            "stage": "T",
+            "code": "a" * 40,
+            "f6_tag": "a" * 40,
+            "v_from": v_dir.name,
+            "donor_map": dm_id,
+            "models": real_models,
+            "d055_model": d055,
+            "gens": done_rows,
+            "scores": done_scores,
+            "probe_run": "main-probe-done",
+        },
+    )
+    runs.set_status(prev_dir, "failed: OOM")
+
+    # N-M1 end-to-end: --fill-from with --gpus 0 refuses before generate_all
+    gen_seen_lanes: list[dict[str, list[MG.Pass]]] = []
+
+    def fake_gen(passes, root, gpus, logs, sink, *, pinned_seeds=None, pinned_d055=None):  # noqa: ARG001
+        plan = MG.lanes(passes, gpus, pinned_seeds=pinned_seeds, pinned_d055=pinned_d055)
+        gen_seen_lanes.append(plan)
+        for gpu, ps in plan.items():
+            for i, p in enumerate(ps):
+                sink.append(
+                    {
+                        **MG.asdict(p),
+                        "gpu": gpu,
+                        "gen_run": f"g-fill-{gpu}-{i}",
+                        "result": "done",
+                        "n": 320,
+                        "cap_hits": 0,
+                        "empty": 0,
+                    }
+                )
+        return sink
+
+    monkeypatch.setattr(MG, "generate_all", fake_gen)
+    assert (
+        MG.main_gen_job(
+            cfgs,
+            tree,
+            _ns(
+                stage="T",
+                gpus=["0"],
+                f6_tag="a" * 40,
+                v_from=v_dir.name,
+                fill_from=prev_dir.name,
+                no_score=True,
+                no_push=True,
+            ),
+        )
+        == 1
+    )
+    assert gen_seen_lanes == []
+    _t.sleep(1.1)
+
+    # N-m2: different commit refuses without --allow-code-change
+    monkeypatch.setattr(runs, "pin_code", lambda _repo=None: "b" * 40)
+    assert (
+        MG.main_gen_job(
+            cfgs,
+            tree,
+            _ns(
+                stage="T",
+                f6_tag="a" * 40,
+                v_from=v_dir.name,
+                fill_from=prev_dir.name,
+                no_score=True,
+                no_push=True,
+            ),
+        )
+        == 1
+    )
+    bad_code_dir = sorted((tree / "analysis").glob("main-mgent-*"))[-1]
+    assert "mixed-commit generation passes" in runs.read_status(bad_code_dir)
+    _t.sleep(1.1)
+
+    # N-M1 + N-m1 + N-m2: --fill-from --no-score --allow-code-change pins card 1 & keeps 78 scores
+    assert (
+        MG.main_gen_job(
+            cfgs,
+            tree,
+            _ns(
+                stage="T",
+                gpus=["0", "1"],
+                f6_tag="a" * 40,
+                v_from=v_dir.name,
+                fill_from=prev_dir.name,
+                no_score=True,
+                allow_code_change=True,
+                no_push=True,
+            ),
+        )
+        == 0
+    )
+    assert len(gen_seen_lanes) == 1 and list(gen_seen_lanes[0]) == ["1"]
+    fill_dir = sorted((tree / "analysis").glob("main-mgent-*"))[-1]
+    fill_rec = json.loads((fill_dir / "main_gen_result.json").read_text("utf-8"))
+    assert fill_rec["no_score"] is True
+    assert len(fill_rec["scores"]) == len(done_scores)
+    assert fill_rec["carried_code"] == "a" * 40 and fill_rec["code_change_allowed"] is True
+    assert "WARNING — --allow-code-change" in MG.report(fill_rec)
+    _t.sleep(1.1)
+
+    # N-m1 continuation: --score-from fill_dir scores ONLY the 2 newly filled passes
+    scored_batches: list[tuple[list[str], int]] = []
+
+    def fake_score(ids, root, gpus, logs, work, sink, cache_from=()):  # noqa: ARG001
+        scored_batches.append((list(ids), len(cache_from)))
+        for g in ids:
+            sink.append({"gen_run": g, "score_run": f"s-{g}", "result": "done"})
+        return sink
+
+    monkeypatch.setattr(MG, "score_all", fake_score)
+    assert (
+        MG.main_gen_job(
+            cfgs,
+            tree,
+            _ns(
+                stage="T",
+                f6_tag="a" * 40,
+                v_from=v_dir.name,
+                score_from=fill_dir.name,
+                no_push=True,
+            ),
+        )
+        == 0
+    )
+    assert len(scored_batches) == 1
+    assert len(scored_batches[0][0]) == 2 and scored_batches[0][1] == len(done_scores)
+    done_t_dir = sorted((tree / "analysis").glob("main-mgent-*"))[-1]
+    done_t_rec = json.loads((done_t_dir / "main_gen_result.json").read_text("utf-8"))
+
+    # N-m3: select_score_runs completeness, e5->pick fallback, repeat exclusion, view validation
+    e5_runs = MG.select_score_runs(done_t_rec, view="e5")
+    # 5 seeds x (A1 real/no_image + Bt no_image) x 2 slices = 30 runs (pick fallback where pick==e5)
+    assert len(e5_runs) == 30
+    with pytest.raises(MG.MainGenError, match="view must be"):
+        MG.select_score_runs(done_t_rec, view=None)  # type: ignore[arg-type]
+    with pytest.raises(MG.MainGenError, match="incomplete"):
+        MG.select_score_runs({**done_t_rec, "missing_gens": ["one pass"]})
+    # Repeat pass in V record is excluded from pick selection
+    v_rec_with_rep = {
+        "stage": "V",
+        "gens": [
+            {
+                "arm": "A1",
+                "seed": 1000,
+                "slice": "V",
+                "condition": "real",
+                "repeat": None,
+                "view": "pick",
+                "gen_run": "g1",
+                "result": "done",
+            },
+            {
+                "arm": "A1",
+                "seed": 1000,
+                "slice": "V",
+                "condition": "real",
+                "repeat": 2,
+                "view": "pick",
+                "gen_run": "g1-r2",
+                "result": "done",
+            },
+        ],
+        "scores": [
+            {"gen_run": "g1", "score_run": "s1", "result": "done"},
+            {"gen_run": "g1-r2", "score_run": "s1-r2", "result": "done"},
+        ],
+    }
+    assert MG.select_score_runs(v_rec_with_rep, view="pick") == ["s1"]
+
+    # N-n1 & N-n3: legacy waiver-less Stage-T record and V/T model-signature drift both refused
+    legacy_dir = tree / "analysis" / "main-mgent-20261202-010011"
+    legacy_dir.mkdir(parents=True)
+    _json(
+        legacy_dir / "main_gen_result.json",
+        {
+            "stage": "T",
+            "f6_tag": "a" * 40,
+            "v_from": v_dir.name,
+            "donor_map": dm_id,
+            "models": real_models,
+            "gens": done_rows,
+        },
+    )
+    runs.set_status(legacy_dir, "failed: legacy")
+    _t.sleep(1.1)
+    assert (
+        MG.main_gen_job(
+            cfgs,
+            tree,
+            _ns(
+                stage="T",
+                f6_tag="a" * 40,
+                v_from=v_dir.name,
+                score_from=legacy_dir.name,
+                no_push=True,
+            ),
+        )
+        == 1
+    )
+    leg_out = sorted((tree / "analysis").glob("main-mgent-*"))[-1]
+    assert "no D-055 model and no d055_waived" in runs.read_status(leg_out)
+
+    drift_dir = tree / "analysis" / "main-mgent-20261202-010012"
+    drift_dir.mkdir(parents=True)
+    drifted_models = [
+        {**m, "checkpoint": "checkpoint-10"} if (m["arm"], m["seed"]) == ("A1", 1000) else m
+        for m in real_models
+    ]
+    _json(
+        drift_dir / "main_gen_result.json",
+        {
+            "stage": "T",
+            "f6_tag": "a" * 40,
+            "v_from": v_dir.name,
+            "donor_map": dm_id,
+            "models": drifted_models,
+            "d055_model": d055,
+            "gens": done_rows,
+        },
+    )
+    runs.set_status(drift_dir, "failed: drift")
+    _t.sleep(1.1)
+    assert (
+        MG.main_gen_job(
+            cfgs,
+            tree,
+            _ns(
+                stage="T",
+                f6_tag="a" * 40,
+                v_from=v_dir.name,
+                score_from=drift_dir.name,
+                no_push=True,
+            ),
+        )
+        == 1
+    )
+    drift_out = sorted((tree / "analysis").glob("main-mgent-*"))[-1]
+    assert "carried models differ from --v-from" in runs.read_status(drift_out)
 
 
 def test_score_keys_cover_every_key_the_score_job_reads() -> None:

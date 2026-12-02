@@ -414,10 +414,10 @@ def make_masked_gate_fn(
     perturbation run is restricted to ``subset_mask`` so ``N``, ``n_inj``, and dose shortfall apply
     per subset."""
 
-    def fn(metric: str, level: float, case_mask: np.ndarray, direction: np.ndarray | None):
+    def fn(metric: str, level: float, case_mask: np.ndarray, subset_mask: np.ndarray | None):
         pert = perturbed[metric]
-        if direction is not None:
-            pert = restrict(pert, direction, rate=rate)
+        if subset_mask is not None:
+            pert = restrict(pert, subset_mask, rate=rate)
         return gate(
             metric,
             originals[metric],

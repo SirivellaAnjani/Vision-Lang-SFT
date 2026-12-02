@@ -545,34 +545,108 @@ def select_score_runs(
     arm: str | None = None,
     condition: str | None = None,
     exclude_d055: bool = True,
+    require_complete: bool = True,
 ) -> list[str]:
     """Return done score-run IDs from a ``main_gen_result.json`` record for downstream loaders.
 
-    Excludes D-055 sensitivity passes by default (D-055 / D-281) and refuses if any matched done
-    generation pass lacks a finished score run.
+    Excludes D-055 sensitivity passes by default (D-055 / D-281), excludes V-stage ``repeat``
+    passes, applies D-238's ``e5 -> pick`` fallback for seeds where pick == e5, and refuses
+    incomplete records or missing planned/scored passes by default.
     """
+    if view not in ("pick", "e5"):
+        raise MainGenError(f"select_score_runs: view must be 'pick' or 'e5', got {view!r}")
+    if require_complete:
+        if rec.get("error"):
+            raise MainGenError(f"cannot select score runs from errored record: {rec['error']}")
+        if rec.get("missing_gens"):
+            raise MainGenError(
+                f"record is incomplete: {len(rec['missing_gens'])} missing generation pass(es)"
+            )
+    e5_fallback_pick = {
+        (str(m["arm"]), int(m["seed"]))
+        for m in rec.get("models", [])
+        if m.get("checkpoint") == m.get("final_checkpoint")
+    }
+    stage = rec.get("stage")
+    e5_conds_by_arm = {
+        a_name: {c for c, rep in conds if not rep}
+        for a_name, conds in STAGE_PASSES.get(stage or "T", {}).items()
+    }
+
+    def _matches(
+        g_arm: str,
+        g_seed: int,
+        g_cond: str,
+        g_view: str,
+        g_repeat: Any,
+        g_d055: bool,
+    ) -> bool:
+        if g_repeat:
+            return False
+        if exclude_d055 and g_d055:
+            return False
+        if arm is not None and g_arm != arm:
+            return False
+        if condition is not None and g_cond != condition:
+            return False
+        if view == "pick":
+            return g_view == "pick"
+        if g_d055:
+            return False  # D-281: D-055 has pick view only
+        if g_cond not in e5_conds_by_arm.get(g_arm, set()):
+            return False
+        want_view = "pick" if (g_arm, g_seed) in e5_fallback_pick else "e5"
+        return g_view == want_view
+
     score_by_gen = {
         str(x["gen_run"]): str(x["score_run"])
         for x in rec.get("scores", [])
         if x.get("result") == "done" and x.get("gen_run") and x.get("score_run")
     }
+    done_by_key: dict[tuple, str] = {}
     out: list[str] = []
     for g in rec.get("gens", []):
+        g_arm = str(g.get("arm", ""))
+        g_seed = int(g["seed"])
+        g_cond = str(g.get("condition", ""))
+        g_view = str(g.get("view", ""))
+        g_d055 = bool(g.get("is_d055"))
+        if not _matches(g_arm, g_seed, g_cond, g_view, g.get("repeat"), g_d055):
+            continue
         if g.get("result") != "done" or not g.get("gen_run"):
-            continue
-        if exclude_d055 and g.get("is_d055"):
-            continue
-        if view is not None and g.get("view") != view:
-            continue
-        if arm is not None and g.get("arm") != arm:
-            continue
-        if condition is not None and g.get("condition") != condition:
+            if require_complete:
+                raise MainGenError(
+                    f"matching generation pass {g_arm} s{g_seed} {g.get('slice')} {g_cond} "
+                    f"{g_view} is not done ({g.get('result')})"
+                )
             continue
         gid = str(g["gen_run"])
+        pk = _pass_key(g)
+        if pk in done_by_key and done_by_key[pk] != gid:
+            raise MainGenError(f"duplicate done generation pass for {pk}: {done_by_key[pk]}, {gid}")
+        done_by_key[pk] = gid
         sid = score_by_gen.get(gid)
         if sid is None:
             raise MainGenError(f"generation run {gid} has no finished score run in record")
         out.append(sid)
+    if require_complete and stage in STAGE_PASSES and rec.get("models"):
+        planned = plan_passes(
+            rec["models"],
+            stage,
+            donor_map=rec.get("donor_map"),
+            d055_model=rec.get("d055_model"),
+        )
+        missing_planned = [
+            p.label
+            for p in planned
+            if _matches(p.arm, p.seed, p.condition, p.view, p.repeat, p.is_d055)
+            and _pass_key(p) not in done_by_key
+        ]
+        if missing_planned:
+            raise MainGenError(
+                f"record lacks {len(missing_planned)} planned pass(es) for view={view!r}: "
+                + "; ".join(missing_planned[:5])
+            )
     return list(dict.fromkeys(out))
 
 
@@ -678,11 +752,51 @@ def plan_passes(
     return out
 
 
-def lanes(passes: Sequence[Pass], gpus: Sequence[str]) -> dict[str, list[Pass]]:
+def _pinned_cards(
+    done_gens: Sequence[Mapping[str, Any]],
+) -> tuple[dict[int, str], str | None]:
+    """Extract per-seed and D-055 card affinity from carried ``done`` passes (D-073 / M-3)."""
+    by_seed: dict[int, set[str]] = {}
+    d055_cards: set[str] = set()
+    for g in done_gens:
+        gpu = g.get("gpu")
+        if gpu is None:
+            continue
+        gpu_s = str(gpu)
+        if g.get("is_d055"):
+            d055_cards.add(gpu_s)
+        else:
+            by_seed.setdefault(int(g["seed"]), set()).add(gpu_s)
+    pinned_seeds: dict[int, str] = {}
+    for seed, cards in by_seed.items():
+        if len(cards) > 1:
+            raise MainGenError(
+                f"D-073 card affinity violated in earlier job: seed {seed} already spans cards "
+                f"{sorted(cards)}"
+            )
+        pinned_seeds[seed] = next(iter(cards))
+    if len(d055_cards) > 1:
+        raise MainGenError(
+            f"D-073 card affinity violated in earlier job: D-055 passes already span cards "
+            f"{sorted(d055_cards)}"
+        )
+    return pinned_seeds, (next(iter(d055_cards)) if d055_cards else None)
+
+
+def lanes(
+    passes: Sequence[Pass],
+    gpus: Sequence[str],
+    *,
+    pinned_seeds: Mapping[int, str] | None = None,
+    pinned_d055: str | None = None,
+) -> dict[str, list[Pass]]:
     """One group per seed, both arms, all on one card (D-073: the rerun on its original's card;
     no card difference inside a seed's type (i) or type (ii) pair, re-check M-3). Seeds go, in
     ascending order, to the card with the fewest passes so far (ties: the first card); each card
-    runs its seeds in order. D-055 sensitivity passes run together on the lightest card (D-281)."""
+    runs its seeds in order. D-055 sensitivity passes run together on the lightest card (D-281).
+
+    When ``pinned_seeds`` or ``pinned_d055`` is supplied (e.g. from ``--fill-from``), pinned groups
+    stay on their original card and refuse if that card is absent from ``gpus``."""
     groups: dict[int, list[Pass]] = {}
     d055_passes: list[Pass] = []
     for p in passes:
@@ -690,13 +804,36 @@ def lanes(passes: Sequence[Pass], gpus: Sequence[str]) -> dict[str, list[Pass]]:
             d055_passes.append(p)
         else:
             groups.setdefault(p.seed, []).append(p)
+    gpu_set = set(gpus)
     load = dict.fromkeys(gpus, 0)
     out: dict[str, list[Pass]] = {g: [] for g in gpus}
+    pin_s = dict(pinned_seeds or {})
+    unpinned: list[int] = []
     for seed in sorted(groups):
+        if seed in pin_s:
+            card = pin_s[seed]
+            if card not in gpu_set:
+                raise MainGenError(
+                    f"D-073 card affinity: seed {seed} ran on cuda:{card} in the earlier job, "
+                    f"which is not in --gpus {list(gpus)}"
+                )
+            out[card].extend(groups[seed])
+            load[card] += len(groups[seed])
+        else:
+            unpinned.append(seed)
+    if d055_passes and pinned_d055 is not None:
+        if pinned_d055 not in gpu_set:
+            raise MainGenError(
+                f"D-073 card affinity: D-055 ran on cuda:{pinned_d055} in the earlier job, "
+                f"which is not in --gpus {list(gpus)}"
+            )
+        out[pinned_d055].extend(d055_passes)
+        load[pinned_d055] += len(d055_passes)
+    for seed in unpinned:
         g = min(gpus, key=lambda x: (load[x], gpus.index(x)))
         out[g].extend(groups[seed])
         load[g] += len(groups[seed])
-    if d055_passes:
+    if d055_passes and pinned_d055 is None:
         g = min(gpus, key=lambda x: (load[x], gpus.index(x)))
         out[g].extend(d055_passes)
     return {g: ps for g, ps in out.items() if ps}
@@ -866,6 +1003,9 @@ def generate_all(
     gpus: Sequence[str],
     logs: Path,
     sink: list[dict[str, Any]] | None = None,
+    *,
+    pinned_seeds: Mapping[int, str] | None = None,
+    pinned_d055: str | None = None,
 ) -> list[dict]:
     def one(gpu: str, p: Pass) -> dict[str, Any]:
         say(f"gen {p.label} on cuda:{gpu}")
@@ -884,7 +1024,9 @@ def generate_all(
         say(f"gen done: {p.label}: {folder.name}, n {rec['n']}, cap {rec['cap_hits']}")
         return rec
 
-    return run_lanes(lanes(passes, gpus), one, sink)
+    return run_lanes(
+        lanes(passes, gpus, pinned_seeds=pinned_seeds, pinned_d055=pinned_d055), one, sink
+    )
 
 
 def score_all(
@@ -1030,7 +1172,11 @@ def load_earlier(
     prev = json.loads((root / "analysis" / prev_id / "main_gen_result.json").read_text("utf-8"))
     if prev.get("stage") != stage:
         raise MainGenError(f"{flag} {prev_id}: stage {prev.get('stage')}, not {stage}")
-    if "scores" in prev and runs.read_status(root / "analysis" / prev_id) == runs.DONE:
+    if (
+        "scores" in prev
+        and not prev.get("no_score")
+        and runs.read_status(root / "analysis" / prev_id) == runs.DONE
+    ):
         raise MainGenError(f"{flag} {prev_id}: that job finished its scoring; nothing left")
     for other in sorted((root / "analysis").glob("main-mgen*/main_gen_result.json")):
         if other.parent.name in (this_id, prev_id):
@@ -1039,13 +1185,14 @@ def load_earlier(
             o = json.loads(other.read_text("utf-8"))
         except (OSError, ValueError):
             continue
-        if o.get("score_from") == prev_id and o.get("scores"):  # it scored some of them
+        made_new_scores = len(o.get("scores", [])) > len(o.get("carried_scores", []))
+        if o.get("score_from") == prev_id and made_new_scores:  # it scored some of them
             raise MainGenError(
                 f"{flag} {prev_id}: {other.parent.name} already scores from it; "
-                f"use --score-from {other.parent.name}"
+                f"use {flag} {other.parent.name}"
             )
         made_new_gens = len(o.get("gens", [])) > len(o.get("carried_gens", []))
-        if o.get("fill_from") == prev_id and (o.get("scores") or made_new_gens):
+        if o.get("fill_from") == prev_id and (made_new_scores or made_new_gens):
             raise MainGenError(
                 f"{flag} {prev_id}: {other.parent.name} already fills from it; "
                 f"chain from {other.parent.name}"
@@ -1060,6 +1207,9 @@ def report(rec: Mapping[str, Any]) -> str:
     if rec.get("donor_map"):
         lines.append(f"- donor maps: `{rec['donor_map']}`")
     lines.append(f"- code: `{rec.get('code', '?')}`")
+    if rec.get("carried_code"):
+        note = " (WARNING — --allow-code-change)" if rec.get("code_change_allowed") else ""
+        lines.append(f"- carried code: `{rec['carried_code']}`{note}")
     if rec.get("models"):
         lines += [
             "",
@@ -1220,6 +1370,7 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
             rec["v_from"] = a.v_from
         no_probe = bool(getattr(a, "no_probe", False))
         no_d055 = bool(getattr(a, "no_d055", False))
+        allow_code_change = bool(getattr(a, "allow_code_change", False))
         fill_from = getattr(a, "fill_from", None)
         donor_id = _donor_map_id(getattr(a, "donor_map", None)) if a.stage == "T" else None
         if donor_id is not None and not a.score_from and not fill_from:
@@ -1240,8 +1391,25 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
                 prev = load_earlier(root, prev_id, a.stage, aid, flag=flag)
             if a.stage == "T":
                 _check_earlier_stage_t(prev, a, donor_id, flag, prev_id)
+            prev_code = prev.get("code")
+            if prev_code and prev_code != code_pin:
+                if fill_from and not allow_code_change:
+                    raise MainGenError(
+                        f"--fill-from {prev_id}: current code {code_pin} != earlier job code "
+                        f"{prev_code}; refusing mixed-commit generation passes (pass "
+                        "--allow-code-change to proceed explicitly)"
+                    )
+                rec["carried_code"] = prev_code
+                if fill_from:
+                    rec["code_change_allowed"] = True
             rec["score_from" if a.score_from else "fill_from"] = prev_id
             rec["models"] = prev.get("models", [])
+            if a.stage == "T" and v_rec is not None:
+                if _models_signature(rec["models"]) != _models_signature(v_rec.get("models", [])):
+                    raise MainGenError(
+                        f"{flag} {prev_id}: carried models differ from --v-from {a.v_from}; "
+                        "refusing mixed V/T checkpoints"
+                    )
             for k in (
                 "f6_tag",
                 "v_from",
@@ -1252,6 +1420,13 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
             ):
                 if k in prev:
                     rec[k] = prev[k]
+            if a.stage == "T" and no_d055 and not rec.get("d055_model"):
+                rec["d055_waived"] = True
+            if a.stage == "T" and not rec.get("d055_model") and not rec.get("d055_waived"):
+                raise MainGenError(
+                    f"{flag} {prev_id}: earlier stage-T job has no D-055 model and no "
+                    "d055_waived record; pass --no-d055 to explicitly waive D-055"
+                )
             no_probe = bool(no_probe or prev.get("no_probe", False))
             if a.stage == "T":
                 rec["no_probe"] = no_probe
@@ -1261,6 +1436,8 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
                 rec["probe"] = "skipped (--no-probe)"
             earlier_scores = [x for x in prev.get("scores", []) if x.get("result") == "done"]
             rec["carried_scores"] = [x["score_run"] for x in earlier_scores]
+            if earlier_scores:
+                rec["scores"] = list(earlier_scores)
             donor_id = rec.get("donor_map")
             d055 = rec.get("d055_model")
             if a.score_from:
@@ -1278,6 +1455,15 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
                 )
                 done_keys = {_pass_key(g) for g in done_gens}
                 todo_passes = [p for p in planned_fill if _pass_key(p) not in done_keys]
+                pinned_seeds, pinned_d055 = _pinned_cards(done_gens)
+                if todo_passes:
+                    # Validate card-affinity pins against --gpus before probe pre-flight / launch.
+                    lanes(
+                        todo_passes,
+                        a.gpus,
+                        pinned_seeds=pinned_seeds,
+                        pinned_d055=pinned_d055,
+                    )
                 if (
                     a.stage == "T"
                     and v_rec is not None
@@ -1290,7 +1476,18 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
                         f"--fill-from {prev_id}: {len(todo_passes)} missing pass(es) "
                         f"on {list(a.gpus)}"
                     )
-                    generate_all(todo_passes, root, a.gpus, logs, rec["gens"])
+                    if pinned_seeds or pinned_d055 is not None:
+                        generate_all(
+                            todo_passes,
+                            root,
+                            a.gpus,
+                            logs,
+                            rec["gens"],
+                            pinned_seeds=pinned_seeds,
+                            pinned_d055=pinned_d055,
+                        )
+                    else:
+                        generate_all(todo_passes, root, a.gpus, logs, rec["gens"])
                 if (
                     a.stage == "T"
                     and rec.get("v_from")
@@ -1365,6 +1562,7 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
         if held:
             rec["cap_inspected"] = bool(a.cap_inspected)
         if a.no_score:
+            rec["no_score"] = True
             rec["score_note"] = f"not run (--no-score); score these passes with --score-from {aid}"
         elif unread:  # D-093 can't be read on a gated pass that doesn't exist (re-check C-1)
             rec["score_note"] = (
@@ -1549,6 +1747,11 @@ def main(argv: list[str] | None = None) -> int:
         help="stage T: explicitly waive D-055's pre-registered sensitivity passes",
     )
     p.add_argument(
+        "--allow-code-change",
+        action="store_true",
+        help="--fill-from: explicitly allow filling missing passes at a different git commit",
+    )
+    p.add_argument(
         "--cap-inspected",
         action="store_true",
         help="D-093: every cap hit of the V passes was inspected (scoring/stage T may go on)",
@@ -1572,6 +1775,8 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("--no-score and --score-from exclude each other")
     if a.fill_from and a.score_from:
         raise SystemExit("--fill-from and --score-from exclude each other")
+    if a.allow_code_change and not a.fill_from:
+        raise SystemExit("--allow-code-change is for --fill-from only")
     if len(set(a.gpus)) != len(a.gpus):
         raise SystemExit(f"--gpus repeats a card: {a.gpus}")
     import signal
