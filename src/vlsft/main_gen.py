@@ -915,7 +915,15 @@ def score_all(
             say(f"scored {gid}: {folder.name} ({secs:.0f} s)")
             return rec
 
-        run_lanes(per_gpu, one, sink)
+        start_idx = len(sink)
+        try:
+            run_lanes(per_gpu, one, sink)
+        finally:
+            if parallel_cards and len(sink) > start_idx + 1:
+                order = {gid: i for i, gid in enumerate(wave)}
+                sink[start_idx:] = sorted(
+                    sink[start_idx:], key=lambda r: order.get(r["gen_run"], len(order))
+                )
         ordered = [wave_done[gid] for gid in wave if gid in wave_done]
         if parallel_cards:
             _check_wave_ic2(root / "runs", ordered)
