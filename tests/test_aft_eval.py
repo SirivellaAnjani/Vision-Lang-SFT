@@ -292,6 +292,8 @@ def test_aft_eval_no_score_then_score_from_and_cache_chaining(
         runs.set_status(sdir, runs.DONE)
         return sdir, 2.0
 
+    stamps = iter(["20261201-010000", "20261201-010001"])
+    monkeypatch.setattr(runs, "utc_stamp", lambda _now=None: next(stamps))
     monkeypatch.setattr(AE, "run_step", fake_run_step)
     monkeypatch.setattr("vlsft.p2.prepare_scorers", lambda *_a, **_k: tree)
     monkeypatch.setattr("vlsft.p2.score_env", lambda *_a, **_k: {})

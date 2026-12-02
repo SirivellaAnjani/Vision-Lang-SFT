@@ -303,7 +303,7 @@ def nll_job(
                 return iter_donor_rows(cases, arm, donor_of, donor_pool)
             return M.iter_rows(cases, arm, cond)
 
-        grid: list[list[Any]] = []
+        wrote_grid = False
         with (folder / "nll.csv").open("x", encoding="utf-8", newline="") as fh:
             w = csv.writer(fh, lineterminator="\n")
             w.writerow(["step", "case_id", "nll_sum", "n_tokens"])
@@ -316,6 +316,7 @@ def nll_job(
                     model.eval()
                 else:
                     model, _ = M.load_trained(model_dir, ckpt, cfg, dtype, device)
+                grid: list[list[Any]] = []
                 pairs = per_case_nll(
                     model,
                     proc,
@@ -323,10 +324,11 @@ def nll_job(
                     device,
                     amp=amp,
                     check=check,
-                    grid=grid if not grid else None,
+                    grid=None if wrote_grid else grid,
                 )
-                if grid and not (folder / "grid.csv").exists():
+                if not wrote_grid and grid:
                     write_grid_csv(folder / "grid.csv", grid)
+                    wrote_grid = True
                 for c, (x, tok) in zip(cases, pairs, strict=True):
                     w.writerow([step, c.uid, repr(x), tok])
                 fh.flush()
@@ -375,12 +377,17 @@ def main(argv: list[str] | None = None) -> int:
     cfg, root, arm, seed, train_meta = job_config(a.train_run)
     resolve_condition(arm, a.condition)  # refuse before loading data
     slices = SLICES[a.slice]
-    loaded, inputs = M.load_cases(cfg, root, list(slices))
-    cases = sorted((c for s in slices for c in loaded[s]), key=lambda c: c.uid)
     donor_of = pool = sha = None
     if a.condition in DONOR_CONDITIONS:
+        if slices != ("T20", "T10"):
+            raise SystemExit("donor conditions run on the test slice (--slice T, D-255)")
         if a.donor_map is None:
             raise SystemExit(f"--condition {a.condition} needs --donor-map")
+        if (
+            not (a.donor_map / runs.STATUS_FILE).is_file()
+            or runs.read_status(a.donor_map) != runs.DONE
+        ):
+            raise SystemExit(f"--donor-map {a.donor_map}: not a finished vlsft.donor_maps run")
         import hashlib
 
         from vlsft.donor_maps import FILES, read_map
@@ -388,8 +395,9 @@ def main(argv: list[str] | None = None) -> int:
         path = a.donor_map / FILES[a.condition]
         donor_of = {r: row["donor_uid"] for r, row in read_map(path).items()}
         sha = hashlib.sha256(path.read_bytes()).hexdigest()
-        if slices != ("T20", "T10"):
-            raise SystemExit("donor conditions run on the test slice (--slice T, D-255)")
+    loaded, inputs = M.load_cases(cfg, root, list(slices))
+    cases = sorted((c for s in slices for c in loaded[s]), key=lambda c: c.uid)
+    if a.condition in DONOR_CONDITIONS:
         pool = {str(c.uid): c for c in cases}
     folder = nll_job(
         cfg,

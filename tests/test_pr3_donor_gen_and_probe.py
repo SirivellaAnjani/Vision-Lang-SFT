@@ -79,7 +79,9 @@ def _fake_train_run(
     rid = f"{phase}-train-{arm}-s{seed}-{var}-20261201-{stamp}-abcdef"
     folder = root / "runs" / rid
     folder.mkdir(parents=True)
-    (folder / "checkpoints" / ckpt).mkdir(parents=True)
+    ckpt_dir = folder / "checkpoints" / ckpt
+    ckpt_dir.mkdir(parents=True)
+    (ckpt_dir / "adapter_model.safetensors").write_bytes(b"")
     (folder / "config.resolved.yaml").write_text(
         yaml.safe_dump(cfg.to_nested(), sort_keys=True, allow_unicode=True), encoding="utf-8"
     )
@@ -243,7 +245,38 @@ def test_generate_main_donor_cross_slice_grid_and_guards(
 
     monkeypatch.setattr(G, "generate", fake_generate)
 
-    # CLI guard refusals
+    # CLI guard refusals (including m-5 unfinished donor_map before loading data)
+    with pytest.raises(SystemExit, match="not a finished"):
+        G.main(
+            [
+                "--train-run",
+                str(a1_dir),
+                "--checkpoint",
+                "checkpoint-240",
+                "--slice",
+                "T20",
+                "--condition",
+                "opposite_label",
+                "--donor-map",
+                str(dm_dir),
+            ]
+        )
+    runs.set_status(dm_dir, runs.RUNNING)
+    with pytest.raises(SystemExit, match="not a finished"):
+        nll.main(
+            [
+                "--train-run",
+                str(a1_dir),
+                "--slice",
+                "T",
+                "--condition",
+                "opposite_label",
+                "--donor-map",
+                str(dm_dir),
+            ]
+        )
+    assert loaded_slices_seen == []
+    runs.set_status(dm_dir, runs.DONE)
     with pytest.raises(SystemExit, match="D-054"):
         G.main(
             [
@@ -524,6 +557,128 @@ def test_validate_checkpoints_refuses_d055_or_incomplete(tmp_path: Path) -> None
             cfg, tmp_path, [{**models[0], "train_run": d055_tr.name}, *models[1:]]
         )
 
+    # m-3: wrong arm/seed/phase/sched/lr or missing safetensors must refuse
+    tr0 = tmp_path / "runs" / models[0]["train_run"]
+    orig_meta = json.loads((tr0 / "train_meta.json").read_text("utf-8"))
+    for bad_patch in (
+        {"arm": "Bt"},
+        {"seed": True},
+        {"phase": "pilot"},
+        {"sched": "linear"},
+        {"lr": 1e-4},
+    ):
+        (tr0 / "train_meta.json").write_text(
+            json.dumps({**orig_meta, **bad_patch}) + "\n", encoding="utf-8"
+        )
+        with pytest.raises(P.ProbeError, match="metadata does not match"):
+            P.validate_checkpoints(cfg, tmp_path, models)
+    (tr0 / "train_meta.json").write_text(json.dumps(orig_meta) + "\n", encoding="utf-8")
+
+    st_file = tr0 / "checkpoints" / "checkpoint-240" / "adapter_model.safetensors"
+    st_file.unlink()
+    with pytest.raises(P.ProbeError, match=r"adapter_model\.safetensors"):
+        P.validate_checkpoints(cfg, tmp_path, models)
+    st_file.write_bytes(b"")
+
+
+def test_probe_evaluate_skips_sparse_v_without_aborting_r_and_effusion_config() -> None:
+    """PR 3 review m-2 & m-4: sparse validation labels skip V without discarding R, and
+    _effusion_min_positives honors decided analysis.final.ir_candidates without failing D-262."""
+    from vlsft.config import Leaf
+
+    cfg = load_cfg("A1", "main", False)
+    assert P._effusion_min_positives(cfg) == 30
+    assert "analysis.final.ir_candidates" not in cfg.keys_read  # pre-F5 candidate stays untouched
+    leaf = cfg.leaf("analysis.final.ir_candidates")
+    assert leaf is not None
+    cfg.entries[leaf.key] = Leaf(
+        **{
+            **leaf.as_dict(),
+            "key": leaf.key,
+            "value": {**leaf.value, "effusion_min_positives": 15},
+            "status": "decided",
+            "decision": "D-999",
+        }
+    )
+    assert P._effusion_min_positives(cfg) == 15
+
+    rng = np.random.default_rng(7)
+    splits = (["R"] * 60) + (["V"] * 30) + (["T20"] * 20) + (["T10"] * 20)
+    n = len(splits)
+    cases = []
+    split_rows = []
+    y_abn = np.zeros(n, dtype=bool)
+    for i, sl in enumerate(splits):
+        abn = (i % 2) == 1
+        y_abn[i] = abn
+        # V has no "opacity" positives at all, whereas R and T have both classes!
+        mesh = (
+            "Cardiomegaly; Pulmonary Atelectasis"
+            if (sl == "V" and abn)
+            else ("Cardiomegaly; Pulmonary Atelectasis; Opacity" if abn else "normal")
+        )
+        cases.append(_fake_case(i + 1, label_normal=not abn, mesh=mesh))
+        split_rows.append({"uid": str(i + 1), "slice": sl, "group_id": str((i // 2) + 1)})
+
+    ds = P.build_probe_dataset(cases, split_rows, min_effusion=P._effusion_min_positives(cfg))
+    sig = np.where(y_abn, 1.5, -1.5).astype(np.float32)
+    feats: dict[str, np.ndarray] = {
+        "raw_vit": rng.normal(0, 1.0, (n, 4)).astype(np.float32),
+        "base_merger": rng.normal(0, 1.0, (n, 4)).astype(np.float32),
+    }
+    for s in (1000, 2000, 3000, 4000, 5000):
+        feats[f"a1_s{s}"] = np.column_stack([sig, np.zeros((n, 3))]) + rng.normal(
+            0, 0.5, (n, 4)
+        ).astype(np.float32)
+    res = P.evaluate_probes(
+        feats,
+        ds,
+        seeds_list=[1000, 2000, 3000, 4000, 5000],
+        cv_seed=7,
+        boot_rng=np.random.default_rng(11),
+        n_boot=1000,
+    )
+    assert res["min_effusion_test_positives"] == 15
+    assert "a1_mean" in res["fits"]["R"]["opacity"]
+    assert "skipped" in res["fits"]["V"]["opacity"]
+    summary_txt = P.format_report(res)
+    assert "| opacity | — | — | — | — | skipped |" in summary_txt
+    with pytest.raises(P.ProbeError, match="only one class"):
+        P.evaluate_probes(
+            feats,
+            ds,
+            seeds_list=[1000, 2000, 3000, 4000, 5000],
+            cv_seed=7,
+            boot_rng=np.random.default_rng(11),
+            n_boot=1000,
+            fit_splits=("V",),
+        )
+
+
+def test_probe_main_installs_stop_signal_handlers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR 3 review m-1: probe CLI installs SIGTERM/SIGHUP handlers turning stop into interrupt."""
+    import signal
+
+    from vlsft import train as T
+
+    installed: dict[int, Any] = {}
+
+    def fake_signal(sig: int, handler: Any) -> Any:
+        installed[sig] = handler
+        return handler
+
+    monkeypatch.setattr(signal, "signal", fake_signal)
+    monkeypatch.setattr(T, "require_one_gpu", lambda: None)
+    monkeypatch.setattr(T, "load_cfg", lambda *_a: SimpleNamespace(get=lambda _k: str(tmp_path)))
+    monkeypatch.setattr(P, "probe_job", lambda *_a, **_k: tmp_path / "analysis" / "main-probe-x")
+
+    assert P.main(["--v-from", "v1", "--f6-tag", _F6]) == 0
+    assert signal.SIGTERM in installed
+    with pytest.raises(KeyboardInterrupt, match="signal"):
+        installed[signal.SIGTERM](signal.SIGTERM, None)
+
 
 def test_push_results_allows_grid_csv_and_probe_outputs() -> None:
     text = (Path(__file__).resolve().parents[1] / "scripts" / "push_results.sh").read_text("utf-8")
@@ -544,6 +699,7 @@ def test_push_results_allows_grid_csv_and_probe_outputs() -> None:
 
 @pytest.mark.train_env
 def test_donor_generation_and_grid_csv_end_to_end_tiny_hf(tmp_path: Path, hf_assets) -> None:
+    pytest.importorskip("pyarrow")
     torch = pytest.importorskip("torch")
     import conftest
     from fixtures import synth
@@ -631,6 +787,7 @@ def test_donor_generation_and_grid_csv_end_to_end_tiny_hf(tmp_path: Path, hf_ass
 
 @pytest.mark.train_env
 def test_probe_job_end_to_end_tiny_hf_and_final_keys(tmp_path: Path, hf_assets) -> None:
+    pytest.importorskip("pyarrow")
     torch = pytest.importorskip("torch")
     import conftest
     from fixtures import synth
@@ -702,24 +859,33 @@ def test_probe_job_end_to_end_tiny_hf_and_final_keys(tmp_path: Path, hf_assets) 
         dtype=torch.float32,
     )
 
-    # Expose 5 seed model entries (reusing checkpoint-2 across the 5 A1 main seeds on CPU)
+    # Expose 5 seed model entries (clone tiny checkpoint-2 into distinct seed folders on CPU)
+    import shutil
+
+    base_meta = json.loads((tr_folder / "train_meta.json").read_text("utf-8"))
+    seed_models = []
+    for s in (1000, 2000, 3000, 4000, 5000):
+        if s == 1000:
+            s_dir = tr_folder
+        else:
+            s_rid = tr_folder.name.replace("-s1000-", f"-s{s}-")
+            s_dir = tmp_path / "runs" / s_rid
+            (s_dir / "checkpoints").mkdir(parents=True)
+            shutil.copytree(
+                tr_folder / "checkpoints" / "checkpoint-2", s_dir / "checkpoints" / "checkpoint-2"
+            )
+            (s_dir / "train_meta.json").write_text(
+                json.dumps({**base_meta, "run_id": s_rid, "seed": s}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            runs.set_status(s_dir, runs.DONE)
+        seed_models.append(
+            {"arm": "A1", "seed": s, "train_run": s_dir.name, "checkpoint": "checkpoint-2"}
+        )
     v_dir = tmp_path / "analysis" / "main-mgenv-done"
     v_dir.mkdir()
     (v_dir / "main_gen_result.json").write_text(
-        json.dumps(
-            {
-                "stage": "V",
-                "models": [
-                    {
-                        "arm": "A1",
-                        "seed": s,
-                        "train_run": tr_folder.name,
-                        "checkpoint": "checkpoint-2",
-                    }
-                    for s in (1000, 2000, 3000, 4000, 5000)
-                ],
-            }
-        ),
+        json.dumps({"stage": "V", "models": seed_models}),
         encoding="utf-8",
     )
     runs.set_status(v_dir, runs.DONE)

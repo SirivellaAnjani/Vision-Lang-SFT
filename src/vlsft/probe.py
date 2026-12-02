@@ -71,10 +71,23 @@ class ProbeDataset:
     evaluated_labels: tuple[str, ...]
     test_positives: Mapping[str, int]
     effusion_included: bool
+    min_effusion: int = MIN_EFFUSION_TEST_POSITIVES
+
+
+def _effusion_min_positives(cfg: Any | None) -> int:
+    """Honor ``analysis.final.ir_candidates`` once decided at F5; keep D-262 finality pre-F5."""
+    if cfg is not None:
+        leaf = cfg.leaf("analysis.final.ir_candidates")
+        if leaf is not None and leaf.is_final:
+            return int(cfg.get("analysis.final.ir_candidates")["effusion_min_positives"])
+    return MIN_EFFUSION_TEST_POSITIVES
 
 
 def build_probe_dataset(
-    cases: Sequence[Any], split_rows: Iterable[Mapping[str, Any]]
+    cases: Sequence[Any],
+    split_rows: Iterable[Mapping[str, Any]],
+    *,
+    min_effusion: int = MIN_EFFUSION_TEST_POSITIVES,
 ) -> ProbeDataset:
     """Align cases (sorted by ``uid``) with ``split.csv`` groups and §7.11 target labels."""
     by_uid = {int(r["uid"]): r for r in split_rows}
@@ -106,7 +119,7 @@ def build_probe_dataset(
     is_test = np.array([s == "T" for s in splits], dtype=bool)
     y_by_label = {k: np.asarray(v, dtype=np.int8) for k, v in raw_targets.items()}
     test_pos = {k: int(y[is_test].sum()) for k, y in y_by_label.items()}
-    eff_ok = test_pos[OPTIONAL_EFFUSION_LABEL] >= MIN_EFFUSION_TEST_POSITIVES
+    eff_ok = test_pos[OPTIONAL_EFFUSION_LABEL] >= min_effusion
     evaluated = (HEADLINE_LABEL, *MESH_HEAD_LABELS) + ((OPTIONAL_EFFUSION_LABEL,) if eff_ok else ())
     return ProbeDataset(
         uids=tuple(uids),
@@ -116,6 +129,7 @@ def build_probe_dataset(
         evaluated_labels=evaluated,
         test_positives=test_pos,
         effusion_included=eff_ok,
+        min_effusion=int(min_effusion),
     )
 
 
@@ -351,32 +365,46 @@ def evaluate_probes(
             seed_draws: list[np.ndarray] = []
             seed_points: list[float] = []
 
-            for name in feature_names:
-                x = features[name]
-                fit_res = fit_and_score_split(
-                    x[tr_mask],
-                    y_fit,
-                    g_fit,
-                    x[te_mask],
-                    cv_seed=cv_seed,
-                    cs=cs,
-                    n_folds=n_folds,
-                )
-                probs = fit_res["test_probs"]
-                pt = float(roc_auc_score(y_te, probs))
-                draws = weighted_auroc_draws(y_te, probs, te_group_idx, boot_idx)
-                ci, n_inv = _bootstrap_ci(draws)
-                per_source[name] = {
-                    "auroc": pt,
-                    "ci95": ci,
-                    "n_invalid_boot": n_inv,
-                    "best_c": fit_res["best_c"],
-                    "cv_losses": fit_res["cv_losses"],
-                    "above_chance": bool(math.isfinite(ci[0]) and ci[0] > 0.5),
-                }
-                if name.startswith("a1_s"):
-                    seed_points.append(pt)
-                    seed_draws.append(draws)
+            try:
+                for name in feature_names:
+                    x = features[name]
+                    fit_res = fit_and_score_split(
+                        x[tr_mask],
+                        y_fit,
+                        g_fit,
+                        x[te_mask],
+                        cv_seed=cv_seed,
+                        cs=cs,
+                        n_folds=n_folds,
+                    )
+                    probs = fit_res["test_probs"]
+                    pt = float(roc_auc_score(y_te, probs))
+                    draws = weighted_auroc_draws(y_te, probs, te_group_idx, boot_idx)
+                    ci, n_inv = _bootstrap_ci(draws)
+                    per_source[name] = {
+                        "auroc": pt,
+                        "ci95": ci,
+                        "n_invalid_boot": n_inv,
+                        "best_c": fit_res["best_c"],
+                        "cv_losses": fit_res["cv_losses"],
+                        "above_chance": bool(math.isfinite(ci[0]) and ci[0] > 0.5),
+                    }
+                    if name.startswith("a1_s"):
+                        seed_points.append(pt)
+                        seed_draws.append(draws)
+            except ProbeError as exc:
+                # Validation sensitivity fits can be sparse on sub-labels; keep primary R intact.
+                if fit_split == "V" and "R" in fit_splits:
+                    log.warning("skipping %s sensitivity probe for %r: %s", fit_split, label, exc)
+                    by_label[label] = {
+                        "n_fit": int(tr_mask.sum()),
+                        "n_fit_pos": int(y_fit.sum()),
+                        "n_test": int(te_mask.sum()),
+                        "n_test_pos": int(y_te.sum()),
+                        "skipped": str(exc),
+                    }
+                    continue
+                raise
 
             mean_draws = np.mean(np.vstack(seed_draws), axis=0)
             mean_ci, mean_inv = _bootstrap_ci(mean_draws)
@@ -410,7 +438,7 @@ def evaluate_probes(
         "n_test_groups": n_te_groups,
         "evaluated_labels": list(dataset.evaluated_labels),
         "effusion_included": dataset.effusion_included,
-        "min_effusion_test_positives": MIN_EFFUSION_TEST_POSITIVES,
+        "min_effusion_test_positives": int(dataset.min_effusion),
         "test_positives": dict(dataset.test_positives),
         "fits": out_splits,
     }
@@ -421,6 +449,8 @@ def validate_checkpoints(
 ) -> tuple[dict[int, Path], list[str]]:
     """Verify five distinct headline A1 seed checkpoints (never D-055) from Stage-V models."""
     want_seeds = [int(s) for s in cfg.get("seeds.main")]
+    lr = float(cfg.get("optim.lr"))
+    sched = cfg.get("sched.type")
     default_mlr = float(cfg.get("merger.lr"))
     by_seed: dict[int, Mapping[str, Any]] = {}
     for m in models:
@@ -444,8 +474,22 @@ def validate_checkpoints(
         if not meta_path.is_file():
             raise ProbeError(f"{tr_dir.name}: missing train_meta.json")
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        raw_seed = meta.get("seed")
+        bad_meta = (
+            meta.get("arm") != "A1"
+            or not isinstance(raw_seed, int)
+            or isinstance(raw_seed, bool)
+            or raw_seed != s
+            or meta.get("phase") != "main"
+            or meta.get("sched") != sched
+            or meta.get("lr") is None
+            or not math.isclose(float(meta["lr"]), lr, rel_tol=1e-12, abs_tol=0.0)
+        )
+        if bad_meta:
+            raise ProbeError(f"{tr_dir.name}: metadata does not match headline A1 s{s} main run")
         if meta.get("run_kind") or (
-            meta.get("merger_lr") is not None and float(meta["merger_lr"]) != default_mlr
+            meta.get("merger_lr") is not None
+            and not math.isclose(float(meta["merger_lr"]), default_mlr, rel_tol=1e-12, abs_tol=0.0)
         ):
             raise ProbeError(f"{tr_dir.name}: sensitivity run cannot enter main §7.11 probe")
         if runs.read_status(tr_dir) != runs.DONE:
@@ -453,6 +497,8 @@ def validate_checkpoints(
         ck_dir = tr_dir / "checkpoints" / str(m["checkpoint"])
         if not ck_dir.is_dir():
             raise ProbeError(f"{ck_dir}: checkpoint directory missing")
+        if not (ck_dir / "adapter_model.safetensors").is_file():
+            raise ProbeError(f"{ck_dir}: missing adapter_model.safetensors")
         ckpts[s] = ck_dir
         train_runs.append(tr_dir.name)
     return ckpts, train_runs
@@ -586,6 +632,12 @@ def format_report(res: Mapping[str, Any]) -> str:
             "|---|---|---|---|---|---|---|",
         ]
         for lbl, b in labels.items():
+            if "skipped" in b:
+                lines.append(
+                    f"| {lbl} | — | — | — | — | skipped | "
+                    f"{b['skipped']} (n_fit={b['n_fit']}, pos={b['n_fit_pos']}) |"
+                )
+                continue
             rv, bm, a1 = b["raw_vit"], b["base_merger"], b["a1_mean"]
             pi = a1["d129"]
             lines.append(
@@ -620,7 +672,11 @@ def probe_job(
     all_cases = sorted(
         (c for s in ("R", "V", "T20", "T10") for c in cases_by_slice[s]), key=lambda c: c.uid
     )
-    dataset = build_probe_dataset(all_cases, table.read_split_rows(split_folder))
+    dataset = build_probe_dataset(
+        all_cases,
+        table.read_split_rows(split_folder),
+        min_effusion=_effusion_min_positives(cfg),
+    )
 
     aid = runs.build_analysis_id(phase="main", what="probe", now=now)
     folder = runs.create_job_folder(root / "analysis", aid)
@@ -694,6 +750,15 @@ def probe_job(
     return folder
 
 
+def _install_stop_handlers() -> None:
+    def on_signal(signum: int, _frame: object) -> None:  # closed window: STATUS failed, not running
+        raise KeyboardInterrupt(f"signal {signum}")
+
+    for name in ("SIGHUP", "SIGTERM"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), on_signal)
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m vlsft.probe", description=__doc__.splitlines()[0])
     p.add_argument("--v-from", required=True, help="finished stage-V job ID or analysis folder")
@@ -704,6 +769,7 @@ def main(argv: list[str] | None = None) -> int:
     a = p.parse_args(argv)
     if not F6_RE.match(a.f6_tag):
         raise SystemExit("probe requires --f6-tag <40-hex hash of the F6 tag>")
+    _install_stop_handlers()
     from vlsft.train import load_cfg, require_one_gpu
 
     require_one_gpu()

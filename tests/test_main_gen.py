@@ -1015,7 +1015,11 @@ def test_gen_preflight_refuses_before_any_job(cfgs, monkeypatch, tmp_path) -> No
     monkeypatch.setattr(MG, "REPO", fake_repo)
     with pytest.raises(SystemExit, match="no --repeat option"):
         MG.check_gen_ready(cfg, "V")
-    MG.check_gen_ready(cfg, "T")  # stage T has no rerun
+    with pytest.raises(SystemExit, match="probe module is missing"):
+        MG.check_gen_ready(cfg, "T")
+    MG.check_gen_ready(cfg, "T", no_probe=True)  # stage T has no rerun
+    (fake_repo / "src" / "vlsft" / "probe.py").write_text("", encoding="utf-8")
+    MG.check_gen_ready(cfg, "T")
     (fake_repo / "src" / "vlsft" / "generate.py").write_text('p.add_argument("--repeat")\n')
     MG.check_gen_ready(cfg, "V")
 
@@ -1054,9 +1058,28 @@ def test_pick_d055_and_full_stage_t_job_end_to_end(tree: Path, cfgs, monkeypatch
     assert d055 is not None and d055["train_run"] == d055_tr.name
     assert d055["checkpoint"] == "checkpoint-6" and d055["is_d055"] is True
 
+    real_models = MG.pick_models(cfgs, tree)
+    for m in real_models:
+        if m["arm"] == "A1":
+            (
+                tree
+                / "runs"
+                / m["train_run"]
+                / "checkpoints"
+                / m["checkpoint"]
+                / "adapter_model.safetensors"
+            ).write_bytes(b"")
+    v_gens = _gen_rows(MG.plan_passes(real_models, "V"))
+    v_scores = [
+        {"gen_run": g["gen_run"], "score_run": f"s-{g['gen_run']}", "result": "done"}
+        for g in v_gens
+        if g["arm"] == "A1"
+    ]
     v_dir = tree / "analysis" / "main-mgenv-done"
     v_dir.mkdir()
-    _json(v_dir / "main_gen_result.json", _v_record())
+    _json(
+        v_dir / "main_gen_result.json", _v_record(models=real_models, gens=v_gens, scores=v_scores)
+    )
     runs.set_status(v_dir, runs.DONE)
 
     dm_id = "main-prep-A1-s7001-donormap-20261201-000001-abcdef"
@@ -1126,6 +1149,265 @@ def test_pick_d055_and_full_stage_t_job_end_to_end(tree: Path, cfgs, monkeypatch
     rec_t2 = json.loads((second_t / "main_gen_result.json").read_text("utf-8"))
     assert rec_t2["probe_run"] == "main-probe-20261201-120000"
     assert rec_t2["donor_map"] == dm_id and len(rec_t2["scores"]) == 80
+
+
+def test_pick_d055_model_ignores_failed_or_non_matching_and_refuses_running(
+    tree: Path, cfgs
+) -> None:
+    """PR 3 review M-1: pick_d055_model skips failed/wrong-LR/seed=null runs, picks a single done
+    retry cleanly, and refuses running or >1 done D-055 runs."""
+    # Non-train folder + null seed must not crash sensitivity_runs or pick_d055_model.
+    junk = tree / "runs" / "main-eval-A1-s1000-junk-20261201-000010-abcdef"
+    junk.mkdir()
+    _json(
+        junk / "train_meta.json", {"run_id": junk.name, "arm": "A1", "seed": None, "phase": "main"}
+    )
+    # Failed D-055 attempt and wrong-LR sensitivity run are ignored -> None.
+    make_run(
+        tree,
+        "A1",
+        1000,
+        curve_best_at(6),
+        stamp="000901",
+        run_kind="pre-registered sensitivity (D-055)",
+        merger_lr=1e-4,
+        status="failed: OOM",
+    )
+    make_run(
+        tree,
+        "A1",
+        1000,
+        curve_best_at(6),
+        lr=1e-4,
+        stamp="000902",
+        run_kind="wrong-lr sensitivity",
+        merger_lr=1e-4,
+    )
+    assert MG.pick_d055_model(cfgs, tree) is None
+
+    # A clean finished retry at A1's decided LR/sched wins even with the failed attempt present.
+    done_d055 = make_run(
+        tree,
+        "A1",
+        1000,
+        curve_best_at(4),
+        stamp="000903",
+        run_kind="pre-registered sensitivity (D-055)",
+        merger_lr=1e-4,
+    )
+    picked = MG.pick_d055_model(cfgs, tree)
+    assert picked is not None and picked["train_run"] == done_d055.name
+
+    second = make_run(
+        tree,
+        "A1",
+        1000,
+        curve_best_at(6),
+        stamp="000904",
+        run_kind="pre-registered sensitivity (D-055)",
+        merger_lr=1e-4,
+        status=runs.RUNNING,
+    )
+    with pytest.raises(MG.MainGenError, match="still running"):
+        MG.pick_d055_model(cfgs, tree)
+    runs.set_status(second, runs.DONE)
+    with pytest.raises(MG.MainGenError, match="at most 1 finished"):
+        MG.pick_d055_model(cfgs, tree)
+
+
+def test_stage_t_preflight_probe_failure_recovery_and_score_from_checks(
+    tree: Path, cfgs, monkeypatch
+) -> None:
+    """PR 3 review M-2 & m-6: Stage T fails pre-flight on bad V checkpoints before generate_all,
+    retries a failed probe on --score-from without ending done, and rejects tag mismatches."""
+    import time as _t
+
+    monkeypatch.setattr(runs, "pin_code", lambda _repo=None: "f" * 40)
+    real_models = MG.pick_models(cfgs, tree)
+    a1_ckpt_files = []
+    for m in real_models:
+        if m["arm"] == "A1":
+            p = (
+                tree
+                / "runs"
+                / m["train_run"]
+                / "checkpoints"
+                / m["checkpoint"]
+                / "adapter_model.safetensors"
+            )
+            p.write_bytes(b"")
+            a1_ckpt_files.append(p)
+    v_gens = _gen_rows(MG.plan_passes(real_models, "V"))
+    v_rec = _v_record(
+        models=real_models,
+        gens=v_gens,
+        scores=[
+            {"gen_run": g["gen_run"], "score_run": f"s-{g['gen_run']}", "result": "done"}
+            for g in v_gens
+            if g["arm"] == "A1"
+        ],
+    )
+    v_dir = tree / "analysis" / "main-mgenv-done"
+    v_dir.mkdir()
+    _json(v_dir / "main_gen_result.json", v_rec)
+    runs.set_status(v_dir, runs.DONE)
+    v_dir2 = tree / "analysis" / "main-mgenv-other"
+    v_dir2.mkdir()
+    _json(v_dir2 / "main_gen_result.json", v_rec)
+    runs.set_status(v_dir2, runs.DONE)
+
+    dm_id = "main-prep-A1-s7001-donormap-20261201-000001-abcdef"
+    dm_dir = tree / "runs" / dm_id
+    dm_dir.mkdir()
+    (dm_dir / "donor_map_opposite_label.csv").write_text("recipient_uid,donor_uid\n", "utf-8")
+    (dm_dir / "donor_map_same_label.csv").write_text("recipient_uid,donor_uid\n", "utf-8")
+    runs.set_status(dm_dir, runs.DONE)
+
+    # m-6: missing adapter_model.safetensors fails before any generate_all call
+    a1_ckpt_files[0].unlink()
+    gen_called: list[int] = []
+    monkeypatch.setattr(
+        MG, "generate_all", lambda ps, *_a, **_kw: gen_called.append(len(ps)) or _gen_rows(ps)
+    )
+    assert (
+        MG.main_gen_job(
+            cfgs,
+            tree,
+            _ns(stage="T", f6_tag="a" * 40, v_from=v_dir.name, donor_map=dm_id, no_push=True),
+        )
+        == 1
+    )
+    assert gen_called == []
+    pre_dir = sorted((tree / "analysis").glob("main-mgent-*"))[-1]
+    assert "pre-flight failed" in runs.read_status(pre_dir)
+    a1_ckpt_files[0].write_bytes(b"")
+
+    # M-2: --no-score run where probe fails ends failed with probe_run=None, keeping gens
+    _t.sleep(1.1)
+    monkeypatch.setattr(MG, "generate_all", _gen_sink(lambda ps, *_a: _gen_rows(ps)))
+    monkeypatch.setattr(
+        MG,
+        "score_all",
+        _score_sink(
+            lambda ids, *_a: [{"gen_run": g, "score_run": f"s-{g}", "result": "done"} for g in ids]
+        ),
+    )
+    probe_results = [None, None, tree / "analysis" / "main-probe-20261201-130000"]
+
+    def fake_probe_step(_cmd, **_kw):
+        return probe_results.pop(0), 1.0
+
+    monkeypatch.setattr(MG, "run_step", fake_probe_step)
+    assert (
+        MG.main_gen_job(
+            cfgs,
+            tree,
+            _ns(
+                stage="T",
+                f6_tag="a" * 40,
+                v_from=v_dir.name,
+                donor_map=dm_id,
+                no_score=True,
+                no_push=True,
+            ),
+        )
+        == 1
+    )
+    no_score_t = sorted((tree / "analysis").glob("main-mgent-*"))[-1]
+    assert runs.read_status(no_score_t).startswith("failed:")
+    assert json.loads((no_score_t / "main_gen_result.json").read_text("utf-8"))["probe_run"] is None
+
+    # --score-from rejects mismatched --f6-tag and --v-from
+    _t.sleep(1.1)
+    assert (
+        MG.main_gen_job(
+            cfgs,
+            tree,
+            _ns(
+                stage="T",
+                f6_tag="b" * 40,
+                v_from=v_dir.name,
+                score_from=no_score_t.name,
+                no_push=True,
+            ),
+        )
+        == 1
+    )
+    bad_f6 = sorted((tree / "analysis").glob("main-mgent-*"))[-1]
+    assert "--f6-tag" in runs.read_status(bad_f6)
+    _t.sleep(1.1)
+    assert (
+        MG.main_gen_job(
+            cfgs,
+            tree,
+            _ns(
+                stage="T",
+                f6_tag="a" * 40,
+                v_from=v_dir2.name,
+                score_from=no_score_t.name,
+                no_push=True,
+            ),
+        )
+        == 1
+    )
+    bad_v = sorted((tree / "analysis").glob("main-mgent-*"))[-1]
+    assert "--v-from" in runs.read_status(bad_v)
+
+    # First --score-from retry where probe fails again MUST stay failed (never done)
+    _t.sleep(1.1)
+    assert (
+        MG.main_gen_job(
+            cfgs,
+            tree,
+            _ns(
+                stage="T",
+                f6_tag="a" * 40,
+                v_from=v_dir.name,
+                score_from=no_score_t.name,
+                no_push=True,
+            ),
+        )
+        == 1
+    )
+    retry_failed = sorted((tree / "analysis").glob("main-mgent-*"))[-1]
+    assert runs.read_status(retry_failed).startswith("failed:")
+
+    # Second retry succeeds in probe + scoring and exits 0
+    _t.sleep(1.1)
+    assert (
+        MG.main_gen_job(
+            cfgs,
+            tree,
+            _ns(
+                stage="T",
+                f6_tag="a" * 40,
+                v_from=v_dir.name,
+                score_from=retry_failed.name,
+                no_push=True,
+            ),
+        )
+        == 0
+    )
+    ok_dir = sorted((tree / "analysis").glob("main-mgent-*"))[-1]
+    assert runs.read_status(ok_dir) == runs.DONE
+    assert (
+        json.loads((ok_dir / "main_gen_result.json").read_text("utf-8"))["probe_run"]
+        == "main-probe-20261201-130000"
+    )
+
+
+def test_check_gen_ready_checks_ir_analysis_for_stage_t_probe(cfgs) -> None:
+    from vlsft.config import Leaf
+
+    cfg = cfgs["A1"]
+    MG.check_gen_ready(cfg, "T", donor_map="dm")
+    leaf = cfg.leaf("seeds.ir_analysis")
+    cfg.entries[leaf.key] = Leaf(
+        **{**leaf.as_dict(), "key": leaf.key, "status": "candidate", "decision": None}
+    )
+    with pytest.raises(SystemExit, match=r"seeds\.ir_analysis \(candidate\)"):
+        MG.check_gen_ready(cfg, "T", donor_map="dm")
+    MG.check_gen_ready(cfg, "T", donor_map="dm", no_probe=True)
 
 
 def test_scoring_runs_on_one_card_in_order_with_every_earlier_cache(tmp_path, monkeypatch):

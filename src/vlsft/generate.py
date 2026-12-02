@@ -710,6 +710,11 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("donor conditions run on the test split (T10, T20, or T; D-039)")
         if a.donor_map is None:
             raise SystemExit(f"--condition {condition} needs --donor-map (runs/<ID>)")
+        if (
+            not (a.donor_map / runs.STATUS_FILE).is_file()
+            or runs.read_status(a.donor_map) != runs.DONE
+        ):
+            raise SystemExit(f"--donor-map {a.donor_map}: not a finished vlsft.donor_maps run")
     elif a.donor_map is not None:
         raise SystemExit("--donor-map is only for opposite_label / same_label")
     model_dir = root / "models" / M.MODEL_NAME
