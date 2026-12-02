@@ -2161,7 +2161,8 @@ def test_sonnet_recheck_fill_card_affinity_carried_scores_code_guard_and_selecto
     # N-m1 continuation: --score-from fill_dir scores ONLY the 2 newly filled passes
     scored_batches: list[tuple[list[str], int]] = []
 
-    def fake_score(ids, root, gpus, logs, work, sink, cache_from=()):  # noqa: ARG001
+    def fake_score(ids, root, gpus, logs, work, sink, cache_from=(), *, parallel_cards=False):
+        _ = (root, gpus, logs, work, parallel_cards)
         scored_batches.append((list(ids), len(cache_from)))
         for g in ids:
             sink.append({"gen_run": g, "score_run": f"s-{g}", "result": "done"})
