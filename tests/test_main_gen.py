@@ -140,7 +140,8 @@ def _gen_sink(fn):
 
 
 def _score_sink(fn):
-    def g(ids, root, gpus, logs, work, sink, cache_from=()):  # noqa: ARG001
+    def g(ids, root, gpus, logs, work, sink, cache_from=(), *, parallel_cards=False):
+        _ = (cache_from, parallel_cards)
         sink.extend(fn(ids, root, gpus, logs, work))
         return sink
 
@@ -1562,6 +1563,8 @@ def test_scoring_waves_fail_fast_ic2_conflict_and_duplicate_gpus(
 
 
 def test_main_gen_job_forwards_parallel_cards_when_enabled(tree: Path, cfgs, monkeypatch) -> None:
+    import time as _t
+
     from vlsft.config import override
 
     monkeypatch.delenv(runs.CODE_PIN_ENV, raising=False)
@@ -1578,9 +1581,11 @@ def test_main_gen_job_forwards_parallel_cards_when_enabled(tree: Path, cfgs, mon
         sink.extend({"gen_run": g, "score_run": f"s-{g}", "result": "done"} for g in ids)
 
     monkeypatch.setattr(MG, "score_all", fake_score)
-    override(cfgs["A1"], "scoring.parallel_cards", True, "B1c parity confirmed test")
     assert MG.main_gen_job(cfgs, tree, _ns(no_push=False)) == 0
-    assert seen == [True]
+    _t.sleep(1.1)
+    override(cfgs["A1"], "scoring.parallel_cards", False, "disable parallel cards test")
+    assert MG.main_gen_job(cfgs, tree, _ns(no_push=False)) == 0
+    assert seen == [True, False]
 
 
 def test_a_stall_keeps_every_finished_pass_in_the_report(tree, cfgs, monkeypatch) -> None:
@@ -1629,7 +1634,8 @@ def test_resume_scores_only_what_is_left_and_pushes_only_new_folders(tree, cfgs,
     monkeypatch.setattr(MG, "run_step", lambda *_a, **_k: (tree / "analysis" / "main-d023-r", 1))
     seen: list = []
 
-    def first(ids, root, gpus, logs, work, sink, cache_from=()):  # noqa: ARG001
+    def first(ids, root, gpus, logs, work, sink, cache_from=(), *, parallel_cards=False):
+        _ = (root, gpus, logs, work, cache_from, parallel_cards)
         for g in ids[:6]:
             sink.append({"gen_run": g, "score_run": f"s-{g}", "result": "done"})
         raise watchdog.StallError("score stalled")
@@ -1640,7 +1646,8 @@ def test_resume_scores_only_what_is_left_and_pushes_only_new_folders(tree, cfgs,
     pushed.clear()
     _t.sleep(1.1)
 
-    def rest(ids, root, gpus, logs, work, sink, cache_from=()):  # noqa: ARG001
+    def rest(ids, root, gpus, logs, work, sink, cache_from=(), *, parallel_cards=False):
+        _ = (root, gpus, logs, work, parallel_cards)
         seen.append((list(ids), list(cache_from)))
         sink.extend({"gen_run": g, "score_run": f"s-{g}", "result": "done"} for g in ids)
 

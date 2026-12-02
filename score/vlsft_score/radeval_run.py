@@ -77,7 +77,8 @@ def has_ratescore_content(text: str) -> bool:
     RadEval's ``RaTEScore/utils.py`` ``sentence_split()`` keeps medspacy sentences only when
     ``len(s.split()) > 0 and len(s) >= 3`` (``score/ratescore_split_check.py``); empty,
     punctuation-only (Main V s4000 case_id=2322 ``"XXXX ." -> "."``), or all-<3-char texts
-    (``"No"``, ``"OK"``, ``"1."``, ``"A. B."``) filter down to ``[]`` and raise ``IndexError``.
+    (``"No"``, ``"OK"``, ``"1."``, ``"A. B."``) filter down to ``[]`` and raise ``IndexError``
+    (all-short) or return fewer values than pairs in mixed batches (``RuntimeError``).
     """
     stripped = text.strip()
     if len(stripped) < 3 or not any(ch.isalnum() for ch in stripped):
