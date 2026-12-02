@@ -74,13 +74,9 @@ class ProbeDataset:
     min_effusion: int = MIN_EFFUSION_TEST_POSITIVES
 
 
-def _effusion_min_positives(cfg: Any | None) -> int:
-    """Honor ``analysis.final.ir_candidates`` once decided at F5; keep D-262 finality pre-F5."""
-    if cfg is not None:
-        leaf = cfg.leaf("analysis.final.ir_candidates")
-        if leaf is not None and leaf.is_final:
-            return int(cfg.get("analysis.final.ir_candidates")["effusion_min_positives"])
-    return MIN_EFFUSION_TEST_POSITIVES
+def _effusion_min_positives(cfg: Any) -> int:
+    """Read D-255 §7.11 effusion threshold through D-262 finality (must be decided by F6)."""
+    return int(cfg.get("analysis.final.ir_candidates")["effusion_min_positives"])
 
 
 def build_probe_dataset(
@@ -311,6 +307,8 @@ def _probe_wording(label: str, ci: Sequence[float], shift: str) -> str:
         sig = f"A1 merger carries {label} signal above chance"
     else:
         sig = f"{label} signal above chance is not shown"
+    if shift == "within the seed spread":
+        return f"{sig}; the change in linear signal vs the base merger is within the seed spread"
     return f"{sig}; vs base merger, SFT {shift} the linear signal"
 
 
@@ -585,6 +583,19 @@ def extract_features(
                         f"case {c.uid}: expected 1 merger hook call, saw {len(captured)}"
                     )
                 vit_tokens = captured.pop()
+                if not vit_rows:
+                    recheck = base_m(vit_tokens)
+                    captured.pop()
+                    if not torch.allclose(
+                        recheck.float().mean(dim=0),
+                        first.float().mean(dim=0),
+                        atol=1e-3,
+                        rtol=1e-3,
+                    ):
+                        raise ProbeError(
+                            f"case {c.uid}: visual.merger pre-hook input does not reproduce "
+                            "base image embeddings"
+                        )
                 vit_rows.append(vit_tokens.float().mean(dim=0).cpu().numpy())
                 base_rows.append(first.float().mean(dim=0).cpu().numpy())
                 for s, sm in seed_mergers.items():
@@ -726,6 +737,7 @@ def probe_job(
         )
         res["f6_tag"] = f6_tag
         res["v_from"] = v_id
+        res["ir_candidates_key"] = "analysis.final.ir_candidates"
         res["checkpoints"] = {str(s): p.name for s, p in ckpts.items()}
         (folder / "probe_result.json").write_text(json.dumps(res, indent=2) + "\n", "utf-8")
         (folder / "probe_summary.txt").write_text(format_report(res), encoding="utf-8")

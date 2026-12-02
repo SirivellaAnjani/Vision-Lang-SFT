@@ -84,11 +84,19 @@ def grid_record(row: Any, batch: Mapping[str, Any], image_pad_id: int) -> list[A
 
 
 def write_grid_csv(path: Path, rows: Iterable[Sequence[Any]]) -> None:
-    """Write ``grid.csv`` once without overwriting an existing file (D-255 item 3)."""
-    with path.open("x", encoding="utf-8", newline="") as fh:
-        gw = csv.writer(fh, lineterminator="\n")
-        gw.writerow(GRID_HEADER)
-        gw.writerows(rows)
+    """Write ``grid.csv`` atomically once without overwriting an existing file (D-255 item 3)."""
+    if path.exists():
+        raise FileExistsError(path)
+    tmp = path.with_name(f"{path.name}.tmp")
+    try:
+        with tmp.open("x", encoding="utf-8", newline="") as fh:
+            gw = csv.writer(fh, lineterminator="\n")
+            gw.writerow(GRID_HEADER)
+            gw.writerows(rows)
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def check_image_content(batch: Mapping[str, Any], n_images: int, image_pad_id: int) -> None:
@@ -229,6 +237,8 @@ def nll_job(
     donor_of: Mapping[str, str] | None = None,
     donor_pool: Mapping[str, Any] | None = None,
     donor_map_sha: str | None = None,
+    run_kind: str | None = None,
+    merger_lr: float | None = None,
 ) -> Path:
     """One F5 job: per-case NLL at step 0 (base) and at each checkpoint, in its own folder.
 
@@ -262,6 +272,8 @@ def nll_job(
         "autocast_bf16": amp,
         "condition": cond,
         "arm_own_condition": own,
+        **({"run_kind": run_kind} if run_kind is not None else {}),
+        **({"merger_lr": merger_lr} if merger_lr is not None else {}),
     }
     try:
         if noimg:  # inside try: a bad golden file still ends in STATUS failed
@@ -279,7 +291,12 @@ def nll_job(
             determinism="set_seed only (D-071)",
             parent_run=train_run.name,
             checkpoint="all" if not steps else ",".join(map(str, steps)),
-            extra_meta={"input_condition": cond, "arm_own_condition": own},
+            extra_meta={
+                "input_condition": cond,
+                "arm_own_condition": own,
+                **({"run_kind": run_kind} if run_kind is not None else {}),
+                **({"merger_lr": merger_lr} if merger_lr is not None else {}),
+            },
         )
         proc = M.load_processor(model_dir, cfg)
         check = None
@@ -375,6 +392,9 @@ def main(argv: list[str] | None = None) -> int:
 
     require_one_gpu()
     cfg, root, arm, seed, train_meta = job_config(a.train_run)
+    from vlsft.generate import resolve_train_run
+
+    _, run_kind, merger_lr = resolve_train_run(cfg, a.train_run, train_meta)
     resolve_condition(arm, a.condition)  # refuse before loading data
     slices = SLICES[a.slice]
     donor_of = pool = sha = None
@@ -416,6 +436,8 @@ def main(argv: list[str] | None = None) -> int:
         donor_of=donor_of,
         donor_pool=pool,
         donor_map_sha=sha,
+        run_kind=run_kind,
+        merger_lr=merger_lr,
     )
     if a.out_file:
         a.out_file.write_text(str(folder) + "\n", encoding="utf-8")

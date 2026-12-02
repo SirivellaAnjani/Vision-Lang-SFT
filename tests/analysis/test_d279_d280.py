@@ -598,7 +598,7 @@ def test_d280_conditional_gate_fail_preserves_superiority_and_proc_only_failure(
         if (
             metric == "radgraph_partial"
             and dir_mask is not None
-            and not bool(dir_mask[0])
+            and not bool(dir_mask[:24].any())
             and int(case_mask.sum()) < 24
         ):
             return {
@@ -1153,7 +1153,9 @@ def test_nc2_differing_steps_in_mismatched():
         "radgraph_partial": 0.5 + 0 * rg_d,
         "green_sig_count": 1.0 + 0 * g_d,
     }
-    sr, gr = _score_matrix_to_rows(cases, {IMAGE: img, DONOR_OPP: don})
+    sr, gr = _score_matrix_to_rows(
+        cases, {IMAGE: img, DONOR_OPP: don}, zero_entity_flags=np.zeros(n, dtype=bool)
+    )
     table = Table.build(cases, SEEDS, sr, gr)
     rb, rp, _, rd = _rngs(131)
 
@@ -1236,7 +1238,9 @@ def test_minor_fixes_m3_m4_m5_nm1():
         "radgraph_partial": 0.5 + 0 * tiny,
         "green_sig_count": g_cmp,
     }
-    sr, gr = _score_matrix_to_rows(cases, {IMAGE: img, DONOR_OPP: don})
+    sr, gr = _score_matrix_to_rows(
+        cases, {IMAGE: img, DONOR_OPP: don}, zero_entity_flags=np.zeros(n, dtype=bool)
+    )
     table = Table.build(cases, SEEDS, sr, gr)
     rb, rp, _, rd = _rngs(141)
     res = Mm.mismatched(
@@ -1260,3 +1264,209 @@ def test_minor_fixes_m3_m4_m5_nm1():
         "superiority statement removed" in n_
         for n_ in res["metrics"]["green_sig_count"]["wording"]["notes"]
     )
+
+
+def test_opus_m1_d279_stricter_gate_level_never_creates_claim():
+    """Opus m-1 (option b): when D-279 max-p shifts GREEN to a laxer Holm step, its gate still runs
+    at max(combined_level, cc_level), so a gate failing at the complete-case level never creates a
+    sig_within or equiv_* claim."""
+    cases = _make_cases(20)
+    n, s = cases.n, len(SEEDS)
+    rng = np.random.default_rng(15)
+    # RadGraph far outside delta (p_tost ~ 1); ROUGE-L moderately equivalent (p_tost ~ 0.003);
+    # GREEN complete-case very tight (step 1 = 96.67%, where gate fails) while worst-case shifts
+    # GREEN past ROUGE-L to step 2 (95.0%, where gate would pass if evaluated at 95.0%!).
+    img_r = rng.uniform(0.3, 0.5, (n, s))
+    cmp_r = img_r - 0.15
+    cmp_r_mid = img_r - 0.0175 + rng.normal(0.0, 0.009, (n, s))
+    img_g = 2.0 + rng.normal(0.0, 0.005, (n, s))
+    cmp_g_miss = img_g + 0.06 + rng.normal(0.0, 0.005, (n, s))
+    # Put high finite comparator tail on cases with missing image so complete-case GREEN is super
+    # tight (step 1 = 96.67%) while 95th-pct imputation shifts worst-case GREEN past ROUGE-L!
+    cmp_g_miss[-3:, :] = 2.65
+    img_g[-3:, :] = np.nan
+    cmp_g_miss[:6, :] = np.nan
+
+    sr, gr = _score_matrix_to_rows(
+        cases,
+        {
+            IMAGE: {"rougeL_f1": img_r, "radgraph_partial": img_r, "green_sig_count": img_g},
+            NO_IMAGE: {
+                "rougeL_f1": cmp_r_mid,
+                "radgraph_partial": cmp_r,
+                "green_sig_count": cmp_g_miss,
+            },
+        },
+        zero_entity_flags=np.zeros(n, dtype=bool),
+    )
+    table = Table.build(cases, SEEDS, sr, gr)
+    seen_green_levels: list[float] = []
+
+    def strict_gate(m: str, level: float) -> dict[str, Any]:
+        if m == "green_sig_count":
+            seen_green_levels.append(level)
+        # Fails strictly at step-1 level (~0.9667), would pass at step-2 level (0.95)
+        passed = level <= 0.96
+        return {
+            "passed": passed,
+            "level": level,
+            "dose_shortfall": False,
+            "pass_wording": "gate ok" if passed else None,
+            "fail_wording": None if passed else "insensitive at δ",
+        }
+
+    rb, rp, _, _ = _rngs(202)
+    res = T1.type_i(
+        table,
+        METRICS,
+        margins=MARGINS,
+        strict=STRICT,
+        grids=dict.fromkeys(METRICS, ()),
+        alpha=0.05,
+        n_boot=1000,
+        n_perm=1000,
+        rng_boot=rb,
+        rng_perm=rp,
+        rng_two_level=None,
+        gate_fn=strict_gate,
+        perm_batch=1000,
+    )
+    g = res["metrics"]["green_sig_count"]
+    # Complete-case GREEN was step 1 (96.67%) and worst-case shifted combined GREEN to step 2 (95%),
+    # yet combined gate ran at the stricter 96.67% level so no sig_within/equiv claim was created.
+    assert g["these_models"]["tost_step"] == 2
+    assert g["these_models"]["gate"]["level"] > 0.96
+    assert g["wording"]["row"] not in ("sig_within", "equiv_both", "equiv_models")
+    assert any(lv > 0.96 for lv in seen_green_levels)
+
+
+def test_opus_m2_d280_per_subset_dose_denominator():
+    """Opus m-2: D-280 conditional gates restrict perturbation N and n_inj to the conditional
+    subset (pooled_cond / dir_cond), not the full pooled or full directional set."""
+    cases = _make_cases(20)
+    n, s = cases.n, len(SEEDS)
+    rng = np.random.default_rng(303)
+    tiny = rng.normal(0.0, 0.0005, (n, s))
+    img = {"rougeL_f1": 0.5 + tiny, "radgraph_partial": 0.5 + tiny, "green_sig_count": 1.0 + tiny}
+    don = {
+        "rougeL_f1": 0.5 + 0 * tiny,
+        "radgraph_partial": 0.5 + 0 * tiny,
+        "green_sig_count": 1.0 + 0 * tiny,
+    }
+    # Half of cases in each direction have zero-entity refs (10 normal + 10 abnormal = 20 kept)
+    zero_flags = np.array([(i % 4) >= 2 for i in range(n)], dtype=bool)
+    sr, gr = _score_matrix_to_rows(
+        cases, {IMAGE: img, DONOR_OPP: don}, zero_entity_flags=zero_flags
+    )
+    table = Table.build(cases, SEEDS, sr, gr)
+    rb, _rp, _, _rd = _rngs(304)
+    idx = T1.family_indices(rb, cases.n_groups, 1000)
+    real_gate = _real_masked_gate_for_table(table, cases, DONOR_OPP, idx)
+    rb2, rp2, _, rd2 = _rngs(304)
+    res = Mm.mismatched(
+        table,
+        METRICS,
+        margins=MARGINS,
+        epsilon=None,
+        alpha=0.05,
+        n_boot=1000,
+        n_perm=1000,
+        rng_boot=rb2,
+        rng_donor=rd2,
+        rng_perm=rp2,
+        gate_fn=real_gate,
+        strict=STRICT,
+        perm_batch=1000,
+    )
+    cond = res["metrics"]["radgraph_partial"]["condition"]["these_models"]["sets"]
+    # Entity-bearing subset has 20 total (10 per direction), NOT 40 total / 20 per direction!
+    assert cond["pooled"]["gate"]["N"] == 20
+    assert cond["pooled"]["gate"]["n_inj"] == 10
+    assert cond["normal<-abnormal"]["gate"]["N"] == 10
+    assert cond["normal<-abnormal"]["gate"]["n_inj"] == 5
+    assert cond["abnormal<-normal"]["gate"]["N"] == 10
+    assert cond["abnormal<-normal"]["gate"]["n_inj"] == 5
+
+
+def test_opus_m3_mismatched_absent_entity_flag_fails_closed():
+    """Opus m-3: absent rg_ref_zero_entities in mismatched() fails closed (never skips D-280)."""
+    cases = _make_cases(16)
+    n, s = cases.n, len(SEEDS)
+    rng = np.random.default_rng(404)
+    tiny = rng.normal(0.0, 0.0005, (n, s))
+    img = {"rougeL_f1": 0.5 + tiny, "radgraph_partial": 0.5 + tiny, "green_sig_count": 1.0 + tiny}
+    don = {
+        "rougeL_f1": 0.5 + 0 * tiny,
+        "radgraph_partial": 0.5 + 0 * tiny,
+        "green_sig_count": 1.0 + 0 * tiny,
+    }
+    sr, gr = _score_matrix_to_rows(cases, {IMAGE: img, DONOR_OPP: don}, zero_entity_flags=None)
+    table = Table.build(cases, SEEDS, sr, gr)
+    rb, rp, _, rd = _rngs(405)
+    res = Mm.mismatched(
+        table,
+        METRICS,
+        margins=MARGINS,
+        epsilon=None,
+        alpha=0.05,
+        n_boot=1000,
+        n_perm=1000,
+        rng_boot=rb,
+        rng_donor=rd,
+        rng_perm=rp,
+        gate_fn=_always_pass_gate,
+        strict=STRICT,
+        perm_batch=1000,
+    )
+    rg = res["metrics"]["radgraph_partial"]
+    assert rg["condition"]["these_models"]["holds"] is False
+    assert rg["condition"]["entity_mask"]["n_unknown"] == n
+    assert rg["wording"]["row"] == "overridden"
+
+
+def test_opus_n9_mismatched_one_sided_degenerate_keeps_passing_d268_legs():
+    """Opus n-9: when complete-case pooled GREEN is degenerate (constant zero diff) while
+    worst-case imputed GREEN is non-degenerate and within delta, D-268 failing list names only
+    the degenerate complete-case keys rather than overwriting passing worst_case_* legs to 1.0."""
+    cases = _make_cases(16)
+    n, s = cases.n, len(SEEDS)
+    rng = np.random.default_rng(505)
+    tiny = rng.normal(0.0, 0.0005, (n, s))
+    # Complete cases all have img == don == 1.0 (d_cc == 0 -> degenerate); 8 missing donor cases
+    # have img = 1.05 and imputed don = 1.0 (d_wc = -0.05 on those 8, non-degenerate & < 0.25).
+    g_img = np.full((n, s), 1.0)
+    g_don = np.full((n, s), 1.0)
+    for i in (0, 1, 2, 3, 16, 17, 18, 19):
+        g_img[i, :] = 1.05
+        g_don[i, :] = np.nan
+    img = {"rougeL_f1": 0.5 + tiny, "radgraph_partial": 0.5 + tiny, "green_sig_count": g_img}
+    don = {
+        "rougeL_f1": 0.5 + 0 * tiny,
+        "radgraph_partial": 0.5 + 0 * tiny,
+        "green_sig_count": g_don,
+    }
+    sr, gr = _score_matrix_to_rows(
+        cases, {IMAGE: img, DONOR_OPP: don}, zero_entity_flags=np.zeros(n, dtype=bool)
+    )
+    table = Table.build(cases, SEEDS, sr, gr)
+    rb, rp, _, rd = _rngs(506)
+    res = Mm.mismatched(
+        table,
+        METRICS,
+        margins=MARGINS,
+        epsilon=None,
+        alpha=0.05,
+        n_boot=1000,
+        n_perm=1000,
+        rng_boot=rb,
+        rng_donor=rd,
+        rng_perm=rp,
+        gate_fn=_always_pass_gate,
+        strict=STRICT,
+        perm_batch=1000,
+    )
+    g_res = res["metrics"]["green_sig_count"]
+    assert g_res["degenerate"] is True and g_res["worst_case"]["degenerate"] is False
+    passes = g_res["these_models"]["tost"]["passes"]
+    assert passes["pooled_studentized"] is False and passes["pooled_percentile"] is False
+    assert passes["worst_case_pooled_percentile"] is True

@@ -262,10 +262,6 @@ def _resolve_entity_mask(
             "n_unknown": 0,
             "n_zero_entity": int(table.cases.n - int(mask.sum())),
         }
-    rows = table.score_rows(IMAGE)
-    has_flag = any(r is not None and "rg_ref_zero_entities" in r for r in rows.flat)
-    if not has_flag:
-        return None
     return VW.entity_mask(table, IMAGE)
 
 
@@ -298,7 +294,9 @@ def _dir_conditional_tost(
         }
     dt = _cluster_tost(np.where(ok, dbar_rg, np.nan), donors, margin, rng_donor, n_boot)
     iv = _interval(dt["draws"], level)
-    passed_tost = (not dt["degenerate"]) and all(float(v) <= alpha_step for v in dt["p"].values())
+    passed_tost = (not dt["degenerate"]) and all(
+        float(v) <= alpha_step + 1e-15 for v in dt["p"].values()
+    )
     return {
         "n": dt["n"],
         "n_donor_clusters": dt["n_clusters"],
@@ -354,9 +352,9 @@ def _eval_mismatched_entity_condition(
         )
     else:
         pool_tost = VW.conditional_tost(dbar_rg, pooled_cond, groups, idx_pooled, margin_rg, level)
-        g_pool = gate_fn("radgraph_partial", level, pooled_cond, None) if gate_fn else None
+        g_pool = gate_fn("radgraph_partial", level, pooled_cond, pooled_cond) if gate_fn else None
     pool_tost_ok = (not pool_tost["degenerate"]) and all(
-        float(v) <= alpha_step for v in pool_tost["p"].values()
+        float(v) <= alpha_step + 1e-15 for v in pool_tost["p"].values()
     )
     pool_entry: dict[str, Any] = {
         "n": pool_tost["n"],
@@ -375,7 +373,7 @@ def _eval_mismatched_entity_condition(
             cmom = mom.mom_type_i(deltas_rg[ok_m], groups[ok_m])
             mom_p = float(mom.tost_p(cmom, margin_rg))
             mom_ci = list(mom.interval(cmom, level))
-            mom_ok = mom_p <= alpha_step
+            mom_ok = mom_p <= alpha_step + 1e-15
         pool_entry["mom_p"] = mom_p
         pool_entry["mom_interval"] = mom_ci
         pool_ok = pool_ok and mom_ok
@@ -396,7 +394,7 @@ def _eval_mismatched_entity_condition(
                 "fail_wording": f"{VW.ZERO_ENTITY_TEXT}: insufficient entity-bearing cases",
             }
         else:
-            g_dir = gate_fn("radgraph_partial", level, dir_cond, dir_mask)
+            g_dir = gate_fn("radgraph_partial", level, dir_cond, dir_cond)
         dir_ok = bool(dc["tost_passed"] and g_dir and g_dir.get("passed"))
         sets_out[direction] = {
             "n": dc["n"],
@@ -444,10 +442,12 @@ def mismatched(
     entity_mask: Sequence[bool] | np.ndarray | None = None,
     worst_case_quantile: float = DEFAULT_QUANTILE,
 ) -> dict[str, Any]:
-    """The whole §7.4 section. ``gate_fn(metric, level, case_mask, direction_mask)`` runs D-147's
+    """The whole §7.4 section. ``gate_fn(metric, level, case_mask, subset_mask)`` runs D-147's
     gate on the opposite-label donor outputs: ``case_mask`` = the TOST's case set, and
-    ``direction_mask`` (None when pooled) restricts the one pooled perturbation run to a direction,
-    whose dose is then counted against that direction's own n_inj (D-245)."""
+    ``subset_mask`` (None for the pooled full-set gate; a direction mask for full-set direction
+    gates; or the complete conditional subset ``cond & finite(dbar_rg)`` for D-280 conditional
+    gates) restricts the one pooled perturbation run to that subset so ``N`` and ``n_inj`` apply
+    per subset (D-245, D-280)."""
     groups = table.cases.group
     if family_size is not None and len(metrics) != family_size:
         raise StatsError(f"a Holm family has {family_size} members (plan §8), got {metrics}")
@@ -583,9 +583,10 @@ def mismatched(
         if m != GREEN_METRIC or wc_info is None:
             return base
         wc_ps = p_all_wc_only(with_mom)
-        if pooled.rows[m].degenerate or wc_info["pooled_row"].degenerate:
-            all_keys = list(base) + [f"worst_case_{k}" for k in wc_ps]
-            return dict.fromkeys(all_keys, 1.0)
+        if pooled.rows[m].degenerate:
+            base = dict.fromkeys(base, 1.0)
+        if wc_info["pooled_row"].degenerate:
+            wc_ps = dict.fromkeys(wc_ps, 1.0)
         return base | {f"worst_case_{k}": v for k, v in wc_ps.items()}
 
     fam_models_cc = _holm(
@@ -661,6 +662,8 @@ def mismatched(
         cond_override: str | None = None,
         cond_within_proc_ok: bool = True,
         degenerate_note: str | None = None,
+        gate_level_models: float | None = None,
+        gate_level_proc: float | None = None,
     ) -> dict[str, Any]:
         def gates_at(level: float) -> dict[str, Any]:
             if gate_fn is None:
@@ -670,9 +673,11 @@ def mismatched(
                 g[d] = gate_fn(m, level, gate_case_mask & r["mask"], r["mask"])
             return g
 
-        gates_m = gates_at(fm_item["level"])
+        gl_m = fm_item["level"] if gate_level_models is None else gate_level_models
+        gl_p = fp_item["level"] if gate_level_proc is None else gate_level_proc
+        gates_m = gates_at(gl_m)
         # the procedure claim has its own Holm step, so its own gate level (R-3 as for type (i))
-        gates_p = gates_m if fp_item["level"] == fm_item["level"] else gates_at(fp_item["level"])
+        gates_p = gates_m if gl_p == gl_m else gates_at(gl_p)
         ok_m = bool(gates_m) and all(g.get("passed") for g in gates_m.values())
         ok_p = bool(gates_p) and all(g.get("passed") for g in gates_p.values())
         intervals = {f"pooled_{k}": v for k, v in pooled_iv_map.items()}
@@ -804,6 +809,16 @@ def mismatched(
             cond_override=(cond_m["override"] if cond_m and not cond_m["holds"] else None),
             cond_within_proc_ok=(cond_p is None or cond_p["holds"]),
             degenerate_note=note_m,
+            gate_level_models=(
+                max(fm["level"], fam_models_cc[j]["level"])
+                if (m == GREEN_METRIC and wc_info is not None)
+                else None
+            ),
+            gate_level_proc=(
+                max(fp["level"], fam_proc_cc[j]["level"])
+                if (m == GREEN_METRIC and wc_info is not None)
+                else None
+            ),
         )
         words = ev["words"]
         if (

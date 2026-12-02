@@ -146,6 +146,7 @@ class Table:
         scores: dict[tuple[str, str, str | None, str], np.ndarray] = {}
         gens: dict[Cell, np.ndarray] = {}
         runs_of: dict[tuple, set[str]] = {}
+        models_of: dict[tuple[tuple, int], set[tuple[str | None, str | None]]] = {}
 
         def place(store: dict, key: tuple, r: Mapping[str, Any], what: str) -> None:
             c, s = str(r["case_id"]), int(r["seed"])
@@ -157,7 +158,16 @@ class Table:
             if arr[idx[c], sidx[s]] is not None:
                 raise TableError(f"case {c} seed {s} twice in {what} cell {key}")
             arr[idx[c], sidx[s]] = r
-            runs_of.setdefault((what, key, s), set()).add(str(r.get("run_id")))
+            runs_of.setdefault((what, key, cases.slices[idx[c]], s), set()).add(
+                str(r.get("run_id"))
+            )
+            if what == "generation" and ("parent_run" in r or "checkpoint" in r):
+                models_of.setdefault((key, s), set()).add(
+                    (
+                        None if r.get("parent_run") is None else str(r["parent_run"]),
+                        None if r.get("checkpoint") is None else str(r["checkpoint"]),
+                    )
+                )
 
         for r in score_rows:
             place(
@@ -165,9 +175,18 @@ class Table:
             )
         for r in gen_rows:
             place(gens, (r["arm"], r["input_condition"], r.get("donor_pass")), r, "generation")
-        for (what, key, s), rids in runs_of.items():
+        for (what, key, sl, s), rids in runs_of.items():
             if len(rids) != 1:
-                raise TableError(f"{what} cell {key} seed {s} mixes runs {sorted(rids)}")
+                raise TableError(f"{what} cell {key} slice {sl} seed {s} mixes runs {sorted(rids)}")
+        for (key, s), models in models_of.items():
+            if len(models) != 1:
+                shown = sorted(
+                    models,
+                    key=lambda x: ("" if x[0] is None else x[0], "" if x[1] is None else x[1]),
+                )
+                raise TableError(
+                    f"generation cell {key} seed {s} mixes models across slices: {shown}"
+                )
         return cls(cases, seeds, primary_form, scores, gens)
 
     # ----- reading -----

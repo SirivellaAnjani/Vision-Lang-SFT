@@ -334,8 +334,12 @@ def contrast_core(
             )
         else:
             tost_interval_m, n_drop_m = row.tost_interval, row.n_dropped_studentized
-        gate_models = gate_fn(m, level_models) if gate_fn else None
-        gate_proc = gate_fn(m, level_proc) if gate_fn else None
+        # D-279 (G-32): evaluate GREEN's combined gate at the stricter of complete-case and
+        # combined Holm levels so a step shift to a laxer level can never create a claim.
+        gate_level_m = max(level_models, row.tost_level) if m in wc_arms else level_models
+        gate_level_p = max(level_proc, proc_tost_cc[m]["level"]) if m in wc_arms else level_proc
+        gate_models = gate_fn(m, gate_level_m) if gate_fn else None
+        gate_proc = gate_fn(m, gate_level_p) if gate_fn else None
         mom_ci = mom.interval(moms[m], level_proc)
         within_proc = pt["verdict"] == "equivalent"
         cond_m = condition_fn(m, "models", level_models) if condition_fn else None
@@ -388,12 +392,12 @@ def contrast_core(
             wrow = w["row"]
             gate_m_cc = (
                 gate_models
-                if abs(row.tost_level - level_models) <= 1e-12
+                if abs(row.tost_level - gate_level_m) <= 1e-12
                 else (gate_fn(m, row.tost_level) if gate_fn else None)
             )
             gate_p_cc = (
                 gate_proc
-                if abs(proc_tost_cc[m]["level"] - level_proc) <= 1e-12
+                if abs(proc_tost_cc[m]["level"] - gate_level_p) <= 1e-12
                 else (gate_fn(m, proc_tost_cc[m]["level"]) if gate_fn else None)
             )
             margin_cc = _margin_rows(row.tost_interval, margins[m], strict[m], grids[m])
