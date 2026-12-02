@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import hashlib
 import json
 import logging
 import math
@@ -23,13 +24,15 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from vlsft import manifest, runs, schema
+from vlsft import donor_maps, donor_rows, manifest, nll, runs, schema
 from vlsft import model as M
 from vlsft import noimg_template as NT
 from vlsft.config import override
 
 REPO = Path(__file__).resolve().parents[2]
-SPLIT_OF_SLICE = {"R": "R", "V": "V", "T10": "T", "T20": "T"}
+CONDITIONS = ("real", "no_image", "medoid", *nll.DONOR_CONDITIONS)
+SLICES = nll.SLICES
+SPLIT_OF_SLICE = {s: ("T" if s in ("T10", "T20", "T") else s) for s in SLICES}
 log = logging.getLogger("generate")
 
 
@@ -267,6 +270,7 @@ def generate(
 
     eos = model.generation_config.eos_token_id
     eos = {eos} if isinstance(eos, int) else set(eos or [])
+    pad_id = proc.tokenizer.convert_tokens_to_ids(M.IMAGE_PAD)
     d209 = input_checker(proc)
     out = []
     for r in rows:
@@ -274,6 +278,7 @@ def generate(
         n_image_tokens = d209(r, enc)
         if check is not None:
             check(r, enc)
+        grid = nll.grid_record(r, enc, pad_id)
         enc = enc.to(device)
         t0 = time.perf_counter()
         with torch.no_grad(), amp_context(device, amp):
@@ -286,6 +291,7 @@ def generate(
                 "hit_cap": len(new) >= dec["max_new_tokens"] and (not new or new[-1] not in eos),
                 "seconds": round(time.perf_counter() - t0, 3),
                 "image_tokens": n_image_tokens,
+                "grid": grid,
             }
         )
     return out
@@ -304,40 +310,72 @@ def generation_rows(
     outs: Sequence[Mapping[str, Any]],
     dec: Mapping[str, Any],
     medoid: Any | None = None,
+    donor_of: Mapping[str, str] | None = None,
+    donor_pool: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     if (condition == "medoid") != (medoid is not None):
         raise MedoidMismatch("the medoid case is given exactly for the medoid condition")
+    is_donor = condition in nll.DONOR_CONDITIONS
+    if is_donor != (donor_of is not None and donor_pool is not None):
+        raise donor_rows.DonorRowError(
+            "donor_of and donor_pool are given exactly for a donor condition"
+        )
+    if not is_donor and (donor_of is not None or donor_pool is not None):
+        raise donor_rows.DonorRowError("donor_of/donor_pool are only for donor conditions")
 
-    def image_id(c: Any) -> str | None:
-        if medoid is not None:
-            return str(medoid.frontal_bytes_sha256)
-        return c.frontal_bytes_sha256 if condition == "real" else None
+    def donor_case(c: Any) -> Any | None:
+        if not is_donor:
+            return None
+        assert donor_of is not None and donor_pool is not None
+        d_uid = donor_of.get(str(c.uid))
+        if d_uid is None or d_uid not in donor_pool:
+            raise donor_rows.DonorRowError(f"case {c.uid}: missing donor {d_uid!r} in donor_pool")
+        return donor_pool[d_uid]
 
-    return [
-        {
-            "schema_version": schema.SCHEMA_VERSION,
-            "run_id": run_id,
-            "parent_run": parent_run,
-            "checkpoint": checkpoint,
-            "arm": arm,
-            "seed": seed,
-            "case_id": str(c.uid),
-            "split": split,
-            "input_condition": condition,
-            "donor_pass": None,
-            "donor_case_id": None,
-            "frontal_image_id": image_id(c),
-            "flipped": False,
-            "medoid_id": None if medoid is None else str(medoid.uid),
-            "output": o["output"],
-            "n_new_tokens": len(o["ids"]),
-            "hit_cap": o["hit_cap"],
-            "starts_with_impression_prefix": o["output"].lstrip().lower().startswith("impression:"),
-            "decoding": dict(dec),
-            "seconds": o["seconds"],
-        }
-        for c, o in zip(cases, outs, strict=True)
-    ]
+    rows: list[dict[str, Any]] = []
+    for c, o in zip(cases, outs, strict=True):
+        d_case = donor_case(c)
+        if d_case is not None:
+            image_id = str(d_case.frontal_bytes_sha256)
+            input_cond = "donor"
+            donor_pass: str | None = condition
+            donor_id: str | None = str(d_case.uid)
+        else:
+            image_id = (
+                str(medoid.frontal_bytes_sha256)
+                if medoid is not None
+                else (c.frontal_bytes_sha256 if condition == "real" else None)
+            )
+            input_cond = condition
+            donor_pass = None
+            donor_id = None
+        rows.append(
+            {
+                "schema_version": schema.SCHEMA_VERSION,
+                "run_id": run_id,
+                "parent_run": parent_run,
+                "checkpoint": checkpoint,
+                "arm": arm,
+                "seed": seed,
+                "case_id": str(c.uid),
+                "split": split,
+                "input_condition": input_cond,
+                "donor_pass": donor_pass,
+                "donor_case_id": donor_id,
+                "frontal_image_id": image_id,
+                "flipped": False,
+                "medoid_id": None if medoid is None else str(medoid.uid),
+                "output": o["output"],
+                "n_new_tokens": len(o["ids"]),
+                "hit_cap": o["hit_cap"],
+                "starts_with_impression_prefix": (
+                    o["output"].lstrip().lower().startswith("impression:")
+                ),
+                "decoding": dict(dec),
+                "seconds": o["seconds"],
+            }
+        )
+    return rows
 
 
 _UNSET = object()
@@ -437,6 +475,9 @@ def gen_job(
     device: str = "cuda",
     extra: Mapping[str, Any] | None = None,
     medoid: tuple[Any, Mapping[str, Any]] | None = None,
+    donor_of: Mapping[str, str] | None = None,
+    donor_pool: Mapping[str, Any] | None = None,
+    donor_map_sha: str | None = None,
     repetition_penalty: float | None = None,
     run_kind: str | None = None,
     merger_lr: Any = _UNSET,
@@ -445,6 +486,19 @@ def gen_job(
     its ``medoid.json`` record) from ``load_medoid``, for the medoid condition only (D-185)."""
     if (condition == "medoid") != (medoid is not None):
         raise MedoidMismatch("a medoid pass needs load_medoid's (case, record), and only it")
+    if condition not in CONDITIONS:
+        raise ValueError(f"unsupported condition {condition!r}; expected {CONDITIONS}")
+    is_donor = condition in nll.DONOR_CONDITIONS
+    if is_donor and (donor_of is None or donor_pool is None or donor_map_sha is None):
+        raise donor_rows.DonorRowError("a donor pass needs donor_of, donor_pool, and donor_map_sha")
+    if not is_donor and (
+        donor_of is not None or donor_pool is not None or donor_map_sha is not None
+    ):
+        raise donor_rows.DonorRowError("donor inputs are only for donor conditions")
+    if is_donor and not M.arm_has_image(arm):
+        raise donor_rows.DonorRowError(f"arm {arm} has no image input (D-054)")
+    if is_donor and SPLIT_OF_SLICE[slice_] != "T":
+        raise donor_rows.DonorRowError(f"donor condition {condition!r} requires a test slice")
     if merger_lr is not _UNSET:
         actual_mlr = merger_lr
     elif hasattr(cfg, "peek"):
@@ -466,6 +520,18 @@ def gen_job(
             inputs = {**inputs, **NT.golden_input_hash()}
         if medoid is not None:  # the frozen medoid-v1 pin (D-185) goes in the manifest
             inputs = {**inputs, "medoid/SHA256SUMS": cfg.get("frozen.medoid")["sha256"]}
+        if is_donor:
+            assert donor_map_sha is not None
+            inputs = {**inputs, f"donor_map_{condition}.csv": donor_map_sha}
+        extra_meta: dict[str, Any] = {"run_kind": run_kind, "merger_lr": actual_mlr}
+        if is_donor:
+            extra_meta.update(
+                {
+                    "input_condition": "donor",
+                    "donor_pass": condition,
+                    "donor_map_sha256": donor_map_sha,
+                }
+            )
         manifest.write_manifest(
             folder,
             cfg,
@@ -476,7 +542,7 @@ def gen_job(
             determinism="greedy, batch 1 (D-072)",
             parent_run=parent_run,
             checkpoint=checkpoint,
-            extra_meta={"run_kind": run_kind, "merger_lr": actual_mlr},
+            extra_meta=extra_meta,
         )
         dec = decoding(cfg, repetition_penalty)
         if repetition_penalty is not None:
@@ -503,15 +569,23 @@ def gen_job(
             check = medoid_check
 
             log.info("medoid pass: uid %s, grid %s (medoid-v1)", m_case.uid, m_rec["grid"])
+        if is_donor:
+            assert donor_of is not None and donor_pool is not None
+            row_iter = donor_rows.iter_donor_rows(cases, arm, donor_of, donor_pool)
+        else:
+            row_iter = M.iter_rows(cases, arm, condition, medoid=m_case)
         outs = generate(
             model,
             proc,
-            M.iter_rows(cases, arm, condition, medoid=m_case),
+            row_iter,
             device,
             dec,
             amp=amp,
             check=check,
         )
+        grid_rows = [o["grid"] for o in outs if "grid" in o]
+        if grid_rows:
+            nll.write_grid_csv(folder / "grid.csv", grid_rows)
         rows = generation_rows(
             run_id=run_id,
             parent_run=parent_run,
@@ -524,9 +598,11 @@ def gen_job(
             outs=outs,
             dec=dec,
             medoid=m_case,
+            donor_of=donor_of,
+            donor_pool=donor_pool,
         )
         schema.write_generations(folder / "generations.jsonl", rows)
-        summary = {
+        summary: dict[str, Any] = {
             "n": len(rows),
             "input_check_d209": f"passed on {len(outs)} inputs",
             "image_tokens": sorted({o["image_tokens"] for o in outs}),
@@ -538,6 +614,16 @@ def gen_job(
             "run_kind": run_kind,
             "merger_lr": actual_mlr,
         }
+        if grid_rows:
+            summary["grid_file"] = "grid.csv"
+        if is_donor:
+            summary.update(
+                {
+                    "input_condition": "donor",
+                    "donor_pass": condition,
+                    "donor_map_sha256": donor_map_sha,
+                }
+            )
         (folder / "gen_summary.json").write_text(json.dumps(summary, indent=2) + "\n", "utf-8")
         runs.set_status(folder, runs.DONE)
     except BaseException as e:
@@ -572,7 +658,18 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--train-run", type=Path, required=True, help="runs/<train run ID> folder")
     p.add_argument("--checkpoint", required=True, help="e.g. checkpoint-600")
     p.add_argument("--slice", default="V", choices=sorted(SPLIT_OF_SLICE))
-    p.add_argument("--condition", default=None, help="default: real (A1), no_image (Bt)")
+    p.add_argument(
+        "--condition",
+        default=None,
+        choices=CONDITIONS,
+        help="default: real (A1), no_image (Bt); opposite_label/same_label need --donor-map",
+    )
+    p.add_argument(
+        "--donor-map",
+        type=Path,
+        default=None,
+        help="the vlsft.donor_maps run folder (runs/<ID>), for opposite_label / same_label",
+    )
     p.add_argument("--n", type=int, default=None, help="first N cases by uid (default: all)")
     p.add_argument(
         "--repetition-penalty",
@@ -605,13 +702,44 @@ def main(argv: list[str] | None = None) -> int:
     cfg, root, arm, seed, meta = job_config(a.train_run)
     mlr_tail, run_kind, merger_lr = resolve_train_run(cfg, a.train_run, meta)
     condition = a.condition or ("real" if M.arm_has_image(arm) else "no_image")
+    is_donor = condition in nll.DONOR_CONDITIONS
+    if condition in ("real", "medoid", *nll.DONOR_CONDITIONS) and not M.arm_has_image(arm):
+        raise SystemExit(f"--condition {condition}: arm {arm} has no image input (D-054)")
+    if is_donor:
+        if SPLIT_OF_SLICE[a.slice] != "T":
+            raise SystemExit("donor conditions run on the test split (T10, T20, or T; D-039)")
+        if a.donor_map is None:
+            raise SystemExit(f"--condition {condition} needs --donor-map (runs/<ID>)")
+    elif a.donor_map is not None:
+        raise SystemExit("--donor-map is only for opposite_label / same_label")
     model_dir = root / "models" / M.MODEL_NAME
-    slices = [a.slice] + (["V"] if condition == "medoid" and a.slice != "V" else [])
+    slices = list(SLICES[a.slice])
+    if condition == "medoid" and "V" not in slices:
+        slices.append("V")
+    if is_donor:
+        for ts in ("T20", "T10"):
+            if ts not in slices:
+                slices.append(ts)
     cases, inputs = M.load_cases(cfg, root, slices)
-    todo = cases[a.slice][: a.n] if a.n else cases[a.slice]
+    todo_all = sorted((c for s in SLICES[a.slice] for c in cases[s]), key=lambda c: c.uid)
+    todo = todo_all[: a.n] if a.n else todo_all
     medoid = None
     if condition == "medoid":  # D-185: the medoid is a V frontal, whatever slice is generated
         medoid = load_medoid(cfg, root, [c for s in slices for c in cases[s]])
+    donor_of = donor_pool = donor_map_sha = None
+    if is_donor:
+        assert a.donor_map is not None
+        map_path = a.donor_map / donor_maps.FILES[condition]
+        donor_of = {r: row["donor_uid"] for r, row in donor_maps.read_map(map_path).items()}
+        donor_map_sha = hashlib.sha256(map_path.read_bytes()).hexdigest()
+        donor_pool = {str(c.uid): c for s in ("T20", "T10") for c in cases[s]}
+        # Consume the donor iterator pre-flight check? Only key/self check here so images wait.
+        for c in todo:
+            duid = donor_of.get(str(c.uid))
+            if duid is None or duid not in donor_pool or duid == str(c.uid):
+                raise donor_rows.DonorRowError(
+                    f"case {c.uid}: invalid donor {duid!r} in {map_path}"
+                )
     ckpt = a.train_run / "checkpoints" / a.checkpoint
     model, info = M.load_trained(model_dir, ckpt, cfg, torch.bfloat16, "cuda")
     proc = M.load_processor(model_dir, cfg)
@@ -627,12 +755,15 @@ def main(argv: list[str] | None = None) -> int:
         cases=todo,
         slice_=a.slice,
         condition=condition,
-        variant=f"{schema.CONDITION_TO_VARIANT[condition]}-c{step}{mlr_tail}{variant_tail}",
+        variant=f"{nll.variant_code(condition)}-c{step}{mlr_tail}{variant_tail}",
         inputs=inputs,
         parent_run=a.train_run.name,
         checkpoint=a.checkpoint,
         extra=info,
         medoid=medoid,
+        donor_of=donor_of,
+        donor_pool=donor_pool,
+        donor_map_sha=donor_map_sha,
         repetition_penalty=a.repetition_penalty,
         run_kind=run_kind,
         merger_lr=merger_lr,

@@ -43,6 +43,7 @@ REPO = Path(__file__).resolve().parents[2]
 CONDITIONS = ("real", "no_image", "opposite_label", "same_label")  # D-056; donors: D-255
 DONOR_CONDITIONS = ("opposite_label", "same_label")
 SLICES = {"V": ("V",), "R": ("R",), "T10": ("T10",), "T20": ("T20",), "T": ("T20", "T10")}
+GRID_HEADER = ("case_id", "t", "h", "w", "n_image_tokens")
 log = logging.getLogger("nll")
 
 
@@ -80,6 +81,14 @@ def grid_record(row: Any, batch: Mapping[str, Any], image_pad_id: int) -> list[A
         return [row["case_id"], "", "", "", n_tok]
     t, h, w = (int(x) for x in g.reshape(-1, 3)[0].tolist())
     return [row["case_id"], t, h, w, n_tok]
+
+
+def write_grid_csv(path: Path, rows: Iterable[Sequence[Any]]) -> None:
+    """Write ``grid.csv`` once without overwriting an existing file (D-255 item 3)."""
+    with path.open("x", encoding="utf-8", newline="") as fh:
+        gw = csv.writer(fh, lineterminator="\n")
+        gw.writerow(GRID_HEADER)
+        gw.writerows(rows)
 
 
 def check_image_content(batch: Mapping[str, Any], n_images: int, image_pad_id: int) -> None:
@@ -317,10 +326,7 @@ def nll_job(
                     grid=grid if not grid else None,
                 )
                 if grid and not (folder / "grid.csv").exists():
-                    with (folder / "grid.csv").open("x", encoding="utf-8", newline="") as gh:
-                        gw = csv.writer(gh, lineterminator="\n")
-                        gw.writerow(["case_id", "t", "h", "w", "n_image_tokens"])
-                        gw.writerows(grid)
+                    write_grid_csv(folder / "grid.csv", grid)
                 for c, (x, tok) in zip(cases, pairs, strict=True):
                     w.writerow([step, c.uid, repr(x), tok])
                 fh.flush()

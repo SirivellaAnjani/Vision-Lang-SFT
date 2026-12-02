@@ -34,7 +34,7 @@ ALLOW_EXACT=(
   calibration.json P0A_SHA256SUMS
   split_tolerances.json split_attempts.jsonl placement_log.csv slice_table.csv
   # M3/M4 + P-checks (track m3m4): numbers, uids and model outputs only; no report text.
-  train_meta.json train_summary.json gen_summary.json nll.csv nll_summary.json
+  train_meta.json train_summary.json gen_summary.json nll.csv nll_summary.json grid.csv
   effective_generation_config.json aft_trace.jsonl aft_summary.json
   # Medoid stage (D-185): counts and the top uids with scores only.
   medoid_rank_summary.json
@@ -54,8 +54,8 @@ ALLOW_EXACT=(
   # model outputs only; references.jsonl itself is never copied.
   monitor_scores.csv score_header.json reference_sha256.csv monitor_copy.csv reference_copy.csv
   copy_header.json p7_monitor.json p7_monitor_report.md
-  # Main-run generation + scoring driver (track main-gen-score): run IDs, checkpoints, counts.
-  main_gen_result.json
+  # Main-run generation + scoring driver (track main-gen-score) + D-255 linear probe: numbers, IDs, checkpoints.
+  main_gen_result.json probe_result.json
   # Ablation A26 adaptive fine-tuning eval & analysis (D-229, D-230, D-232; aft_trace.jsonl and
   # aft_summary.json already listed above): numbers, epochs, run IDs, tables only; no report text.
   aft_eval_result.json aft_analysis_result.json aft_analysis_report.md

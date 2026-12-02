@@ -617,3 +617,45 @@ def test_load_cfg_has_a26_seed_streams_and_d231_freeze_intact() -> None:
     assert math.isfinite(float(r1.random())) and math.isfinite(float(r2.random()))
     # Verify D-231 freeze is intact (m8)
     d023_read.check_freeze(load_cfg("A1", "main", False), repo=AA.REPO)
+
+
+def test_index_scores_skips_d055_passes() -> None:
+    rec = {
+        "gens": [
+            {
+                "arm": "A1",
+                "seed": 1000,
+                "slice": sl,
+                "condition": "real",
+                "view": "pick",
+                "repeat": None,
+                "gen_run": f"g-{sl}",
+                "result": "done",
+            }
+            for sl in ("T20", "T10")
+        ]
+        + [
+            {
+                "arm": "A1",
+                "seed": 1000,
+                "slice": sl,
+                "condition": "real",
+                "view": "pick",
+                "repeat": None,
+                "is_d055": True,
+                "gen_run": f"g-d055-{sl}",
+                "result": "done",
+            }
+            for sl in ("T20", "T10")
+        ],
+        "scores": [
+            {"gen_run": "g-T20", "score_run": "s-T20", "result": "done"},
+            {"gen_run": "g-T10", "score_run": "s-T10", "result": "done"},
+            {"gen_run": "g-d055-T20", "score_run": "s-d055-T20", "result": "done"},
+            {"gen_run": "g-d055-T10", "score_run": "s-d055-T10", "result": "done"},
+        ],
+    }
+    got = AA._index_scores_from_record(
+        rec, view="pick", arm="A1", condition="real", main_seeds=[1000]
+    )
+    assert got == {1000: ["s-T20", "s-T10"]}

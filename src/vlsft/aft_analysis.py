@@ -248,7 +248,12 @@ def _index_scores_from_record(
     for g in rec.get("gens", []):
         if g.get("result") != "done" or not g.get("gen_run"):
             continue
-        if g.get("arm") != arm or g.get("condition") != condition or g.get("repeat"):
+        if (
+            g.get("arm") != arm
+            or g.get("condition") != condition
+            or g.get("repeat")
+            or g.get("is_d055")
+        ):
             continue
         seed = int(g["seed"])
         if seed not in by_seed:

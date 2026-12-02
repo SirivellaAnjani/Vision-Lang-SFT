@@ -252,11 +252,39 @@ def test_v_stage_is_d231_both_a1_conditions_the_d073_rerun_and_bt_for_d093() -> 
         ]
 
 
-def test_t_stage_adds_e5_only_when_the_pick_is_not_e5() -> None:
-    ps = MG.plan_passes(_models(), "T")
-    # A1: 5 seeds x 2 slices x 2 views x 2 conditions = 40; Bt: 4 seeds x 2 x 2 + 1 x 2 x 1 = 18
-    assert sum(p.arm == "A1" for p in ps) == 40
+def test_t_stage_adds_e5_medoid_donor_and_d055_only_at_pick() -> None:
+    models = _models()
+    d055 = {
+        "arm": "A1",
+        "seed": 1000,
+        "train_run": "main-train-A1-s1000-lr2e-4-mlr1e-4-x",
+        "nll_run": "main-nll-A1-s1000-V-lr2e-4-mlr1e-4-x",
+        "checkpoint": "checkpoint-6",
+        "final_checkpoint": "checkpoint-8",
+        "best_epoch": 1.5,
+        "is_d055": True,
+        "merger_lr": 1e-4,
+    }
+    ps = MG.plan_passes(
+        models, "T", medoid=True, donor_map="/srv/runs/main-prep-A1-s7001-dm", d055_model=d055
+    )
+    # Headline A1: 5*2*2*2 = 40 (real/no_image pick+e5) + 10 medoid (pick) + 20 donor (pick) = 70
+    # D-055: 4 (T20/T10 x real/no_image pick); Bt: 4*2*2 + 1*2*1 = 18
+    assert sum(p.arm == "A1" and not p.is_d055 for p in ps) == 70
+    assert sum(p.is_d055 for p in ps) == 4
     assert sum(p.arm == "Bt" for p in ps) == 18
+    assert {(p.condition, p.view) for p in ps if p.is_d055} == {
+        ("real", "pick"),
+        ("no_image", "pick"),
+    }
+    assert all(
+        p.view == "pick" for p in ps if p.condition in ("medoid", "opposite_label", "same_label")
+    )
+    assert all(
+        p.donor_map == "main-prep-A1-s7001-dm"
+        for p in ps
+        if p.condition in ("opposite_label", "same_label")
+    )
     bt2000 = [p for p in ps if (p.arm, p.seed) == ("Bt", 2000)]
     assert {(p.slice, p.view, p.checkpoint) for p in bt2000} == {
         ("T20", "pick", "checkpoint-8"),
@@ -265,10 +293,13 @@ def test_t_stage_adds_e5_only_when_the_pick_is_not_e5() -> None:
     assert {p.condition for p in ps if p.arm == "Bt"} == {"no_image"}
     assert all(p.repeat is None for p in ps)
     assert {p.slice for p in ps} == {"T20", "T10"}
+    # Lightweight plan without donor/d055/medoid keeps the exact 40+18 baseline
+    ps_base = MG.plan_passes(models, "T", medoid=False)
+    assert sum(p.arm == "A1" for p in ps_base) == 40 and sum(p.arm == "Bt" for p in ps_base) == 18
 
 
 def test_lanes_keep_each_seed_both_arms_on_one_card() -> None:
-    """Re-check M-3: no card difference inside a seed's type (i) or type (ii) pair."""
+    """Re-check M-3: no card difference inside a seed's type (i)/(ii) pair; D-055 on GPU 1."""
     for stage in ("V", "T"):
         ps = MG.plan_passes(_models(), stage)
         ln = MG.lanes(ps, ["0", "1"])
@@ -283,6 +314,21 @@ def test_lanes_keep_each_seed_both_arms_on_one_card() -> None:
                     p.repeat for p in items if (p.arm, p.seed, p.condition) == ("A1", s, "real")
                 ]
                 assert reals in ([None, 2], [None, None, None, None])
+    d055 = {
+        "arm": "A1",
+        "seed": 1000,
+        "train_run": "main-train-A1-s1000-lr2e-4-mlr1e-4-x",
+        "checkpoint": "checkpoint-6",
+        "final_checkpoint": "checkpoint-8",
+        "best_epoch": 1.5,
+        "is_d055": True,
+    }
+    equal_models = [{**m, "checkpoint": "checkpoint-4"} for m in _models()]
+    t_full = MG.plan_passes(equal_models, "T", medoid=True, donor_map="dm-1", d055_model=d055)
+    t_lanes = MG.lanes(t_full, ["0", "1"])
+    assert {p.seed for p in t_lanes["0"]} == {1000, 3000, 5000}
+    assert not any(p.is_d055 for p in t_lanes["0"])
+    assert sum(p.is_d055 for p in t_lanes["1"]) == 4  # lighter 2-seed card gets D-055 (D-281)
     v = MG.lanes(MG.plan_passes(_models(), "V"), ["0", "1"])
     assert {p.seed for p in v["0"]} == {1000, 3000, 5000} and len(v["0"]) == 12
     assert {p.seed for p in v["1"]} == {2000, 4000} and len(v["1"]) == 8
@@ -299,6 +345,19 @@ def test_commands() -> None:
     assert cmd[-2:] == ["--repeat", "2"]
     q = MG.Pass("A1", 1000, "t", "checkpoint-4", "T20", "no_image", None, "e5")
     assert "--repeat" not in MG.gen_cmd(q, root)
+    d = MG.Pass(
+        "A1",
+        1000,
+        "t",
+        "checkpoint-4",
+        "T20",
+        "opposite_label",
+        None,
+        "pick",
+        donor_map="main-prep-A1-s7001-dm",
+    )
+    d_cmd = MG.gen_cmd(d, root)
+    assert d_cmd[d_cmd.index("--donor-map") + 1] == str(root / "runs" / "main-prep-A1-s7001-dm")
     s = MG.score_cmd("g1", ["s0", "s1"], Path("o.txt"), "1")
     assert "--pilot" not in s and s[s.index("--stage") + 1] == "main"
     assert s.index("--out-file") < s.index("gen")  # score.py's top-level option
@@ -968,6 +1027,107 @@ def test_d055_run_is_excluded_by_its_merger_lr_even_without_run_kind(tree: Path,
     assert a1["train_run"] != "main-train-A1-s1000-lr2e-4-20261201-000888-abcdef"
 
 
+def test_pick_d055_and_full_stage_t_job_end_to_end(tree: Path, cfgs, monkeypatch) -> None:
+    """D-281 / PR 3: picks D-055 separately, runs medoid + donor + D-055 + probe on Stage T,
+    excludes D-055 from cap_read/pick_models, pushes made_by, and preserves --score-from."""
+    monkeypatch.setattr(runs, "pin_code", lambda _repo=None: "f" * 40)
+    d055_tr = make_run(
+        tree,
+        "A1",
+        1000,
+        curve_best_at(6),
+        stamp="000999",
+        run_kind="pre-registered sensitivity (D-055)",
+        merger_lr=1e-4,
+    )
+    # A companion D-056 no-image F5 job on D-055 must not break pick_d055_model!
+    d056 = tree / "runs" / "main-nll-A1-s1000-V-noimg-mlr1e-4-20261201-199999-abcdef"
+    d056.mkdir()
+    _json(
+        d056 / "run_meta.json",
+        {"run_id": d056.name, "parent_run": d055_tr.name, "arm_own_condition": False},
+    )
+    _json(d056 / "nll_summary.json", {"slice": "V"})
+    runs.set_status(d056, runs.DONE)
+
+    d055 = MG.pick_d055_model(cfgs, tree)
+    assert d055 is not None and d055["train_run"] == d055_tr.name
+    assert d055["checkpoint"] == "checkpoint-6" and d055["is_d055"] is True
+
+    v_dir = tree / "analysis" / "main-mgenv-done"
+    v_dir.mkdir()
+    _json(v_dir / "main_gen_result.json", _v_record())
+    runs.set_status(v_dir, runs.DONE)
+
+    dm_id = "main-prep-A1-s7001-donormap-20261201-000001-abcdef"
+    dm_dir = tree / "runs" / dm_id
+    dm_dir.mkdir()
+    (dm_dir / "donor_map_opposite_label.csv").write_text("recipient_uid,donor_uid\n", "utf-8")
+    (dm_dir / "donor_map_same_label.csv").write_text("recipient_uid,donor_uid\n", "utf-8")
+    runs.set_status(dm_dir, runs.DONE)
+
+    pushed: list[str] = []
+    probe_cmds: list[list[str]] = []
+    monkeypatch.setattr(MG, "push_all", lambda _root, ids: pushed.extend(ids))
+    monkeypatch.setattr(MG, "generate_all", _gen_sink(lambda ps, *_a: _gen_rows(ps)))
+    monkeypatch.setattr(
+        MG,
+        "score_all",
+        _score_sink(
+            lambda ids, *_a: [{"gen_run": g, "score_run": f"s-{g}", "result": "done"} for g in ids]
+        ),
+    )
+
+    def fake_step(cmd, **_kw):
+        probe_cmds.append(list(cmd))
+        return tree / "analysis" / "main-probe-20261201-120000", 1.0
+
+    monkeypatch.setattr(MG, "run_step", fake_step)
+    a = _ns(stage="T", f6_tag="a" * 40, v_from=v_dir.name, donor_map=dm_id, no_push=False)
+    assert MG.main_gen_job(cfgs, tree, a) == 0
+    assert len(probe_cmds) == 1 and probe_cmds[0][2] == "vlsft.probe"
+    aid = pushed[-1]
+    folder = tree / "analysis" / aid
+    rec = json.loads((folder / "main_gen_result.json").read_text("utf-8"))
+    # In tree fixture: A1 s4000 pick=ckpt-8 (36 real/no_img + 10 medoid + 20 donor = 66)
+    # + 4 D-055 + 10 Bt (all Bt picks are ckpt-8 -> no Bt e5 passes) = 80 total passes
+    assert len(rec["models"]) == 10 and len(rec["gens"]) == 80 and len(rec["scores"]) == 80
+    assert rec["d055_model"]["train_run"] == d055_tr.name
+    assert rec["probe_run"] == "main-probe-20261201-120000"
+    assert rec["probe_run"] in pushed and dm_id not in pushed
+    assert not any(
+        c["arm"] == "A1"
+        and c.get("gen_run") in {g["gen_run"] for g in rec["gens"] if g.get("is_d055")}
+        for c in rec["cap_read"]
+    )
+    src = set((folder / "SOURCES").read_text("utf-8").split())
+    assert {dm_id, d055_tr.name, "main-probe-20261201-120000"} <= src
+    txt = (folder / "main_gen_summary.txt").read_text("utf-8")
+    assert "D-055 sensitivity: A1 s1000" in txt and "D-255 probe" in txt
+    assert "medoid (D-149" not in txt and "N5 flip" in txt
+
+    # --no-score followed by --score-from preserves donor_map, d055_model, probe without re-running
+    import time as _t
+
+    _t.sleep(1.1)
+    probe_cmds.clear()
+    a_no = _ns(
+        stage="T", f6_tag="a" * 40, v_from=v_dir.name, donor_map=dm_id, no_score=True, no_push=True
+    )
+    assert MG.main_gen_job(cfgs, tree, a_no) == 0
+    assert len(probe_cmds) == 1
+    first_t = sorted((tree / "analysis").glob("main-mgent-*"))[-1].name
+    _t.sleep(1.1)
+    probe_cmds.clear()
+    a_sc = _ns(stage="T", f6_tag="a" * 40, v_from=v_dir.name, score_from=first_t, no_push=True)
+    assert MG.main_gen_job(cfgs, tree, a_sc) == 0
+    assert probe_cmds == []
+    second_t = sorted((tree / "analysis").glob("main-mgent-*"))[-1]
+    rec_t2 = json.loads((second_t / "main_gen_result.json").read_text("utf-8"))
+    assert rec_t2["probe_run"] == "main-probe-20261201-120000"
+    assert rec_t2["donor_map"] == dm_id and len(rec_t2["scores"]) == 80
+
+
 def test_scoring_runs_on_one_card_in_order_with_every_earlier_cache(tmp_path, monkeypatch):
     import vlsft.p2 as P2
 
@@ -1070,8 +1230,14 @@ def test_cli_refuses_test_outputs_without_the_f6_tag() -> None:
         MG.main(["--stage", "V", "--f6-tag", "a" * 40])
     with pytest.raises(SystemExit, match="stage T only"):
         MG.main(["--stage", "V", "--v-from", "x"])
+    with pytest.raises(SystemExit, match="stage T only"):
+        MG.main(["--stage", "V", "--donor-map", "dm"])
+    with pytest.raises(SystemExit, match="stage T only"):
+        MG.main(["--stage", "V", "--no-probe"])
     with pytest.raises(SystemExit, match="--v-from"):
         MG.main(["--stage", "T", "--f6-tag", "a" * 40])
+    with pytest.raises(SystemExit, match="--donor-map"):
+        MG.main(["--stage", "T", "--f6-tag", "a" * 40, "--v-from", "x"])
     with pytest.raises(SystemExit, match="exclude each other"):
         MG.main(["--stage", "V", "--no-score", "--score-from", "x"])
     with pytest.raises(SystemExit, match="repeats a card"):

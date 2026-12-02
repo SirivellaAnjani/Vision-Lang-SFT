@@ -81,9 +81,8 @@ STAGE_PASSES = {  # per arm: the (condition, repeat) passes of each stage
 }
 STAGE_SLICES = {"V": ("V",), "T": ("T20", "T10")}
 NOT_BUILT_T = (
-    "medoid (D-149, D-185; track p8-guards)",
-    "donor opposite/same label + image_grid_thw (D-039, D-245, D-255; track final-analysis-code)",
-    "teacher-forced dlogP and probe features (D-255 §7.10-7.11; track final-analysis-code)",
+    "teacher-forced dlogP driver call (run vlsft.nll --condition opposite_label|same_label "
+    "--slice T; D-255 §7.10)",
     "N5 flip (D-110, D-122; C-2)",
 )
 F6_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -155,9 +154,9 @@ GEN_KEYS = (
 )
 
 
-def check_gen_ready(cfg: Any, stage: str) -> None:
+def check_gen_ready(cfg: Any, stage: str, *, donor_map: str | Path | None = None) -> None:
     """Refuse before any job: generation keys final at stage main (D-262), and ``vlsft.generate``
-    takes ``--repeat`` when the stage has a D-073 rerun."""
+    supports ``--repeat`` (Stage V) or ``--donor-map`` (Stage T)."""
     bad = [
         f"{k} ({leaf.status})"
         for k in GEN_KEYS
@@ -176,6 +175,8 @@ def check_gen_ready(cfg: Any, stage: str) -> None:
             "STOP: vlsft.generate has no --repeat option yet (D-073's rerun needs the -r2 run ID; "
             "requested from track p8-guards). Nothing was run."
         )
+    if stage == "T" and donor_map is not None and '"--donor-map"' not in gen_src:
+        raise SystemExit("STOP: vlsft.generate has no --donor-map option for stage T donors.")
 
 
 class heartbeat:
@@ -223,7 +224,7 @@ class heartbeat:
         self._thread.join(timeout=5)
 
 
-def _pass_key(x: Any) -> tuple[str, int, str, str, int | None, str]:
+def _pass_key(x: Any) -> tuple[str, int, str, str, int | None, str, bool]:
     if isinstance(x, Mapping):
         return (
             str(x["arm"]),
@@ -232,19 +233,25 @@ def _pass_key(x: Any) -> tuple[str, int, str, str, int | None, str]:
             str(x["condition"]),
             x.get("repeat"),
             str(x["view"]),
+            bool(x.get("is_d055", False)),
         )
-    return (x.arm, x.seed, x.slice, x.condition, x.repeat, x.view)
+    return (x.arm, x.seed, x.slice, x.condition, x.repeat, x.view, bool(x.is_d055))
 
 
 def missing_passes(
     models: Sequence[Mapping[str, Any]],
     gens: Sequence[Mapping[str, Any]],
     stage: str,
+    *,
+    medoid: bool | None = None,
+    donor_map: str | Path | None = None,
+    d055_model: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Planned passes of ``stage`` with no finished (``result == 'done'``) pass in ``gens``
     (re-check 2 M-1)."""
     done = {_pass_key(g) for g in gens if g.get("result") == "done" and g.get("gen_run")}
-    return [p.label for p in plan_passes(models, stage) if _pass_key(p) not in done]
+    planned = plan_passes(models, stage, medoid=medoid, donor_map=donor_map, d055_model=d055_model)
+    return [p.label for p in planned if _pass_key(p) not in done]
 
 
 def gated_unread(
@@ -348,13 +355,57 @@ def expected_checkpoints(meta: Mapping[str, Any]) -> list[str]:
     return [f"checkpoint-{s}" for s in range(save, last + 1, save)]
 
 
+def _pick_one_model(
+    cfg: Any,
+    arm: str,
+    seed: int,
+    pair: Any,
+    v_uids: Sequence[int],
+    *,
+    excluded_sensitivity_runs: Sequence[str] = (),
+    is_d055: bool = False,
+) -> dict[str, Any]:
+    """Verify checkpoints on disk and pick lowest real F5 V-loss checkpoint for one Pair."""
+    from vlsft.p7 import build_runs, flag_settings
+    from vlsft.p8 import checkpoint_name
+
+    saved = json.loads((pair.train / "train_summary.json").read_text("utf-8"))["checkpoints"]
+    want = expected_checkpoints(pair.meta)
+    if sorted(saved) != sorted(want):
+        raise MainGenError(f"{pair.train.name}: checkpoints {sorted(saved)} != {want}")
+    missing = [c for c in want if not (pair.train / "checkpoints" / c).is_dir()]
+    if missing:
+        raise MainGenError(f"{pair.train.name}: checkpoint folders missing: {missing}")
+    _, _, table, _ = build_runs([pair], v_uids, flag_settings(cfg))
+    row = table[0]
+    if row["best_epoch"] is None:
+        raise MainGenError(f"{pair.train.name}: no finite V loss at any checkpoint")
+    pick = checkpoint_name(row["best_epoch"], int(pair.meta["steps_per_epoch"]), saved)
+    out: dict[str, Any] = {
+        "arm": arm,
+        "seed": seed,
+        "train_run": pair.train.name,
+        "nll_run": pair.nll.name,
+        "best_epoch": row["best_epoch"],
+        "best_loss": row["best_loss"],
+        "checkpoint": pick,
+        "final_checkpoint": want[-1],
+    }
+    if is_d055:
+        out["run_kind"] = pair.meta.get("run_kind")
+        out["merger_lr"] = pair.meta.get("merger_lr")
+        out["is_d055"] = True
+    else:
+        out["excluded_sensitivity_runs"] = list(excluded_sensitivity_runs)
+    return out
+
+
 def pick_models(
     cfgs: Mapping[str, Any], root: Path, *, phase: str = "main"
 ) -> list[dict[str, Any]]:
     """One model per arm and seed: its training run, F5 run, picked and final checkpoints."""
     from vlsft import model as M
-    from vlsft.p7 import build_runs, find_runs, flag_settings, groups_of
-    from vlsft.p8 import checkpoint_name
+    from vlsft.p7 import find_runs, groups_of
 
     runs_dir = root / "runs"
     out = []
@@ -375,33 +426,33 @@ def pick_models(
                     f"{arm} s{seed}: {len(hit)} finished {phase} run(s) at LR {lr:g} {sched} "
                     f"(all LRs: {[p.lr for p in pairs]}; skipped: {skipped}); need exactly one"
                 )
-            p = hit[0]
-            saved = json.loads((p.train / "train_summary.json").read_text("utf-8"))["checkpoints"]
-            want = expected_checkpoints(p.meta)
-            if sorted(saved) != sorted(want):
-                raise MainGenError(f"{p.train.name}: checkpoints {sorted(saved)} != {want}")
-            missing = [c for c in want if not (p.train / "checkpoints" / c).is_dir()]
-            if missing:
-                raise MainGenError(f"{p.train.name}: checkpoint folders missing: {missing}")
-            _, _, table, _ = build_runs([p], v_uids, flag_settings(cfg))
-            row = table[0]
-            if row["best_epoch"] is None:
-                raise MainGenError(f"{p.train.name}: no finite V loss at any checkpoint")
-            pick = checkpoint_name(row["best_epoch"], int(p.meta["steps_per_epoch"]), saved)
             out.append(
-                {
-                    "arm": arm,
-                    "seed": seed,
-                    "train_run": p.train.name,
-                    "nll_run": p.nll.name,
-                    "best_epoch": row["best_epoch"],
-                    "best_loss": row["best_loss"],
-                    "checkpoint": pick,
-                    "final_checkpoint": want[-1],
-                    "excluded_sensitivity_runs": skip,
-                }
+                _pick_one_model(
+                    cfgs[arm], arm, seed, hit[0], v_uids, excluded_sensitivity_runs=skip
+                )
             )
     return out
+
+
+def pick_d055_model(
+    cfgs: Mapping[str, Any], root: Path, *, phase: str = "main", seed: int = 1000
+) -> dict[str, Any] | None:
+    """Pick D-055's merger-1e-4 sensitivity run at its own lowest real F5 V-loss checkpoint
+    (D-281, §14b), or ``None`` if no D-055 run exists in ``runs/``."""
+    from vlsft import model as M
+    from vlsft.p7 import groups_of, pair_of
+
+    cfg = cfgs["A1"]
+    runs_dir = root / "runs"
+    merger_lr = float(cfg.get("merger.lr"))
+    cands = sensitivity_runs(runs_dir, arm="A1", seed=seed, phase=phase, merger_lr=merger_lr)
+    if not cands:
+        return None
+    if len(cands) > 1:
+        raise MainGenError(f"A1 s{seed}: expected at most 1 D-055 sensitivity run, found {cands}")
+    v_uids = [u for u, (s, _) in groups_of(M.frozen_split(cfg, root)).items() if s == "V"]
+    pair = pair_of(runs_dir, cands[0])
+    return _pick_one_model(cfg, "A1", seed, pair, v_uids, is_d055=True)
 
 
 # ----- 2-3. the passes -----
@@ -417,17 +468,35 @@ class Pass:
     condition: str
     repeat: int | None
     view: str  # "pick" or "e5" (D-238)
+    donor_map: str | None = None
+    is_d055: bool = False
 
     @property
     def label(self) -> str:
         r = f" r{self.repeat}" if self.repeat else ""
-        where = f"{self.slice} {self.condition}{r} {self.view} {self.checkpoint}"
+        tag = " D-055" if self.is_d055 else ""
+        where = f"{self.slice} {self.condition}{r} {self.view}{tag} {self.checkpoint}"
         return f"{self.arm} s{self.seed} {where}"
 
 
-def plan_passes(models: Sequence[Mapping[str, Any]], stage: str) -> list[Pass]:
+def _donor_map_id(donor_map: str | Path | None) -> str | None:
+    if donor_map is None:
+        return None
+    return Path(donor_map).name
+
+
+def plan_passes(
+    models: Sequence[Mapping[str, Any]],
+    stage: str,
+    *,
+    medoid: bool | None = None,
+    donor_map: str | Path | None = None,
+    d055_model: Mapping[str, Any] | None = None,
+) -> list[Pass]:
     """Every pass of the stage, in a fixed order (seed, slice, view, condition)."""
     out = []
+    donor_id = _donor_map_id(donor_map) if stage == "T" else None
+    use_medoid = (stage == "T") if medoid is None else (bool(medoid) and stage == "T")
     for m in sorted(models, key=lambda m: (m["seed"], ARMS.index(m["arm"]))):
         conds = STAGE_PASSES[stage].get(m["arm"], ())
         views = [("pick", m["checkpoint"])]
@@ -439,6 +508,52 @@ def plan_passes(models: Sequence[Mapping[str, Any]], stage: str) -> list[Pass]:
                     out.append(
                         Pass(m["arm"], m["seed"], m["train_run"], ckpt, slice_, cond, rep, view)
                     )
+                if view == "pick" and m["arm"] == "A1":
+                    if use_medoid:
+                        out.append(
+                            Pass(
+                                "A1",
+                                m["seed"],
+                                m["train_run"],
+                                ckpt,
+                                slice_,
+                                "medoid",
+                                None,
+                                "pick",
+                            )
+                        )
+                    if donor_id is not None:
+                        for dcond in ("opposite_label", "same_label"):
+                            out.append(
+                                Pass(
+                                    "A1",
+                                    m["seed"],
+                                    m["train_run"],
+                                    ckpt,
+                                    slice_,
+                                    dcond,
+                                    None,
+                                    "pick",
+                                    donor_map=donor_id,
+                                )
+                            )
+    if stage == "T" and d055_model is not None:
+        # D-281 §14b: 4 passes only (T20 + T10 x real/no_image at D-055's own F5 pick).
+        for slice_ in STAGE_SLICES["T"]:
+            for cond in ("real", "no_image"):
+                out.append(
+                    Pass(
+                        "A1",
+                        int(d055_model["seed"]),
+                        str(d055_model["train_run"]),
+                        str(d055_model["checkpoint"]),
+                        slice_,
+                        cond,
+                        None,
+                        "pick",
+                        is_d055=True,
+                    )
+                )
     return out
 
 
@@ -446,22 +561,31 @@ def lanes(passes: Sequence[Pass], gpus: Sequence[str]) -> dict[str, list[Pass]]:
     """One group per seed, both arms, all on one card (D-073: the rerun on its original's card;
     no card difference inside a seed's type (i) or type (ii) pair, re-check M-3). Seeds go, in
     ascending order, to the card with the fewest passes so far (ties: the first card); each card
-    runs its seeds in order."""
+    runs its seeds in order. D-055 sensitivity passes run together on the lightest card (D-281)."""
     groups: dict[int, list[Pass]] = {}
+    d055_passes: list[Pass] = []
     for p in passes:
-        groups.setdefault(p.seed, []).append(p)
+        if p.is_d055:
+            d055_passes.append(p)
+        else:
+            groups.setdefault(p.seed, []).append(p)
     load = dict.fromkeys(gpus, 0)
     out: dict[str, list[Pass]] = {g: [] for g in gpus}
     for seed in sorted(groups):
         g = min(gpus, key=lambda x: (load[x], gpus.index(x)))
         out[g].extend(groups[seed])
         load[g] += len(groups[seed])
+    if d055_passes:
+        g = min(gpus, key=lambda x: (load[x], gpus.index(x)))
+        out[g].extend(d055_passes)
     return {g: ps for g, ps in out.items() if ps}
 
 
 def gen_cmd(p: Pass, root: Path) -> list[str]:
     cmd = [sys.executable, "-m", "vlsft.generate", "--train-run", str(root / "runs" / p.train_run)]
     cmd += ["--checkpoint", p.checkpoint, "--slice", p.slice, "--condition", p.condition]
+    if p.donor_map:
+        cmd += ["--donor-map", str(root / "runs" / p.donor_map)]
     return cmd + (["--repeat", str(p.repeat)] if p.repeat else [])
 
 
@@ -705,9 +829,11 @@ def cap_read(gens: Sequence[Mapping[str, Any]], cap_rate: float) -> list[dict[st
     Gated (``inspect``) only in each arm's own trained condition and on V (D-113: "the other
     condition's values are reported, not gated"); an image-withheld pass's cap hits are counted
     as malformed (D-240) and reported (``above_rate``), never a reason to hold or raise the cap;
-    a test pass never triggers a raise (plan §17 F6)."""
+    a test pass never triggers a raise (plan §17 F6). D-055 is excluded per §14b."""
     out = []
     for g in gens:
+        if g.get("is_d055"):
+            continue
         if g.get("n"):
             above = g["cap_hits"] / g["n"] > cap_rate
             gated = g["slice"] == "V" and g["condition"] == OWN_CONDITION[g["arm"]]
@@ -728,13 +854,15 @@ def cap_read(gens: Sequence[Mapping[str, Any]], cap_rate: float) -> list[dict[st
 
 
 def made_by(rec: Mapping[str, Any]) -> list[str]:
-    """Generation, score, D-231 and carried --score-from analysis folders of this job's record
-    (one stopped by a signal pushed nothing, re-check M-2 / re-check 2 m-2). ``unpushed`` drops
-    the ones already in the results clone; training and F5 runs are never listed."""
+    """Generation, score, D-231, probe and carried --score-from analysis folders of this job's
+    record (one stopped by a signal pushed nothing, re-check M-2 / re-check 2 m-2). ``unpushed``
+    drops the ones already in the results clone; training and F5 runs are never listed."""
     out = [g["gen_run"] for g in rec.get("gens", []) if g.get("gen_run")]
     out += [x["score_run"] for x in rec.get("scores", []) if x.get("score_run")]
     if rec.get("d023_run"):
         out.append(rec["d023_run"])
+    if rec.get("probe_run"):
+        out.append(rec["probe_run"])
     if rec.get("score_from"):
         out.append(rec["score_from"])
     return list(dict.fromkeys(out))
@@ -751,10 +879,23 @@ def unpushed(root: Path, ids: Sequence[str]) -> list[str]:
 def sources_of(rec: Mapping[str, Any]) -> list[str]:
     """Every run and analysis this job read or made (SOURCES, R4)."""
     out = [x for m in rec.get("models", []) for x in (m["train_run"], m["nll_run"])]
-    out += [x for x in (rec.get("v_from"), rec.get("score_from"), rec.get("d023_run")) if x]
+    d055 = rec.get("d055_model")
+    if isinstance(d055, Mapping):
+        out += [x for x in (d055.get("train_run"), d055.get("nll_run")) if x]
+    out += [
+        x
+        for x in (
+            rec.get("v_from"),
+            rec.get("donor_map"),
+            rec.get("score_from"),
+            rec.get("d023_run"),
+            rec.get("probe_run"),
+        )
+        if x
+    ]
     out += [g["gen_run"] for g in rec.get("gens", []) if g.get("gen_run")]
     out += [x["score_run"] for x in rec.get("scores", []) if x.get("score_run")]
-    return out
+    return list(dict.fromkeys(out))
 
 
 def load_earlier(root: Path, prev_id: str, stage: str, this_id: str) -> dict[str, Any]:
@@ -784,6 +925,8 @@ def report(rec: Mapping[str, Any]) -> str:
     lines = [f"# Main-run generation and scoring, stage {rec['stage']}", ""]
     if rec.get("f6_tag"):
         lines.append(f"- F6 tag of the analysis plan: `{rec['f6_tag']}`")
+    if rec.get("donor_map"):
+        lines.append(f"- donor maps: `{rec['donor_map']}`")
     lines.append(f"- code: `{rec.get('code', '?')}`")
     if rec.get("models"):
         lines += [
@@ -797,6 +940,16 @@ def report(rec: Mapping[str, Any]) -> str:
                 f"| {m['arm']} | {m['seed']} | `{m['train_run']}` | {m['checkpoint']} | "
                 f"{m['best_epoch']:g} | {m['final_checkpoint']} |"
             )
+    if rec.get("stage") == "T":
+        d055 = rec.get("d055_model")
+        if d055:
+            lines.append(
+                f"- D-055 sensitivity: A1 s{d055['seed']} `{d055['train_run']}` "
+                f"{d055['checkpoint']} (best epoch {d055['best_epoch']:g}, "
+                f"merger_lr {d055.get('merger_lr')})"
+            )
+        else:
+            lines.append("- D-055 sensitivity: none found")
     if rec.get("gens"):
         lines += [
             "",
@@ -806,8 +959,9 @@ def report(rec: Mapping[str, Any]) -> str:
         ]
         for g in rec["gens"]:
             r = f" r{g['repeat']}" if g["repeat"] else ""
+            tag = " D-055" if g.get("is_d055") else ""
             lines.append(
-                f"| {g['arm']} s{g['seed']} {g['slice']} {g['condition']}{r} {g['view']} | "
+                f"| {g['arm']} s{g['seed']} {g['slice']} {g['condition']}{r} {g['view']}{tag} | "
                 f"`{g['gen_run']}` | {g.get('n')} | {g.get('cap_hits')} | {g.get('empty')} | "
                 f"{g['result']} |"
             )
@@ -837,7 +991,7 @@ def report(rec: Mapping[str, Any]) -> str:
         lines += ["", "## Score runs", "| gen run | score run | result |", "|---|---|---|"]
         for s in rec["scores"]:
             lines.append(f"| `{s['gen_run']}` | `{s['score_run']}` | {s['result']} |")
-    for k, title in (("score_note", "Scoring"), ("d023", "D-231 read")):
+    for k, title in (("score_note", "Scoring"), ("d023", "D-231 read"), ("probe", "D-255 probe")):
         if k in rec:
             lines += ["", f"**{title}:** {rec[k]}"]
     if rec.get("stage") == "T":
@@ -885,25 +1039,83 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
         if a.v_from:  # stage T: the V stage must be finished first (rule 15 check M-4)
             rec["v_from"] = a.v_from
             check_v_stage(root, a.v_from, cap_inspected=a.cap_inspected)
+        medoid_opt = getattr(a, "medoid", None)
+        no_probe = bool(getattr(a, "no_probe", False))
+        donor_id = _donor_map_id(getattr(a, "donor_map", None)) if a.stage == "T" else None
+        if donor_id is not None and not a.score_from:
+            from vlsft.donor_maps import FILES as DONOR_FILES
+
+            dm_dir = root / "runs" / donor_id
+            if not dm_dir.is_dir() or runs.read_status(dm_dir) != runs.DONE:
+                raise MainGenError(f"--donor-map {donor_id}: not a finished donor_maps run")
+            missing_maps = [fn for fn in DONOR_FILES.values() if not (dm_dir / fn).is_file()]
+            if missing_maps:
+                raise MainGenError(f"--donor-map {donor_id}: missing {missing_maps}")
         earlier_scores: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
         if a.score_from:  # score (or finish scoring) an earlier job's passes (review M-4)
             with heartbeat("load earlier job (NFS reads)"):
                 prev = load_earlier(root, a.score_from, a.stage, aid)
             rec["score_from"] = a.score_from
             rec["models"], rec["gens"] = prev.get("models", []), prev.get("gens", [])
-            for k in ("f6_tag", "v_from"):
+            for k in (
+                "f6_tag",
+                "v_from",
+                "donor_map",
+                "medoid",
+                "d055_model",
+                "probe_run",
+                "probe",
+            ):
                 if k in prev:
                     rec[k] = prev[k]
             earlier_scores = [x for x in prev.get("scores", []) if x.get("result") == "done"]
             rec["carried_scores"] = [x["score_run"] for x in earlier_scores]
+            donor_id = rec.get("donor_map")
+            medoid_opt = rec.get("medoid", medoid_opt)
+            d055 = rec.get("d055_model")
         else:
+            if a.stage == "T":
+                rec["medoid"] = True if medoid_opt is None else bool(medoid_opt)
+                if donor_id is not None:
+                    rec["donor_map"] = donor_id
             with heartbeat("model pick (NFS reads)"):
                 rec["models"] = pick_models(cfgs, root)
-            passes = plan_passes(rec["models"], a.stage)
+                d055 = pick_d055_model(cfgs, root) if a.stage == "T" else None
+                if a.stage == "T":
+                    rec["d055_model"] = d055
+            passes = plan_passes(
+                rec["models"], a.stage, medoid=medoid_opt, donor_map=donor_id, d055_model=d055
+            )
             say(f"{len(passes)} passes on cards {list(a.gpus)}")
             rec["gens"] = []  # filled as passes finish, so a stop keeps them (review M-2)
             generate_all(passes, root, a.gpus, logs, rec["gens"])
-        planned = plan_passes(rec["models"], a.stage)
+            if a.stage == "T" and rec.get("v_from") and rec.get("f6_tag") and not no_probe:
+                try:
+                    probe_dir, _ = run_step(
+                        [
+                            sys.executable,
+                            "-m",
+                            "vlsft.probe",
+                            "--v-from",
+                            str(rec["v_from"]),
+                            "--f6-tag",
+                            str(rec["f6_tag"]),
+                        ],
+                        env=gen_env(a.gpus[0]),
+                        log_file=logs / "probe.log",
+                        label="D-255 probe",
+                    )
+                    rec["probe_run"] = probe_dir.name if probe_dir else None
+                    rec["probe"] = f"`{probe_dir.name}`" if probe_dir else "FAILED (see probe.log)"
+                    if not probe_dir:
+                        failed.append({"step": "probe"})
+                except MainGenError as e:
+                    rec["probe"] = str(e)
+                    failed.append({"step": "probe"})
+        planned = plan_passes(
+            rec["models"], a.stage, medoid=medoid_opt, donor_map=donor_id, d055_model=d055
+        )
         if not rec["models"] or not planned:
             raise MainGenError(
                 f"stage {a.stage}: no models or planned passes in record (nothing to score)"
@@ -913,9 +1125,16 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
         rec["cap_read"] = cap_read(rec["gens"], rec["cap_rate"])
         unread = gated_unread(rec["models"], rec["gens"]) if a.stage == "V" else []
         rec["cap_unread"] = unread
-        missing = missing_passes(rec["models"], rec["gens"], a.stage)
+        missing = missing_passes(
+            rec["models"],
+            rec["gens"],
+            a.stage,
+            medoid=medoid_opt,
+            donor_map=donor_id,
+            d055_model=d055,
+        )
         rec["missing_gens"] = missing
-        failed = [g for g in rec["gens"] if g["result"] != "done"]
+        failed += [g for g in rec["gens"] if g["result"] != "done"]
         # Stage V scores A1's passes only (D-231's read, D-073's rerun); Bt's V pass is made for
         # D-093's cap read in every arm before test (rule 15 check M-4); no decision reads Bt
         # V scores.
@@ -1081,6 +1300,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--score-from", default=None, help="score an earlier --no-score job's passes")
     p.add_argument("--v-from", default=None, help="stage T: the finished stage-V job's ID")
     p.add_argument(
+        "--donor-map",
+        default=None,
+        help="stage T: finished vlsft.donor_maps run ID or folder (runs/<ID>)",
+    )
+    p.add_argument(
+        "--no-probe",
+        action="store_true",
+        help="stage T: skip the D-255 §7.11 linear probe feature extraction + eval step",
+    )
+    p.add_argument(
         "--cap-inspected",
         action="store_true",
         help="D-093: every cap hit of the V passes was inspected (scoring/stage T may go on)",
@@ -1092,10 +1321,12 @@ def main(argv: list[str] | None = None) -> int:
             "stage T writes main-run test outputs: it needs --f6-tag <40-hex hash of the user's F6 "
             "tag> (analysis plan §17: 'F6, final tag, before any main-run test output')"
         )
-    if a.stage != "T" and (a.f6_tag or a.v_from):
-        raise SystemExit("--f6-tag and --v-from are for stage T only")
+    if a.stage != "T" and (a.f6_tag or a.v_from or a.donor_map or a.no_probe):
+        raise SystemExit("--f6-tag, --v-from, --donor-map, and --no-probe are for stage T only")
     if a.stage == "T" and not a.v_from:
         raise SystemExit("stage T needs --v-from <the finished stage-V job's analysis ID>")
+    if a.stage == "T" and not a.score_from and not a.donor_map:
+        raise SystemExit("stage T needs --donor-map <the finished vlsft.donor_maps run ID>")
     if a.no_score and a.score_from:
         raise SystemExit("--no-score and --score-from exclude each other")
     if len(set(a.gpus)) != len(a.gpus):
@@ -1111,7 +1342,7 @@ def main(argv: list[str] | None = None) -> int:
     if not a.no_score:
         check_score_keys(cfgs["A1"])
     if not a.score_from:
-        check_gen_ready(cfgs["A1"], a.stage)
+        check_gen_ready(cfgs["A1"], a.stage, donor_map=a.donor_map)
     root = Path(cfgs["A1"].get("paths.server_root"))  # the child jobs read the same key
     return main_gen_job(cfgs, root, a)
 
