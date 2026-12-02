@@ -588,10 +588,15 @@ def test_probe_evaluate_skips_sparse_v_without_aborting_r_and_effusion_config() 
     from vlsft.config import Leaf, NotFinalError
 
     cfg = load_cfg("A1", "main", False)
+    assert P._effusion_min_positives(cfg) == 30
+    assert "analysis.final.ir_candidates" in cfg.keys_read
+    leaf = cfg.leaf("analysis.final.ir_candidates")
+    assert leaf is not None and leaf.is_final and leaf.decision == "D-285"
+    cfg.entries[leaf.key] = Leaf(
+        **{**leaf.as_dict(), "key": leaf.key, "status": "candidate", "decision": None}
+    )
     with pytest.raises(NotFinalError, match=r"analysis\.final\.ir_candidates"):
         P._effusion_min_positives(cfg)
-    leaf = cfg.leaf("analysis.final.ir_candidates")
-    assert leaf is not None
     cfg.entries[leaf.key] = Leaf(
         **{
             **leaf.as_dict(),
@@ -602,7 +607,6 @@ def test_probe_evaluate_skips_sparse_v_without_aborting_r_and_effusion_config() 
         }
     )
     assert P._effusion_min_positives(cfg) == 15
-    assert "analysis.final.ir_candidates" in cfg.keys_read
     assert (
         "the change in linear signal vs the base merger is within the seed spread"
         in P._probe_wording("abnormal", [0.6, 0.8], "within the seed spread")
@@ -957,7 +961,12 @@ def test_probe_job_end_to_end_tiny_hf_and_final_keys(tmp_path: Path, hf_assets) 
     C.override(
         probe_cfg, "frozen.split", {"name": "split", "version": 1, "sha256": split_sha}, "tiny test"
     )
-    # Opus m-4: D-262 refuses while analysis.final.ir_candidates is still candidate
+    # Opus m-4 / D-285: analysis.final.ir_candidates is decided (D-285); candidate guard refuses
+    ir_leaf = probe_cfg.leaf("analysis.final.ir_candidates")
+    assert ir_leaf is not None and ir_leaf.is_final and ir_leaf.decision == "D-285"
+    probe_cfg.entries[ir_leaf.key] = C.Leaf(
+        **{**ir_leaf.as_dict(), "key": ir_leaf.key, "status": "candidate", "decision": None}
+    )
     with pytest.raises(C.NotFinalError, match=r"analysis\.final\.ir_candidates"):
         P.probe_job(
             probe_cfg,
@@ -969,11 +978,7 @@ def test_probe_job_end_to_end_tiny_hf_and_final_keys(tmp_path: Path, hf_assets) 
             dtype=torch.float32,
             now=datetime(2026, 12, 1, 14, 0, 0, tzinfo=UTC),
         )
-    ir_leaf = probe_cfg.leaf("analysis.final.ir_candidates")
-    assert ir_leaf is not None
-    probe_cfg.entries[ir_leaf.key] = C.Leaf(
-        **{**ir_leaf.as_dict(), "key": ir_leaf.key, "status": "decided", "decision": "D-999"}
-    )
+    probe_cfg.entries[ir_leaf.key] = ir_leaf
     out_dir = P.probe_job(
         probe_cfg,
         tmp_path,

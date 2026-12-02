@@ -1017,14 +1017,16 @@ def test_gen_preflight_refuses_before_any_job(cfgs, monkeypatch, tmp_path) -> No
     monkeypatch.setattr(MG, "REPO", fake_repo)
     with pytest.raises(SystemExit, match="no --repeat option"):
         MG.check_gen_ready(cfg, "V")
-    # Opus m-4: analysis.final.ir_candidates is candidate pre-F5 -> Stage T probe pre-flight refuses
+    # Opus m-4 / D-285: analysis.final.ir_candidates is decided (D-285), and candidate refuses
+    ir_leaf = cfg.leaf("analysis.final.ir_candidates")
+    assert ir_leaf is not None and ir_leaf.is_final and ir_leaf.decision == "D-285"
+    cfg.entries[ir_leaf.key] = Leaf(
+        **{**ir_leaf.as_dict(), "key": ir_leaf.key, "status": "candidate", "decision": None}
+    )
     with pytest.raises(SystemExit, match=r"analysis\.final\.ir_candidates \(candidate\)"):
         MG.check_gen_ready(cfg, "T")
     MG.check_gen_ready(cfg, "T", no_probe=True)  # stage T has no rerun and skips probe
-    ir_leaf = cfg.leaf("analysis.final.ir_candidates")
-    cfg.entries[ir_leaf.key] = Leaf(
-        **{**ir_leaf.as_dict(), "key": ir_leaf.key, "status": "decided", "decision": "D-999"}
-    )
+    cfg.entries[ir_leaf.key] = ir_leaf  # restore decided D-285 leaf
     with pytest.raises(SystemExit, match="probe module is missing"):
         MG.check_gen_ready(cfg, "T")
     (fake_repo / "src" / "vlsft" / "probe.py").write_text("", encoding="utf-8")
@@ -1478,13 +1480,16 @@ def test_check_gen_ready_checks_ir_analysis_for_stage_t_probe(cfgs) -> None:
     from vlsft.config import Leaf
 
     cfg = cfgs["A1"]
+    ir_leaf = cfg.leaf("analysis.final.ir_candidates")
+    assert ir_leaf is not None and ir_leaf.is_final and ir_leaf.decision == "D-285"
+    MG.check_gen_ready(cfg, "T", donor_map="dm")
+    cfg.entries[ir_leaf.key] = Leaf(
+        **{**ir_leaf.as_dict(), "key": ir_leaf.key, "status": "candidate", "decision": None}
+    )
     with pytest.raises(SystemExit, match=r"analysis\.final\.ir_candidates \(candidate\)"):
         MG.check_gen_ready(cfg, "T", donor_map="dm")
     MG.check_gen_ready(cfg, "T", donor_map="dm", no_probe=True)
-    ir_leaf = cfg.leaf("analysis.final.ir_candidates")
-    cfg.entries[ir_leaf.key] = Leaf(
-        **{**ir_leaf.as_dict(), "key": ir_leaf.key, "status": "decided", "decision": "D-999"}
-    )
+    cfg.entries[ir_leaf.key] = ir_leaf
     MG.check_gen_ready(cfg, "T", donor_map="dm")
     leaf = cfg.leaf("seeds.ir_analysis")
     cfg.entries[leaf.key] = Leaf(
