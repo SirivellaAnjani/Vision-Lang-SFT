@@ -60,6 +60,11 @@ def test_push_results_never_pushes_protected_files() -> None:
         assert not _would_push(name)
 
 
+def test_push_results_allowlist_includes_batchcheck_report() -> None:
+    assert _would_push("batchcheck.json")
+    assert _would_push("refcheck.json")
+
+
 def test_push_results_script_hardening() -> None:
     text = PUSH_SCRIPT.read_text(encoding="utf-8")
     assert "tr -d '\\r\\n'" in text

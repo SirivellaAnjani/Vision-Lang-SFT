@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -138,16 +139,32 @@ class PairCache:
         self.new[key] = json.loads(canonical(value))
 
     def write_new(self, path: Path) -> int:
-        """Write the header and this job's new entries only (fail-if-exists)."""
+        """Write the header and this job's new entries only (fail-if-exists, atomic publish).
+
+        Writes to a sibling temp file before renaming so concurrent jobs' ``_other_caches``
+        scans never see a half-written ``pair_cache.jsonl``.
+        """
+        target = Path(path)
+        if target.exists():
+            raise FileExistsError(target)
         header = {
             "cache_format": CACHE_FORMAT,
             "fingerprint": self.fingerprint,
             "key_rule": self.key_rule,
         }
-        with Path(path).open("x", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps({"header": header}, sort_keys=True) + "\n")
-            for k in sorted(self.new):
-                fh.write(canonical({"key": k, "value": self.new[k]}) + "\n")
+        tmp = target.with_name(f".{target.name}.tmp-{os.getpid()}")
+        try:
+            with tmp.open("x", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps({"header": header}, sort_keys=True) + "\n")
+                for k in sorted(self.new):
+                    fh.write(canonical({"key": k, "value": self.new[k]}) + "\n")
+                fh.flush()
+            if target.exists():
+                raise FileExistsError(target)
+            tmp.replace(target)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
         return len(self.new)
 
     def check_ic2(self, paths: Sequence[Path], *, skip_other_fingerprints: bool = False) -> None:

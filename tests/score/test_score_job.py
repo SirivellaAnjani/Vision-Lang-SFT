@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from _score_helpers import REPO, judge_text
+from vlsft_score import cache as cache_mod
 from vlsft_score import job, models, modes
 from vlsft_score.green_parse import DEFAULT_NONE_PATTERNS
 
@@ -220,6 +221,32 @@ def test_implemented_values_match_the_config_and_fail_loud() -> None:  # S4 F-3,
         entry._check_implemented(Flipped())
 
 
+def test_parallel_cards_implemented_accepts_bools_and_rejects_non_bools() -> None:
+    entry = _score_entry()
+    cfg = load_config(
+        REPO / "configs" / "base.yaml",
+        REPO / "configs" / "arms" / "A1.yaml",
+        stage="main",
+        pilot=False,
+    )
+
+    class Custom:
+        def __init__(self, val):
+            self.val = val
+
+        def get(self, key):
+            return self.val if key == "scoring.parallel_cards" else cfg.get(key)
+
+        def peek(self, key):
+            return self.get(key)
+
+    entry._check_implemented(Custom(False))
+    entry._check_implemented(Custom(True))
+    for bad in (1, 0, "yes"):
+        with pytest.raises(NotImplementedError, match="parallel_cards"):
+            entry._check_implemented(Custom(bad))
+
+
 def test_only_done_inputs_are_read(tmp_path: Path) -> None:  # S4 F-2
     entry = _score_entry()
     (tmp_path / "STATUS").write_text("running\n", encoding="utf-8")
@@ -245,6 +272,10 @@ def test_refcheck_keeps_radgraph_numbers_when_ratescore_cannot_run() -> None:
         return [0.0, 0.7]
 
     assert entry.ratescore_zero(scored, works) == ([True, True, False], None)
+    assert entry.ratescore_zero(["No effusion.", ".", "", "Normal heart."], works) == (
+        [True, True, True, False],
+        None,
+    )
 
 
 def test_run_job_announces_its_folder_for_a_watchdog(tmp_path, monkeypatch) -> None:
@@ -257,3 +288,35 @@ def test_run_job_announces_its_folder_for_a_watchdog(tmp_path, monkeypatch) -> N
     (tmp_path / "runs").mkdir()
     with job.run_job(tmp_path / "runs", "pilot-score-refs-s0-refcheck-20261130-230000-abcdef") as f:
         assert note.read_text().strip() == str(f)
+
+
+def test_run_unique_job_retries_on_timestamp_collision(tmp_path, monkeypatch) -> None:
+    import time as time_mod
+
+    monkeypatch.delenv("VLSFT_CODE_PIN", raising=False)
+    (tmp_path / "runs").mkdir()
+    first = "main-score-A1-s1000-all-20261202-010000-abcdef"
+    second = "main-score-A1-s1000-all-20261202-010001-abcdef"
+    (tmp_path / "runs" / first).mkdir()
+    sleeps: list[float] = []
+    monkeypatch.setattr(time_mod, "sleep", sleeps.append)
+    ids = iter([first, second])
+    with job.run_unique_job(tmp_path / "runs", lambda: next(ids), retries=2) as (rid, folder):
+        assert rid == second and folder.name == second
+    assert len(sleeps) == 1
+    assert read_status(folder) == "done"
+
+
+def test_pair_cache_write_new_is_atomic_and_rejects_existing(tmp_path: Path) -> None:
+    fp = cache_mod.fingerprint({"v": 3})
+    c = cache_mod.PairCache(fp, "scored_strings")
+    k = c.key("Clear lungs.", "Clear.", "stripped")
+    c.put(k, {"rougeL_f1": 0.5})
+    out = tmp_path / "pair_cache.jsonl"
+    assert c.write_new(out) == 1
+    assert not list(tmp_path.glob(".pair_cache.jsonl.tmp-*"))
+    c2 = cache_mod.PairCache(fp, "scored_strings")
+    c2.read_from([out])
+    assert c2.get(k) == {"rougeL_f1": 0.5}
+    with pytest.raises(FileExistsError):
+        c.write_new(out)

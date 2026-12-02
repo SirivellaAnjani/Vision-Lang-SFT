@@ -35,9 +35,9 @@ picks the checkpoints, runs the jobs on both GPUs, writes one report
    (``vlsft.nll``) and N5 flip (D-110, D-122) remain separate jobs (listed in the report).
 4. **Cap-hit / empty counts** (D-093, D-240): read from each pass's ``gen_summary.json``.
 5. **Scoring** in ``envs/score`` at stage ``main`` (refuses until P2's scoring keys are decided,
-   D-262), one job per generation run, one after another on ONE card (the first of ``--gpus``;
-   M5 spec §3.5, ``scoring.parallel_cards`` false), each with ``--cache-from`` of every earlier
-   score job.
+   D-262): one job per generation run, sequentially on ``gpus[0]`` by default
+   (``scoring.parallel_cards`` false), or in parallel card waves when ``scoring.parallel_cards``
+   is true (after §3.9 B1c check); each wave reads every earlier completed wave's pair caches.
 6. **D-231 read** (V stage only): ``vlsft.d023_read --mode final`` on the ten A1 primary passes'
    score runs (never the rerun).
 
@@ -826,39 +826,63 @@ def score_all(
     work_dir: Path,
     sink: list[dict[str, Any]] | None = None,
     cache_from: Sequence[str] = (),
+    *,
+    parallel_cards: bool = False,
 ) -> list[dict]:
-    """One scoring job per generation run, one after another on ONE card (the first of
-    ``gpus``), each reading the pair caches of every earlier score job (M5 spec §3.5;
-    ``scoring.parallel_cards`` is false until §3.9's cross-card pass, review C-1): identical
-    texts get one judge answer, and no two jobs share a run-ID second (review M-1)."""
+    """Score each generation run, reading earlier waves' pair caches (M5 spec §3.5).
+
+    With ``parallel_cards`` false (default until §3.9 B1c check == 1.0), jobs run one after
+    another on ``gpus[0]``. With ``parallel_cards`` true, waves of up to ``len(gpus)`` jobs run
+    concurrently reading the same frozen ``--cache-from`` snapshot of all prior completed waves
+    so parallel jobs never race on partial pair caches and keep deterministic ``I-C2`` parity.
+    """
     from vlsft.p2 import prepare_scorers, score_env
 
+    if not gpus:
+        raise ValueError("gpus must be non-empty")
+    sink = [] if sink is None else sink
+    if not gen_ids:
+        return sink
     scorers = prepare_scorers(root, logs / "scorers_copy.log", work_dir)
     done: list[str] = list(cache_from)
-    lock = threading.Lock()
-    per_gpu = {gpus[0]: list(gen_ids)}
+    step = len(gpus) if parallel_cards else 1
 
-    def one(gpu: str, gid: str) -> dict[str, Any]:
-        with lock:
-            cache = list(done)
-        folder, secs = run_step(
-            score_cmd(gid, cache, Path("PLACEHOLDER"), gpu),
-            env=score_env(root, gpu, scorers),
-            log_file=logs / f"score-cuda{gpu}.log",
-            label=f"score {gid}",
-        )
-        rec = {"gen_run": gid, "gpu": gpu, "seconds": round(secs), "cache_from": len(cache)}
-        if folder is None:
-            rec["score_run"], rec["result"] = None, "failed (see the lane log)"
-            say(f"score FAILED: {gid}")
+    for start in range(0, len(gen_ids), step):
+        wave = list(gen_ids[start : start + step])
+        wave_cache = list(done)
+        wave_done: dict[str, str] = {}
+        lock = threading.Lock()
+        per_gpu = {gpus[i]: [gid] for i, gid in enumerate(wave)}
+
+        def one(
+            gpu: str,
+            gid: str,
+            *,
+            _cache: list[str] = wave_cache,
+            _done: dict[str, str] = wave_done,
+            _lock: threading.Lock = lock,
+        ) -> dict[str, Any]:
+            folder, secs = run_step(
+                score_cmd(gid, _cache, Path("PLACEHOLDER"), gpu),
+                env=score_env(root, gpu, scorers),
+                log_file=logs / f"score-cuda{gpu}.log",
+                label=f"score {gid}",
+            )
+            rec = {"gen_run": gid, "gpu": gpu, "seconds": round(secs), "cache_from": len(_cache)}
+            if folder is None:
+                rec["score_run"], rec["result"] = None, "failed (see the lane log)"
+                say(f"score FAILED: {gid}")
+                return rec
+            with _lock:
+                _done[gid] = folder.name
+            rec["score_run"], rec["result"] = folder.name, "done"
+            say(f"scored {gid}: {folder.name} ({secs:.0f} s)")
             return rec
-        with lock:
-            done.append(folder.name)
-        rec["score_run"], rec["result"] = folder.name, "done"
-        say(f"scored {gid}: {folder.name} ({secs:.0f} s)")
-        return rec
 
-    return run_lanes({g: ids for g, ids in per_gpu.items() if ids}, one, sink)
+        run_lanes(per_gpu, one, sink)
+        done.extend(wave_done[gid] for gid in wave if gid in wave_done)
+
+    return sink
 
 
 def d023_ids(gens: Sequence[Mapping[str, Any]], scores: Sequence[Mapping[str, Any]]) -> list[str]:
@@ -1251,6 +1275,7 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
             work = folder / "work"
             work.mkdir()
             rec["scores"] = list(earlier_scores)  # carried over; new ones appended as they end
+            score_kw = {"parallel_cards": True} if cfg.get("scoring.parallel_cards") else {}
             score_all(
                 to_score,
                 root,
@@ -1259,6 +1284,7 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
                 work,
                 rec["scores"],
                 cache_from=[x["score_run"] for x in earlier_scores],
+                **score_kw,
             )
             failed += [x for x in rec["scores"] if x["result"] != "done"]
             if a.stage == "V" and rec["gens"]:

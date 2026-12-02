@@ -67,16 +67,23 @@ def bleu_corpus(refs: Sequence[str], hyps: Sequence[str]) -> float:
     return float(score)
 
 
+def _has_alnum(text: str) -> bool:
+    return any(ch.isalnum() for ch in text)
+
+
 def optional(name: str, refs: Sequence[str], hyps: Sequence[str]) -> list[float]:
     from radeval import RadEval
 
     key = OPTIONAL_KEYS[name]
     if name == "ratescore":
-        # RaTEScore raises IndexError on empty strings (observed in p2empty, cecc7e9; D-283).
-        # Short-circuit all-empty batches; score non-empty pairs normally and return NaN (D-241)
-        # for empty pairs so B76 does not drop ratescore for the whole job.
+        # RaTEScore raises IndexError on empty or punctuation-only strings (empty in cecc7e9,
+        # D-283; bare "." after XXXX stripping in Main V s4000 case_id=2322).
+        # Short-circuit all-degenerate batches; score alphanumeric pairs normally and return NaN
+        # (D-241) for non-alphanumeric pairs so B76 does not drop ratescore for the whole job.
         keep = [
-            i for i, (r, h) in enumerate(zip(refs, hyps, strict=True)) if r.strip() and h.strip()
+            i
+            for i, (r, h) in enumerate(zip(refs, hyps, strict=True))
+            if _has_alnum(r) and _has_alnum(h)
         ]
         if not keep:
             return [math.nan] * len(refs)

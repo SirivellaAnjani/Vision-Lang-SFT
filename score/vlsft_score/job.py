@@ -6,7 +6,8 @@ import json
 import os
 import re
 import sys
-from collections.abc import Iterator, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -69,6 +70,32 @@ def _failure_text(exc: BaseException) -> str:
 
 
 @contextmanager
+def run_unique_job(
+    parent: Path, make_id: Callable[[], str], *, retries: int = 0
+) -> Iterator[tuple[str, Path]]:
+    """Claim a unique job folder (retrying on 1-second timestamp collision when parallel)."""
+    parent_p = Path(parent)
+    for attempt in range(retries + 1):
+        job_id = make_id()
+        try:
+            folder = create_job_folder(parent_p, job_id)
+            break
+        except FileExistsError:
+            if attempt >= retries:
+                raise
+            time.sleep(1.05)
+    try:
+        announce = os.environ.get(ANNOUNCE_ENV)
+        if announce:
+            Path(announce).write_text(str(folder) + "\n", encoding="utf-8")
+        yield job_id, folder
+    except BaseException as exc:
+        set_status(folder, _failure_text(exc))
+        raise
+    set_status(folder, "done")
+
+
+@contextmanager
 def run_job(parent: Path, job_id: str) -> Iterator[Path]:
     """Create the job folder (fail-if-exists); STATUS ends ``done`` or ``failed: ...``.
 
@@ -76,16 +103,8 @@ def run_job(parent: Path, job_id: str) -> Iterator[Path]:
     driver that has to stop this process (a stall, CLAUDE.md rule 36) can mark the folder failed
     instead of leaving it at ``running``, which blocks the guarded pull and the push.
     """
-    folder = create_job_folder(Path(parent), job_id)
-    try:
-        announce = os.environ.get(ANNOUNCE_ENV)
-        if announce:
-            Path(announce).write_text(str(folder) + "\n", encoding="utf-8")
+    with run_unique_job(parent, lambda: job_id, retries=0) as (_, folder):
         yield folder
-    except BaseException as exc:
-        set_status(folder, _failure_text(exc))
-        raise
-    set_status(folder, "done")
 
 
 def write_score_manifest(

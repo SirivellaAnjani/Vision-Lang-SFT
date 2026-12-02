@@ -49,7 +49,7 @@ ALLOW_EXACT=(
   gates.json ceiling_result.json s1_result.json s1_replicates.npz power_table.json power_table.npz
   # M5 scoring (track p2-scoring): numbers and settings only; judge texts, pair caches and
   # RadGraph annotations (they hold report text) stay on the server.
-  refcheck.json results_header.json guards.json corpus.json
+  refcheck.json results_header.json guards.json corpus.json batchcheck.json
   # P7 monitor job (track bt-monitor-score): scores, copy numbers, reference hashes (not text),
   # model outputs only; references.jsonl itself is never copied.
   monitor_scores.csv score_header.json reference_sha256.csv monitor_copy.csv reference_copy.csv

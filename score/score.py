@@ -49,7 +49,9 @@ PASSES = {"B1a": 1, "B1b": 1, "B1c": 1, "B8-in": 8, "B8-sh": 8}
 # Bump when our wrapper code changes a cached value (cache fingerprint; S4 F-9).
 # v2 (D-283): strict_template_v2 changes judge_with_rerun cached list lengths (1 vs 2 texts)
 # and radeval_run.optional("ratescore") returns NaN on empty strings instead of raising IndexError.
-SCORING_CODE_VERSION = 2
+# v3 (D-285): radeval_run.optional("ratescore") also returns NaN on punctuation-only / non-alnum
+# strings (Main V s4000 case_id=2322 "XXXX ." -> ".") so I-C2 stays isolated from v2 caches.
+SCORING_CODE_VERSION = 3
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -144,14 +146,18 @@ IMPLEMENTED = {
     "scoring.green.parse_rule": PARSE_RULE,
     "scoring.offline": True,
     "scoring.too_short.as_missing": False,  # true after P2 needs a rule not built yet
-    "scoring.parallel_cards": False,  # parallel jobs need the §3.9 cross-card pass first
+    "scoring.parallel_cards": frozenset({False, True}),  # True gated on §3.9 B1c check == 1.0
 }
 
 
 def _check_implemented(cfg: Config) -> None:
     for key, built in IMPLEMENTED.items():
-        if cfg.get(key) != built:
-            raise NotImplementedError(f"{key} = {cfg.peek(key)!r}; the code implements {built!r}")
+        val = cfg.get(key)
+        allowed = built if isinstance(built, frozenset) else frozenset({built})
+        if not any(type(val) is type(opt) and val == opt for opt in allowed):
+            expected = sorted(built, key=repr) if isinstance(built, frozenset) else built
+            msg = f"{key} = {cfg.peek(key)!r}; the code implements {expected!r}"
+            raise NotImplementedError(msg)
 
 
 def _check_radeval_commit(cfg: Config, installed: dict[str, Any]) -> None:
@@ -251,10 +257,14 @@ def _score(
         "scorers_read_from": str(scorers_dir),  # the verified local copy (D-173)
     }
     settings = _settings(cfg, threshold)
-    run_id = job.score_run_id(
-        phase=args.phase or args.stage, arms=arms, seed=seed, variant=variant, cfg6=cfg.cfg6()
-    )
-    with job.run_job(root / "runs", run_id) as folder:
+    parallel_cards = bool(cfg.get("scoring.parallel_cards"))
+    with job.run_unique_job(
+        root / "runs",
+        lambda: job.score_run_id(
+            phase=args.phase or args.stage, arms=arms, seed=seed, variant=variant, cfg6=cfg.cfg6()
+        ),
+        retries=10 if parallel_cards else 0,
+    ) as (run_id, folder):
         inputs = {**inputs, **{p.name: p for _, p in model_pairs}}
         job.write_score_manifest(
             folder,
@@ -407,10 +417,13 @@ def ratescore_zero(scored: list[str], optional: Any) -> tuple[list[bool] | None,
     must not cost the RadGraph-XL numbers of the same check (P2 warm-up 2026-11-27: medspacy's
     spaCy 3.7.5 / thinc 8.2.4 don't import under numpy 2.4.6).
     """
-    filled = [t for t in scored if t]  # RaTEScore on empty text may fail (S4 F-13)
+    # Empty or punctuation-only text has no entities and makes RaTEScore raise IndexError (S4 F-13)
+    filled = [t for t in scored if any(ch.isalnum() for ch in t)]
     try:
         rate = iter(optional("ratescore", filled, filled))
-        return [next(rate) == 0 if t else True for t in scored], None  # empty: no entity
+        return [
+            next(rate) == 0 if any(ch.isalnum() for ch in t) else True for t in scored
+        ], None  # non-alphanumeric reference: no entity
     except Exception as e:  # reported in refcheck.json, never silent
         return None, f"{type(e).__name__}: {e}"[:300]
 

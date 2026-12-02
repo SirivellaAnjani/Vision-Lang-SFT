@@ -67,13 +67,13 @@ def test_scoring_reads_the_local_copy_and_checks_the_canonical_hash(tmp_path, mo
 
 
 def test_d283_scoring_code_version_and_all_scoring_keys_decided() -> None:
-    """D-283: SCORING_CODE_VERSION = 2 (I-C2 lineage isolation) & all scoring.* keys decided."""
+    """D-283/D-285: SCORING_CODE_VERSION = 3 (I-C2 lineage isolation) & all scoring.* decided."""
     from vlsft_score.green_parse import DEFAULT_NONE_PATTERNS, PARSE_RULE
 
     from vlsft.config import load_config
 
     entry = _module("score_entry_d283", "score/score.py")
-    assert entry.SCORING_CODE_VERSION == 2
+    assert entry.SCORING_CODE_VERSION == 3
     assert PARSE_RULE == "strict_template_v2"
     cfg = load_config(
         REPO / "configs" / "base.yaml",
@@ -180,3 +180,90 @@ def test_d283_ratescore_empty_string_guard_partial_and_all_empty(tmp_path, monke
     res2 = pipeline.score_items(items, scorers=scorers, cache=c2, settings=settings)
     assert res2.removed_metrics == [] and res2.cache_stats["reused_keys"] == 2
     assert res2.rows[0]["ratescore"] == 0.75 and math.isnan(res2.rows[1]["ratescore"])
+
+
+def test_ratescore_non_alnum_punctuation_only_guard(tmp_path, monkeypatch) -> None:
+    """Punctuation-only texts (Main V s4000 case_id=2322 'XXXX .' -> '.') return NaN cleanly."""
+    import math
+    import sys
+    import types
+
+    from _fake_scorers import FakeScorers
+    from vlsft_score import cache as cache_mod
+    from vlsft_score import pipeline, radeval_run, table
+    from vlsft_score.green_parse import DEFAULT_NONE_PATTERNS
+
+    calls: list[tuple[list[str], list[str]]] = []
+
+    class FakeRadEval:
+        def __init__(self, *, metrics, per_sample, show_progress):
+            assert metrics == ["ratescore"] and per_sample is True and show_progress is False
+
+        def __call__(self, *, refs, hyps):
+            calls.append((list(refs), list(hyps)))
+            if any(
+                not any(ch.isalnum() for ch in r) or not any(ch.isalnum() for ch in h)
+                for r, h in zip(refs, hyps, strict=True)
+            ):
+                raise RuntimeError("RaTEScore dropped non-alnum pair")
+            return {"ratescore": [0.85 for _ in refs]}
+
+    fake_mod = types.ModuleType("radeval")
+    fake_mod.RadEval = FakeRadEval
+    monkeypatch.setitem(sys.modules, "radeval", fake_mod)
+
+    partial = radeval_run.optional(
+        "ratescore",
+        ["Clear lungs.", "Clear lungs.", ".", "Normal.", "Normal."],
+        ["Clear.", ".", "Normal.", "!?", "---"],
+    )
+    assert partial[0] == 0.85
+    assert all(math.isnan(partial[i]) for i in (1, 2, 3, 4))
+    assert calls == [(["Clear lungs."], ["Clear."])]
+
+    all_non_alnum = radeval_run.optional("ratescore", ["Clear lungs.", "."], [".", " !?"])
+    assert len(all_non_alnum) == 2 and all(math.isnan(v) for v in all_non_alnum)
+    assert len(calls) == 1
+
+    scorers = FakeScorers()
+    scorers.optional = radeval_run.optional
+    fp = cache_mod.fingerprint({"v": 3})
+    settings = pipeline.Settings(
+        forms=("stripped",),
+        key_rule="scored_strings",
+        none_patterns=DEFAULT_NONE_PATTERNS,
+        batch_size=1,
+        near_cap_margin=8,
+        too_short_threshold=2.0,
+        optional_metrics=("ratescore",),
+    )
+    meta = {
+        "run_id": "r1",
+        "arm": "A1",
+        "seed": 4000,
+        "input_condition": "real",
+        "donor_pass": None,
+        "plumbing_only": False,
+        "hit_cap": False,
+        "starts_with_impression_prefix": False,
+    }
+    items = [
+        pipeline.Item(meta={**meta, "case_id": "1"}, reference="Clear lungs.", output="Clear."),
+        pipeline.Item(meta={**meta, "case_id": "2322"}, reference="No disease.", output="XXXX ."),
+    ]
+    c1 = cache_mod.PairCache(fp, "scored_strings")
+    res1 = pipeline.score_items(items, scorers=scorers, cache=c1, settings=settings)
+    assert res1.removed_metrics == [] and res1.optional_errors == {}
+    assert res1.rows[0]["ratescore"] == 0.85 and math.isnan(res1.rows[1]["ratescore"])
+    cache_path = tmp_path / "pair_cache.jsonl"
+    c1.write_new(cache_path)
+    scores_path = tmp_path / "scores.jsonl"
+    table.write_scores(scores_path, res1.rows)
+    reloaded_rows = table.read_scores(scores_path)
+    assert math.isnan(reloaded_rows[1]["ratescore"])
+
+    c2 = cache_mod.PairCache(fp, "scored_strings")
+    c2.read_from([cache_path])
+    res2 = pipeline.score_items(items, scorers=scorers, cache=c2, settings=settings)
+    assert res2.removed_metrics == [] and res2.cache_stats["reused_keys"] == 2
+    assert res2.rows[0]["ratescore"] == 0.85 and math.isnan(res2.rows[1]["ratescore"])

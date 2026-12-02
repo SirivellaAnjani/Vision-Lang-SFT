@@ -1433,6 +1433,92 @@ def test_scoring_runs_on_one_card_in_order_with_every_earlier_cache(tmp_path, mo
     assert [x["score_run"] for x in sink] == ["sc-1", "sc-2", "sc-3"]
 
 
+def test_scoring_waves_run_parallel_cards_with_barrier_and_single_gpu_fallback(
+    tmp_path, monkeypatch
+) -> None:
+    import threading
+    import time
+
+    import vlsft.p2 as P2
+
+    monkeypatch.setattr(P2, "prepare_scorers", lambda *_a: tmp_path / "scorers")
+    monkeypatch.setattr(P2, "score_env", lambda _root, gpu, _s: {"GPU": gpu})
+
+    wave0_barrier = threading.Barrier(2, timeout=2.0)
+    wave1_barrier = threading.Barrier(2, timeout=2.0)
+    calls: dict[str, tuple[str, list[str]]] = {}
+    lock = threading.Lock()
+
+    def fake_step(cmd, *, env, **_kw):
+        gid = cmd[cmd.index("--runs") + 1]
+        caches = list(cmd[cmd.index("--runs") + 2 :])
+        with lock:
+            calls[gid] = (env["GPU"], caches)
+        if gid in ("g1", "g2"):
+            wave0_barrier.wait()
+            if gid == "g1":
+                time.sleep(0.02)  # g2 finishes first; done cache order must follow wave order
+        elif gid in ("g3", "g4"):
+            wave1_barrier.wait()
+        return tmp_path / f"sc-{gid}", 1.0
+
+    monkeypatch.setattr(MG, "run_step", fake_step)
+    sink: list = []
+    MG.score_all(
+        ["g1", "g2", "g3", "g4", "g5"],
+        tmp_path,
+        ["1", "0"],
+        tmp_path,
+        tmp_path,
+        sink,
+        ["old"],
+        parallel_cards=True,
+    )
+    assert calls["g1"] == ("1", ["--cache-from", "old"])
+    assert calls["g2"] == ("0", ["--cache-from", "old"])
+    assert calls["g3"] == ("1", ["--cache-from", "old", "sc-g1", "sc-g2"])
+    assert calls["g4"] == ("0", ["--cache-from", "old", "sc-g1", "sc-g2"])
+    assert calls["g5"] == ("1", ["--cache-from", "old", "sc-g1", "sc-g2", "sc-g3", "sc-g4"])
+    assert {x["score_run"] for x in sink} == {f"sc-g{i}" for i in range(1, 6)}
+
+    # Single-GPU fallback when parallel_cards=True runs sequentially
+    calls.clear()
+    sink.clear()
+    MG.score_all(
+        ["g5", "g6"],
+        tmp_path,
+        ["0"],
+        tmp_path,
+        tmp_path,
+        sink,
+        ["old"],
+        parallel_cards=True,
+    )
+    assert calls["g5"] == ("0", ["--cache-from", "old"])
+    assert calls["g6"] == ("0", ["--cache-from", "old", "sc-g5"])
+
+
+def test_main_gen_job_forwards_parallel_cards_when_enabled(tree: Path, cfgs, monkeypatch) -> None:
+    from vlsft.config import override
+
+    monkeypatch.delenv(runs.CODE_PIN_ENV, raising=False)
+    monkeypatch.setattr(runs, "pin_code", lambda _repo=None: "f" * 40)
+    monkeypatch.setattr(MG, "push_all", lambda *_a: None)
+    monkeypatch.setattr(MG, "run_step", lambda *_a, **_k: (tree / "analysis" / "main-d023-r", 1))
+    monkeypatch.setattr(MG, "generate_all", _gen_sink(lambda ps, *_a: _gen_rows(ps)))
+
+    seen: list[bool] = []
+
+    def fake_score(ids, root, gpus, logs, work, sink, cache_from=(), *, parallel_cards=False):  # noqa: ARG001
+        seen.append(parallel_cards)
+        sink.extend({"gen_run": g, "score_run": f"s-{g}", "result": "done"} for g in ids)
+
+    monkeypatch.setattr(MG, "score_all", fake_score)
+    override(cfgs["A1"], "scoring.parallel_cards", True, "B1c parity confirmed test")
+    assert MG.main_gen_job(cfgs, tree, _ns(no_push=False)) == 0
+    assert seen == [True]
+
+
 def test_a_stall_keeps_every_finished_pass_in_the_report(tree, cfgs, monkeypatch) -> None:
     """Review M-2: passes done before a stall are recorded, listed in SOURCES and pushed."""
     monkeypatch.setattr(runs, "pin_code", lambda _repo=None: "f" * 40)
