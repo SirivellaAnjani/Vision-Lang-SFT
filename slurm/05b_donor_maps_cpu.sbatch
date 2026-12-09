@@ -32,10 +32,11 @@ touch "$STAMP_FILE"
 
 "$PY" -m vlsft.donor_maps --server-root "$ACTIVE_ROOT"
 
+# Match ONLY this job's donor-map folder (never glob concurrent main-train-* array folders!)
 while IFS= read -r d; do
   [[ -d "$d" ]] || continue
   bn=$(basename "$d")
   drac_archive_folder "$d" "${ARCHIVE_DIR}/runs/${bn}"
-done < <(find "${ACTIVE_ROOT}/runs" -mindepth 1 -maxdepth 1 -type d -newer "$STAMP_FILE" | sort)
+done < <(find "${ACTIVE_ROOT}/runs" -mindepth 1 -maxdepth 1 -type d -name 'main-prep-*-donormap-*' -newer "$STAMP_FILE" | sort)
 
 echo "=== [05b_donor_maps_cpu] DONE ==="
