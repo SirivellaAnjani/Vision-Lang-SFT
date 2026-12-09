@@ -45,7 +45,12 @@ except Exception as e:
 
 echo "=== [2/4] Running non-GPU unit tests (offline) ==="
 cd "$SLURM_TMPDIR"
-"$PY" -m pytest -p no:cacheprovider -m "not gpu and not slow and not radeval and not hf_light" \
+# Unset Slurm/DRAC runtime env overrides during pytest so unit tests that assert default push or
+# default server_root behaviour run in the same clean environment as CI (test_drac_compat.py tests
+# SLURM_JOB_ID & VLSFT_* explicitly via monkeypatch).
+env -u SLURM_JOB_ID -u SLURM_CLUSTER_NAME -u VLSFT_SERVER_ROOT -u VLSFT_LOCAL_ROOT \
+  -u VLSFT_LOCAL_MODELS -u VLSFT_SCORE_PYTHON -u VLSFT_SCORE_ENV \
+  "$PY" -m pytest -p no:cacheprovider -m "not gpu and not slow and not radeval and not hf_light" \
   "${CODE_DIR}/tests" -q
 
 echo "=== [3/4] Verifying Qwen2.5-VL-3B-Instruct.sha256 ==="
