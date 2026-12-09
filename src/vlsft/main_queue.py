@@ -87,11 +87,13 @@ def run_job(cmd: list[str], what: str) -> Path | None:
         out.unlink(missing_ok=True)
 
 
-def train_cmd(item: Item, phase: str, no_wandb: bool) -> list[str]:
+def train_cmd(item: Item, phase: str, no_wandb: bool, server_root: Path | None = None) -> list[str]:
     cmd = [sys.executable, "-m", "vlsft.train", "--arm", item.arm, "--seed", str(item.seed)]
     cmd += ["--phase", phase]
     if item.merger_lr is not None:
         cmd += ["--merger-lr", repr(item.merger_lr)]
+    if server_root is not None:
+        cmd += ["--server-root", str(server_root)]
     return cmd + (["--no-wandb"] if no_wandb else [])
 
 
@@ -104,13 +106,14 @@ def run_queue(
     *,
     phase: str = "main",
     no_wandb: bool = False,
+    server_root: Path | None = None,
     job: Callable[[list[str], str], Path | None] = run_job,
 ) -> list[dict[str, object]]:
     """Train then F5 per item; a failure is recorded and the queue goes on."""
     done: list[dict[str, object]] = []
     for item in items:
         rec: dict[str, object] = {"item": item.label, "train_run": None, "nll_run": None}
-        train = job(train_cmd(item, phase, no_wandb), f"train {item.label}")
+        train = job(train_cmd(item, phase, no_wandb, server_root), f"train {item.label}")
         if train is None:
             rec["result"] = "train failed"
         else:
@@ -130,6 +133,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("items", nargs="*", help="ARM:SEED or A1:SEED:merger=LR, run in this order")
     p.add_argument("--phase", default="main")
     p.add_argument("--no-wandb", action="store_true")
+    p.add_argument("--server-root", type=Path, default=None)
     p.add_argument("--check-only", action="store_true", help="config check only (CPU), then exit")
     a = p.parse_args(argv)
     from vlsft import runs
@@ -141,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
     if not items:
         raise SystemExit("no queue items")
     print(f"code pinned to {runs.pin_code()[:12]} (every job refuses other code)", flush=True)
-    done = run_queue(items, phase=a.phase, no_wandb=a.no_wandb)
+    done = run_queue(items, phase=a.phase, no_wandb=a.no_wandb, server_root=a.server_root)
     bad = [d for d in done if d["result"] != "ok"]
     print(f"queue done: {len(done) - len(bad)}/{len(done)} ok\n" + json.dumps(done, indent=2))
     return 1 if bad else 0

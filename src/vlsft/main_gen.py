@@ -849,9 +849,9 @@ def gen_cmd(p: Pass, root: Path) -> list[str]:
 
 def score_cmd(gen_id: str, cache_from: Sequence[str], out_file: Path, gpu: str) -> list[str]:
     """One scoring job at stage main (no ``--pilot``); score.py sets CUDA from ``--device``."""
-    from vlsft.p2 import UV_SCORE
+    from vlsft.p2 import score_python_prefix
 
-    cmd = [*UV_SCORE, "python", str(REPO / "score" / "score.py"), "--stage", "main"]
+    cmd = [*score_python_prefix(), str(REPO / "score" / "score.py"), "--stage", "main"]
     cmd += ["--device", f"cuda:{gpu}", "--out-file", str(out_file), "gen", "--runs", gen_id]
     return cmd + (["--cache-from", *cache_from] if cache_from else [])
 
@@ -1392,17 +1392,26 @@ def _preflight_probe_checkpoints(cfg: Any, root: Path, v_rec: Mapping[str, Any])
         raise MainGenError(f"D-255 probe pre-flight failed: {e}") from e
 
 
-def _run_probe(rec: dict[str, Any], gpu: str, logs: Path, failed: list[dict[str, Any]]) -> None:
+def _run_probe(
+    rec: dict[str, Any],
+    gpu: str,
+    logs: Path,
+    failed: list[dict[str, Any]],
+    root: Path | None = None,
+) -> None:
+    cmd = [
+        sys.executable,
+        "-m",
+        "vlsft.probe",
+        "--v-from",
+        str(rec["v_from"]),
+        "--f6-tag",
+        str(rec["f6_tag"]),
+    ]
+    if root is not None:
+        cmd += ["--server-root", str(root)]
     probe_dir, _ = run_step(
-        [
-            sys.executable,
-            "-m",
-            "vlsft.probe",
-            "--v-from",
-            str(rec["v_from"]),
-            "--f6-tag",
-            str(rec["f6_tag"]),
-        ],
+        cmd,
         env=gen_env(gpu),
         log_file=logs / "probe.log",
         label="D-255 probe",
@@ -1569,7 +1578,7 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
                     and not no_probe
                     and not rec.get("probe_run")
                 ):
-                    _run_probe(rec, a.gpus[0], logs, failed)
+                    _run_probe(rec, a.gpus[0], logs, failed, root=root)
         else:
             if a.stage == "T":
                 rec["no_probe"] = no_probe
@@ -1603,7 +1612,7 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
             rec["gens"] = []  # filled as passes finish, so a stop keeps them (review M-2)
             generate_all(passes, root, a.gpus, logs, rec["gens"])
             if a.stage == "T" and rec.get("v_from") and rec.get("f6_tag") and not no_probe:
-                _run_probe(rec, a.gpus[0], logs, failed)
+                _run_probe(rec, a.gpus[0], logs, failed, root=root)
         planned = plan_passes(rec["models"], a.stage, donor_map=donor_id, d055_model=d055)
         if not rec["models"] or not planned:
             raise MainGenError(
@@ -1676,7 +1685,7 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
                 and rec.get("v_from")
                 and rec.get("f6_tag")
             ):
-                _run_probe(rec, a.gpus[0], logs, failed)
+                _run_probe(rec, a.gpus[0], logs, failed, root=root)
             work = folder / "work"
             work.mkdir()
             rec["scores"] = list(earlier_scores)  # carried over; new ones appended as they end
@@ -1695,16 +1704,19 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
             if a.stage == "V" and rec["gens"]:
                 try:
                     ids = d023_ids(rec["gens"], rec["scores"])
+                    d023_cmd = [
+                        sys.executable,
+                        "-m",
+                        "vlsft.d023_read",
+                        "--mode",
+                        "final",
+                        "--server-root",
+                        str(root),
+                        "--score",
+                        *ids,
+                    ]
                     d023, _ = run_step(
-                        [
-                            sys.executable,
-                            "-m",
-                            "vlsft.d023_read",
-                            "--mode",
-                            "final",
-                            "--score",
-                            *ids,
-                        ],
+                        d023_cmd,
                         env=gen_env(a.gpus[0]),
                         log_file=logs / "d023.log",
                         label="D-231 read",
@@ -1759,7 +1771,10 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
                 handler.close()
             _restore_signals(old)
     if not a.no_push:  # never training or F5 runs (main-run's); already-pushed ones skipped
-        push_all(root, unpushed(root, [*rec.get("made", []), aid]))
+        if os.environ.get("SLURM_JOB_ID"):
+            say("SLURM_JOB_ID set (air-gapped compute node): skipping git push; run login push")
+        else:
+            push_all(root, unpushed(root, [*rec.get("made", []), aid]))
     print(report(rec), flush=True)
     print(f"main_gen {'done' if code == 0 else 'STOPPED'}: analysis/{aid}", flush=True)
     return code
@@ -1833,6 +1848,7 @@ def main(argv: list[str] | None = None) -> int:
         help="D-093: every cap hit of the V passes was inspected (scoring/stage T may go on)",
     )
     p.add_argument("--no-push", action="store_true")
+    p.add_argument("--server-root", type=Path, default=None)
     a = p.parse_args(argv)
     if a.stage == "T" and not (a.f6_tag and F6_RE.match(a.f6_tag)):
         raise SystemExit(
@@ -1860,6 +1876,7 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("SIGHUP", "SIGTERM"):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), _exit_on_signal)
+    from vlsft import paths
     from vlsft.train import load_cfg
 
     cfgs = {arm: load_cfg(arm, "main", False) for arm in ARMS}
@@ -1867,7 +1884,8 @@ def main(argv: list[str] | None = None) -> int:
         check_score_keys(cfgs["A1"])
     if not a.score_from:
         check_gen_ready(cfgs["A1"], a.stage, donor_map=a.donor_map, no_probe=a.no_probe)
-    root = Path(cfgs["A1"].get("paths.server_root"))  # the child jobs read the same key
+    root = paths.resolve_server_root(cfgs["A1"], a.server_root)
+    os.environ[paths.SERVER_ROOT_ENV] = str(root)
     return main_gen_job(cfgs, root, a)
 
 

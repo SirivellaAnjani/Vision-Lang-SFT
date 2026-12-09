@@ -44,10 +44,20 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--staging", type=Path, required=True, help="the staging tree on local disk")
     p.add_argument("--report", type=Path, help="also write the JSON report here")
     p.add_argument("--allow-gpu", action="store_true", help="run even if a GPU is visible")
+    p.add_argument(
+        "--allow-non-opt",
+        action="store_true",
+        help="DRAC: allow staging outside /opt (e.g. $SCRATCH or $SLURM_TMPDIR)",
+    )
+    p.add_argument(
+        "--only-steps",
+        default="",
+        help="comma-separated case-insensitive substrings to filter warmup steps (DRAC low-RAM)",
+    )
     return p.parse_args(argv)
 
 
-def check_setup(staging: Path, env: dict[str, str]) -> list[str]:
+def check_setup(staging: Path, env: dict[str, str], *, allow_non_opt: bool = False) -> list[str]:
     """Problems that make the warm-up fill the wrong place (empty list: fine)."""
     problems = []
     want = {"HF_HUB_CACHE": staging / "hf", "NLTK_DATA": staging / "nltk"}
@@ -58,7 +68,8 @@ def check_setup(staging: Path, env: dict[str, str]) -> list[str]:
         problems.append("STANZA_RESOURCES_DIR is unset (Stanza would write under $HOME, NFS)")
     if env.get("HF_HUB_OFFLINE") == "1" or env.get("TRANSFORMERS_OFFLINE") == "1":
         problems.append("offline mode is on; the warm-up must download")
-    if not staging.as_posix().startswith("/opt/"):
+    non_opt_ok = allow_non_opt or env.get("VLSFT_DRAC_MODE") == "1"
+    if not non_opt_ok and not staging.as_posix().startswith("/opt/"):
         problems.append(f"staging {staging} is not on the local disk /opt (D-173)")
     return problems
 
@@ -264,7 +275,7 @@ def build_steps(staging: Path) -> list[tuple[str, str, Callable[[], Any]]]:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     staging = args.staging
-    problems = check_setup(staging, dict(os.environ))
+    problems = check_setup(staging, dict(os.environ), allow_non_opt=args.allow_non_opt)
     if problems:
         for p in problems:
             print(f"REFUSED: {p}", flush=True)
@@ -283,7 +294,14 @@ def main(argv: list[str] | None = None) -> int:
     base = yaml.safe_load((args.repo / "configs" / "base.yaml").read_text(encoding="utf-8"))
     pins = dict(base["scoring"]["models"]["pins"]["value"])
 
-    steps = run_steps(build_steps(staging))
+    all_steps = build_steps(staging)
+    if args.only_steps.strip():
+        needles = [s.strip().lower() for s in args.only_steps.split(",") if s.strip()]
+        all_steps = [st for st in all_steps if any(needle in st[0].lower() for needle in needles)]
+        if not all_steps:
+            print(f"REFUSED: --only-steps={args.only_steps!r} matched 0 steps", flush=True)
+            return EXIT_REFUSED
+    steps = run_steps(all_steps)
 
     from appdirs import user_cache_dir
     from radeval.metrics.radgraph._vendor import core as radgraph_core

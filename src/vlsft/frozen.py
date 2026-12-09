@@ -157,8 +157,15 @@ def local_model_copy(src: Path, local_root: Path) -> Path:
 
 
 def local_models_root() -> Path | None:
-    """Where scoring reads model folders: ``None`` = in place (``VLSFT_LOCAL_MODELS=off``)."""
-    value = os.environ.get(LOCAL_MODELS_ENV, LOCAL_MODELS_DEFAULT)
+    """Where scoring reads model folders: ``None`` = in place (``VLSFT_LOCAL_MODELS=off``).
+
+    On DRAC Slurm nodes (``SLURM_TMPDIR`` set) with ``VLSFT_LOCAL_MODELS`` unset, defaults to
+    ``$SLURM_TMPDIR/models`` instead of ``/opt/dlproject/models``.
+    """
+    value = os.environ.get(LOCAL_MODELS_ENV)
+    if value is None:
+        slurm_tmp = os.environ.get("SLURM_TMPDIR", "").strip()
+        return Path(slurm_tmp) / "models" if slurm_tmp else Path(LOCAL_MODELS_DEFAULT)
     return None if value == "off" else Path(value)
 
 

@@ -1,0 +1,3 @@
+# Git packages from score/uv.lock (build wheel once on Fir login node):
+# pip wheel --no-deps --wheel-dir <wheelhouse> -r <this file>
+git+https://github.com/jbdel/RadEval@d412dc2da7df92f72d0b7128aee57b0237ec1b9a

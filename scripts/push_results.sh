@@ -22,7 +22,7 @@ ID="${1:-}"
 [[ "$ID" =~ ^[A-Za-z0-9-]+$ ]] || die "bad ID: $ID"
 
 ROOT="${DLPROJECT_ROOT:-/data/DLproject}"
-RESULTS="$ROOT/results"
+RESULTS="${DLPROJECT_RESULTS_DIR:-$ROOT/results}"
 MAX_BYTES=52428800  # 50 MiB
 
 # Allow-list (extend per milestone; a coding choice, spec §2.8). Exact names, default deny.
@@ -145,7 +145,9 @@ rollback() {
 trap rollback EXIT
 mkdir -p "$RESULTS/$KIND"
 mkdir "$DEST"
-for name in "${files[@]}"; do cp -p -- "$SRC/$name" "$DEST/$name"; done
+# DRAC / Lustre /project safety: avoid `cp -p` preserving personal group (triggers false
+# Disk quota exceeded on /project; inherit setgid def-<pi> group instead).
+for name in "${files[@]}"; do cp --no-preserve=ownership,mode -- "$SRC/$name" "$DEST/$name"; done
 (cd "$DEST" && sha256sum -- "${files[@]}" | sort -k2 > SHA256SUMS)
 
 git -C "$RESULTS" add -- "$KIND/$ID"

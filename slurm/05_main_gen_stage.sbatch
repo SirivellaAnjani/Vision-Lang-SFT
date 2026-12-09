@@ -1,0 +1,125 @@
+#!/bin/bash
+#SBATCH --job-name=vlsft_main_gen
+#SBATCH --account=def-glaucia
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --gpus-per-node=h100:2
+#SBATCH --cpus-per-task=24
+#SBATCH --mem=160G
+#SBATCH --time=08:00:00
+#SBATCH --signal=B:USR1@900
+#SBATCH --output=/project/def-glaucia/%u/dlproject/logs/%x_%j.out
+#SBATCH --error=/project/def-glaucia/%u/dlproject/logs/%x_%j.err
+
+# Stage V or Stage T Main-Run Generation + RadEval Scoring + D-231 / D-255 Driver on Fir.
+#
+# Required env var:
+#   STAGE          - "V" or "T"
+# Optional env vars:
+#   EXTRA_GEN_ARGS - Extra CLI args for vlsft.main_gen (e.g. "--no-score", "--score-from <ID>",
+#                    "--f6-tag <40-hex> --v-from <ID> --donor-map <ID>", "--fill-from <ID>")
+#   BUILD_DONOR_MAPS - Set "1" (Stage T) to run vlsft.donor_maps first if DONOR_MAP not given
+#   GPUS           - Space-separated GPU indices (default: "0 1")
+#
+# Examples:
+#   sbatch --export=ALL,STAGE=V code-drac/slurm/05_main_gen_stage.sbatch
+#   sbatch --export=ALL,STAGE=T,EXTRA_GEN_ARGS="--f6-tag <hash> --v-from <V_ID> --donor-map <DM_ID>" code-drac/slurm/05_main_gen_stage.sbatch
+
+set -euo pipefail
+
+: "${STAGE:?STAGE must be set to V or T}"
+GPUS="${GPUS:-0 1}"
+EXTRA_GEN_ARGS="${EXTRA_GEN_ARGS:-}"
+
+PROJECT_DIR="${PROJECT_DIR:-/project/def-glaucia/${USER}/dlproject}"
+CODE_DIR="${CODE_DIR:-${PROJECT_DIR}/code-drac}"
+source "${CODE_DIR}/slurm/common_env.sh"
+
+T_START=$(date +%s)
+echo "=== [05_main_gen_stage] STAGE=${STAGE} | GPUS=${GPUS} | Job ${SLURM_JOB_ID} | Host $(hostname) ==="
+
+drac_load_modules
+drac_export_offline_caches
+drac_prepare_active_root
+
+# Build BOTH ephemeral venvs on node-local NVMe ($SLURM_TMPDIR)
+drac_build_venv train "${SLURM_TMPDIR}/envs/train"
+drac_build_venv score "${SLURM_TMPDIR}/envs/score"
+
+PY_TRAIN="${SLURM_TMPDIR}/envs/train/bin/python"
+export VLSFT_SCORE_PYTHON="${SLURM_TMPDIR}/envs/score/bin/python"
+export VLSFT_SCORE_ENV="${SLURM_TMPDIR}/envs/score"
+export VLSFT_CODE_PIN
+VLSFT_CODE_PIN=$(git -C "$CODE_DIR" rev-parse HEAD)
+
+# Stage read-only models + datasets onto local NVMe ($SLURM_TMPDIR)
+JOB_ROOT="${SLURM_TMPDIR}/job_root"
+mkdir -p "${JOB_ROOT}/data" "${JOB_ROOT}/models"
+ln -s "${ACTIVE_ROOT}/runs" "${JOB_ROOT}/runs"
+ln -s "${ACTIVE_ROOT}/analysis" "${JOB_ROOT}/analysis"
+ln -s "${ACTIVE_ROOT}/scratch" "${JOB_ROOT}/scratch"
+rsync -r --times --whole-file "${PROJECT_DIR}/data/open-i-790f3151/" "${JOB_ROOT}/data/open-i-790f3151/"
+rsync -r --times --whole-file "${PROJECT_DIR}/data/processed/" "${JOB_ROOT}/data/processed/"
+rsync -r --times --whole-file "${PROJECT_DIR}/models/Qwen2.5-VL-3B-Instruct/" "${JOB_ROOT}/models/Qwen2.5-VL-3B-Instruct/"
+cp "${PROJECT_DIR}/models/Qwen2.5-VL-3B-Instruct.sha256" "${JOB_ROOT}/models/Qwen2.5-VL-3B-Instruct.sha256"
+if [[ -d "${PROJECT_DIR}/models/GREEN-RadLlama2-7b-832389d5" ]]; then
+  rsync -r --times --whole-file "${PROJECT_DIR}/models/GREEN-RadLlama2-7b-832389d5/" "${JOB_ROOT}/models/GREEN-RadLlama2-7b-832389d5/"
+  cp "${PROJECT_DIR}/models/GREEN-RadLlama2-7b-832389d5.sha256" "${JOB_ROOT}/models/GREEN-RadLlama2-7b-832389d5.sha256"
+fi
+if [[ -d "${PROJECT_DIR}/models/scorers-v1" ]]; then
+  rsync -r --times --whole-file "${PROJECT_DIR}/models/scorers-v1/" "${JOB_ROOT}/models/scorers-v1/"
+  cp "${PROJECT_DIR}/models/scorers-v1.sha256" "${JOB_ROOT}/models/scorers-v1.sha256"
+fi
+export VLSFT_SERVER_ROOT="$JOB_ROOT"
+
+# Ensure archived training/NLL runs from /project are visible in $ACTIVE_ROOT/runs if /scratch was cleaned
+if [[ -d "${ARCHIVE_DIR}/runs" ]]; then
+  for d in "${ARCHIVE_DIR}/runs"/main-*; do
+    [[ -d "$d" ]] || continue
+    bn=$(basename "$d")
+    if [[ ! -e "${ACTIVE_ROOT}/runs/${bn}" ]]; then
+      ln -s "$d" "${ACTIVE_ROOT}/runs/${bn}"
+    fi
+  done
+fi
+
+STAMP_FILE="${SLURM_TMPDIR}/gen_start.stamp"
+touch "$STAMP_FILE"
+
+read -r -a GPU_ARR <<< "$GPUS"
+CMD=(
+  "$PY_TRAIN" -m vlsft.main_gen
+  --stage "$STAGE"
+  --server-root "$JOB_ROOT"
+  --no-push
+  --gpus "${GPU_ARR[@]}"
+)
+if [[ -n "$EXTRA_GEN_ARGS" ]]; then
+  read -r -a EXTRA_ARR <<< "$EXTRA_GEN_ARGS"
+  if [[ ${#EXTRA_ARR[@]} -gt 0 ]]; then
+    CMD+=("${EXTRA_ARR[@]}")
+  fi
+fi
+
+echo "=== Running: ${CMD[*]} ==="
+set +e
+"${CMD[@]}"
+MG_RC=$?
+set -e
+
+echo "=== [05_main_gen_stage] Archiving new runs & analyses to ${ARCHIVE_DIR} ==="
+while IFS= read -r d; do
+  [[ -d "$d" ]] || continue
+  bn=$(basename "$d")
+  drac_archive_folder "$d" "${ARCHIVE_DIR}/runs/${bn}"
+done < <(find "${ACTIVE_ROOT}/runs" -mindepth 1 -maxdepth 1 -type d -newer "$STAMP_FILE" | sort)
+
+while IFS= read -r d; do
+  [[ -d "$d" ]] || continue
+  bn=$(basename "$d")
+  drac_archive_folder "$d" "${ARCHIVE_DIR}/analysis/${bn}"
+done < <(find "${ACTIVE_ROOT}/analysis" -mindepth 1 -maxdepth 1 -type d -newer "$STAMP_FILE" | sort)
+
+T_END=$(date +%s)
+echo "=== [05_main_gen_stage] Finished in $((T_END - T_START))s (rc=${MG_RC}) ==="
+exit "$MG_RC"

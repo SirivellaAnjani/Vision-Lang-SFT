@@ -694,9 +694,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     if a.merger_lr is not None and not a.variant:  # D-055 run: never the headline run's ID
         variant += "-m" + lr_tag(a.merger_lr)
-    root = a.server_root or Path(cfg.get("paths.server_root"))
+    from vlsft import frozen, paths
+
+    root = paths.resolve_server_root(cfg, a.server_root)
     model_dir = root / "models" / M.MODEL_NAME
-    from vlsft import frozen
 
     frozen.verify_model(model_dir, M.sha_file_of(model_dir))
     cases, inputs = M.load_cases(cfg, root, ["R", "V"])

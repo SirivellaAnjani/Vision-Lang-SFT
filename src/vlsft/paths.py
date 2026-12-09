@@ -13,8 +13,10 @@ creates its folders.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 # Relative to the server root. Directories end in "/". "<...>" marks a name pattern.
 SERVER_TREE: tuple[str, ...] = (
@@ -58,6 +60,46 @@ SKELETON_DIRS: tuple[str, ...] = (
 )
 
 LOCAL_ROOT = "/opt/dlproject"  # D-173: the container-local root for everything that locks
+SERVER_ROOT_ENV = "VLSFT_SERVER_ROOT"  # DRAC / cluster override for paths.server_root
+LOCAL_ROOT_ENV = "VLSFT_LOCAL_ROOT"  # DRAC / cluster override for LOCAL_ROOT
+
+
+def resolve_server_root(cfg: Any, cli_root: Path | None = None) -> Path:
+    """Resolve the active server root: explicit CLI flag > ``VLSFT_SERVER_ROOT`` > config key.
+
+    Refuses ``~`` paths (CLAUDE.md rule: ``~`` means ``/root`` in the container and 50 GB
+    ``/home`` on DRAC).
+    """
+    if cli_root is not None:
+        raw = str(cli_root)
+        root = Path(cli_root)
+    else:
+        env_val = os.environ.get(SERVER_ROOT_ENV, "").strip()
+        if env_val:
+            raw = env_val
+            root = Path(env_val)
+        else:
+            raw = str(cfg.get("paths.server_root"))
+            root = Path(raw)
+    if raw.startswith("~"):
+        raise ValueError("never use ~ for the server root (use an explicit path)")
+    return root
+
+
+def resolve_local_root() -> Path:
+    """Resolve node-local scratch root: ``VLSFT_LOCAL_ROOT`` > ``$SLURM_TMPDIR/dlproject`` >
+    ``LOCAL_ROOT`` (``/opt/dlproject``)."""
+    env_val = os.environ.get(LOCAL_ROOT_ENV, "").strip()
+    if env_val:
+        if env_val.startswith("~"):
+            raise ValueError("never use ~ for the local root")
+        return Path(env_val)
+    slurm_tmp = os.environ.get("SLURM_TMPDIR", "").strip()
+    if slurm_tmp:
+        return Path(slurm_tmp) / "dlproject"
+    return Path(LOCAL_ROOT)
+
+
 LOCAL_TREE: tuple[str, ...] = (
     "envs/train/",
     "envs/score/",

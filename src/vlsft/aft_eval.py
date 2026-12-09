@@ -467,11 +467,10 @@ def score_cmd(
     gen_id: str, cache_from: Sequence[str], out_file: Path, gpu: str, root: Path
 ) -> list[str]:
     """One scoring job at stage ablation, phase ablA26."""
-    from vlsft.p2 import UV_SCORE
+    from vlsft.p2 import score_python_prefix
 
     cmd = [
-        *UV_SCORE,
-        "python",
+        *score_python_prefix(),
         str(REPO / "score" / "score.py"),
         "--stage",
         "ablation",
@@ -1055,6 +1054,7 @@ def main(argv: list[str] | None = None) -> int:
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), _exit_on_signal)
 
+    from vlsft import paths
     from vlsft.train import load_cfg
 
     cfgs = {arm: load_cfg(arm, "ablation", False) for arm in ARMS}
@@ -1062,7 +1062,7 @@ def main(argv: list[str] | None = None) -> int:
         check_ablation_keys(cfgs["A1"], GEN_KEYS, "generation")
     if not a.no_score:
         check_ablation_keys(cfgs["A1"], SCORE_KEYS, "scoring")
-    root = a.server_root or Path(cfgs["A1"].get("paths.server_root"))
+    root = paths.resolve_server_root(cfgs["A1"], a.server_root)
 
     busy = running_main_activity(root)
     if busy:

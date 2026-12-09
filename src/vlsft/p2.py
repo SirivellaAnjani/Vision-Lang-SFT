@@ -40,13 +40,16 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from vlsft import frozen, manifest, runs, watchdog
+from vlsft import frozen, manifest, paths, runs, watchdog
 from vlsft.config import Config, load_config
 
 REPO = Path(__file__).resolve().parents[2]
 log = logging.getLogger("p2")
 SCORE_ENV = "/opt/dlproject/envs/score"  # D-173 (code/CLAUDE.md)
 STANZA_DIR = "/opt/dlproject/cache/stanza"  # Stanza's models for T-RE-1's temporal metric
+SCORE_PYTHON_ENV = "VLSFT_SCORE_PYTHON"  # DRAC: direct $SLURM_TMPDIR/envs/score/bin/python
+SCORE_ENV_VAR = "VLSFT_SCORE_ENV"
+STANZA_DIR_ENV = "VLSFT_STANZA_DIR"
 CKPT_RE = re.compile(r"-m(\d+)-\d{8}-\d{6}-")  # monitor generation runs: ...-m<step>-<stamp>-
 
 
@@ -121,12 +124,15 @@ def prepare_scorers(root: Path, log_file: Path, cwd: Path) -> Path:
 
 def score_env(root: Path, gpu: str, scorers: Path) -> dict[str, str]:
     """Environment for every envs/score process: local env, scorer folders, one card."""
+    score_venv = os.environ.get(SCORE_ENV_VAR, "").strip() or SCORE_ENV
+    stanza_dir = os.environ.get(STANZA_DIR_ENV, "").strip() or STANZA_DIR
     return {
         **os.environ,
-        "UV_PROJECT_ENVIRONMENT": SCORE_ENV,
+        "UV_PROJECT_ENVIRONMENT": score_venv,
+        "VLSFT_SERVER_ROOT": str(root),
         "PYTHONDONTWRITEBYTECODE": "1",
         "CUDA_VISIBLE_DEVICES": gpu,
-        "STANZA_RESOURCES_DIR": STANZA_DIR,
+        "STANZA_RESOURCES_DIR": stanza_dir,
         "VLSFT_REQUIRE_SCORERS": "1",
         "VLSFT_GREEN_DIR": str(root / "models" / "GREEN-RadLlama2-7b-832389d5"),
         "VLSFT_SCORERS_DIR": str(scorers),
@@ -140,9 +146,22 @@ def score_env(root: Path, gpu: str, scorers: Path) -> dict[str, str]:
 UV_SCORE = ["uv", "run", "--locked", "--project", str(REPO / "score")]
 
 
+def score_python_prefix() -> list[str]:
+    """Python launcher for scoring subprocesses.
+
+    On DRAC compute nodes (air-gapped), set ``VLSFT_SCORE_PYTHON`` to
+    ``$SLURM_TMPDIR/envs/score/bin/python`` so scoring invokes the ephemeral virtualenv directly
+    without calling ``uv``.
+    """
+    py = os.environ.get(SCORE_PYTHON_ENV, "").strip()
+    if py:
+        return [py]
+    return [*UV_SCORE, "python"]
+
+
 def refcheck_cmd(out_file: Path, gpu: str) -> list[str]:
     """The references-only job (spec §3.8), on the same card as the scoring chain."""
-    cmd = [*UV_SCORE, "python", str(REPO / "score" / "score.py"), "--stage", "pilot", "--pilot"]
+    cmd = [*score_python_prefix(), str(REPO / "score" / "score.py"), "--stage", "pilot", "--pilot"]
     return [*cmd, "--device", f"cuda:{gpu}", "--out-file", str(out_file), "refcheck"]
 
 
@@ -162,7 +181,7 @@ def score_cmd(gen_id: str, cache_from: Sequence[str], out_file: Path, gpu: str) 
 
     ``--device cuda:<gpu>`` because score.py sets ``CUDA_VISIBLE_DEVICES`` from it.
     """
-    cmd = [*UV_SCORE, "python", str(REPO / "score" / "score.py"), "--stage", "pilot", "--pilot"]
+    cmd = [*score_python_prefix(), str(REPO / "score" / "score.py"), "--stage", "pilot", "--pilot"]
     cmd += ["--device", f"cuda:{gpu}", "--out-file", str(out_file), "gen", "--runs", gen_id]
     if cache_from:
         cmd += ["--cache-from", *cache_from]
@@ -418,7 +437,17 @@ def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
         if a.skip_tests:
             rec["shell_tests"] = "skipped (--skip-tests)"
         else:
-            tests = [*UV_SCORE, "pytest", "-p", "no:cacheprovider", "-m", "radeval", "-q", "-rA"]
+            tests = [
+                *score_python_prefix(),
+                "-m",
+                "pytest",
+                "-p",
+                "no:cacheprovider",
+                "-m",
+                "radeval",
+                "-q",
+                "-rA",
+            ]
             rc, secs = run_logged(
                 [*tests, str(REPO / "tests" / "score")], env, folder / "shell_tests.log", work
             )
@@ -431,7 +460,7 @@ def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
             green=env["VLSFT_GREEN_DIR"],
         )
         rc, secs = run_logged(
-            [*UV_SCORE, "python", "-c", check], env, folder / "offline_check.log", work
+            [*score_python_prefix(), "-c", check], env, folder / "offline_check.log", work
         )
         rec["offline_check"] = (
             f"{'passed' if rc == 0 else f'FAILED (exit {rc})'} in {secs:.0f} s "
@@ -518,7 +547,7 @@ def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
                 logging.getLogger().removeHandler(handler)
                 handler.close()
             _restore_signals(old_handlers)  # N2: Ctrl-C works again during the push
-    if not a.no_push:
+    if not a.no_push and not os.environ.get("SLURM_JOB_ID"):
         push = REPO / "scripts" / "push_results.sh"
         refc = [rec["refcheck_run"]] if "refcheck_run" in rec else []
         for rid in [*refc, *rec["score_runs"], aid]:
@@ -529,7 +558,7 @@ def p2_job(cfg: Config, root: Path, a: argparse.Namespace) -> int:
                 push_log.parent.mkdir(parents=True, exist_ok=True)  # N5
                 prc, _s = watchdog.run_watched(
                     ["bash", str(push), rid],
-                    env=dict(os.environ),
+                    env={**os.environ, "DLPROJECT_ROOT": str(root)},
                     log_file=push_log,
                     cwd=REPO,
                     label=f"push {rid}",
@@ -604,7 +633,7 @@ def main(argv: list[str] | None = None) -> int:
         stage="pilot",
         pilot=True,
     )
-    root = a.server_root or Path(cfg.get("paths.server_root"))
+    root = paths.resolve_server_root(cfg, a.server_root)
     return p2_job(cfg, root, a)
 
 

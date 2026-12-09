@@ -39,7 +39,7 @@ from vlsft_score.text import (  # noqa: E402
     too_short_threshold,
 )
 
-from vlsft import frozen, seeds  # noqa: E402
+from vlsft import frozen, paths, seeds  # noqa: E402
 from vlsft.config import Config, load_config  # noqa: E402
 from vlsft.manifest import finalize_manifest  # noqa: E402
 
@@ -596,7 +596,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config(args.base, args.arm, stage=args.stage, pilot=args.pilot)
     job.set_visible_devices(args.device or cfg.get("scoring.device"))  # before torch loads
     _check_implemented(cfg)
-    root = args.root or Path(cfg.get("paths.server_root"))
+    root = paths.resolve_server_root(cfg, args.root)
     run = {
         "gen": run_gen,
         "pairs": run_pairs,

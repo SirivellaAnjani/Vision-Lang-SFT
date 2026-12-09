@@ -501,7 +501,9 @@ def main(argv: list[str] | None = None, tokenizer_factory: Callable[[], Any] | N
         stage="pilot",
         pilot=True,
     )
-    server_root = args.server_root or Path(cfg.get("paths.server_root"))
+    from vlsft import paths
+
+    server_root = paths.resolve_server_root(cfg, args.server_root)
     sys.stdout.write(pilot_banner(cfg))
     run_id, folder = _job(cfg, server_root, args.stage)
     handler = manifest.setup_job_logging(folder)

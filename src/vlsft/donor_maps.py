@@ -112,10 +112,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--server-root", type=Path, default=None)
     a = p.parse_args(argv)
     from vlsft import model as M
+    from vlsft import paths
     from vlsft.train import load_cfg
 
     cfg = load_cfg("A1")
-    root = a.server_root or Path(cfg.get("paths.server_root"))
+    root = paths.resolve_server_root(cfg, a.server_root)
     split_folder = M.frozen_split(cfg, root)
     folder = maps_job(cfg, root, split_folder, cfg.get("frozen.split")["sha256"])
     print(f"donor maps job {folder}", flush=True)

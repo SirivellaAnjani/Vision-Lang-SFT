@@ -26,7 +26,16 @@ from vlsft.placeholders import write_run_placeholders
 from vlsft.runs import TIMESTAMP_ZONE
 from vlsft.seeds import seeds_json
 
-RECORDED_ENV_VARS = ("HF_HUB_OFFLINE", "HF_HOME", "CUDA_VISIBLE_DEVICES", "WANDB_MODE", "TZ")
+RECORDED_ENV_VARS = (
+    "HF_HUB_OFFLINE",
+    "HF_HOME",
+    "CUDA_VISIBLE_DEVICES",
+    "WANDB_MODE",
+    "TZ",
+    "VLSFT_SERVER_ROOT",
+    "SLURM_JOB_ID",
+    "SLURM_CLUSTER_NAME",
+)
 SECRET_ENV_VARS = ("WANDB_API_KEY",)
 REDACTED = "[REDACTED]"
 

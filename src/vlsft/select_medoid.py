@@ -298,7 +298,9 @@ def main(argv: list[str] | None = None) -> int:
         stage="pilot",
         pilot=True,
     )
-    server_root = args.server_root or Path(cfg.get("paths.server_root"))
+    from vlsft import paths
+
+    server_root = paths.resolve_server_root(cfg, args.server_root)
     sys.stdout.write(pilot_banner(cfg))
     run_id = runs.build_run_id(
         phase="pilot", stage="prep", arm=ARM, seed=cfg.get("seeds.split"),

@@ -775,6 +775,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m vlsft.probe", description=__doc__.splitlines()[0])
     p.add_argument("--v-from", required=True, help="finished stage-V job ID or analysis folder")
     p.add_argument("--f6-tag", required=True, help="40-hex hash of the user's F6 tag")
+    p.add_argument("--server-root", type=Path, default=None)
     p.add_argument(
         "--out-file", type=Path, default=None, help="write the analysis folder path here"
     )
@@ -782,11 +783,12 @@ def main(argv: list[str] | None = None) -> int:
     if not F6_RE.match(a.f6_tag):
         raise SystemExit("probe requires --f6-tag <40-hex hash of the F6 tag>")
     _install_stop_handlers()
+    from vlsft import paths
     from vlsft.train import load_cfg, require_one_gpu
 
     require_one_gpu()
     cfg = load_cfg("A1", "main", False)
-    root = Path(cfg.get("paths.server_root"))
+    root = paths.resolve_server_root(cfg, a.server_root)
     folder = probe_job(cfg, root, v_from=a.v_from, f6_tag=a.f6_tag)
     if a.out_file:
         a.out_file.write_text(str(folder) + "\n", encoding="utf-8")
