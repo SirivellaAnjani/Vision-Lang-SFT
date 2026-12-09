@@ -50,6 +50,7 @@ drac_export_offline_caches() {
   export PIP_CACHE_DIR="$tmp/pip_cache"
   export PIP_CONFIG_FILE=/dev/null
   export PIP_NO_USER=1
+  unset PIP_FIND_LINKS PIP_NO_INDEX PIP_EXTRA_INDEX_URL
   export UV_CACHE_DIR="$tmp/uv_cache"
   export UV_OFFLINE=1
   export UV_PYTHON_DOWNLOADS=never
@@ -73,12 +74,14 @@ drac_export_offline_caches() {
   export VLSFT_SERVER_ROOT="$ACTIVE_ROOT"
   # Load vlsft directly from the git clone so REPO = Path(__file__).parents[2] resolves cleanly
   # while keeping /project/.../code-drac 100% read-only.
-  export PYTHONPATH="${CODE_DIR}/src${PYTHONPATH:+:${PYTHONPATH}}"
+  # Deliberately REPLACE (do NOT append) PYTHONPATH so Alliance StdEnv/2023 CVMFS site-packages
+  # (which ship _manylinux.py=False and Gentoo-linked packages) can never leak into our venv!
+  export PYTHONPATH="${CODE_DIR}/src"
 
   mkdir -p "$HF_HOME" "$HF_HUB_CACHE" "$HF_DATASETS_CACHE" "$HF_MODULES_CACHE" \
     "$TORCH_EXTENSIONS_DIR" "$TRITON_CACHE_DIR" "$TORCHINDUCTOR_CACHE_DIR" \
-    "$CUDA_CACHE_PATH" "$PIP_CACHE_DIR" "$MPLCONFIGDIR" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" \
-    "$WANDB_CACHE_DIR" "$WANDB_CONFIG_DIR" "$WANDB_DATA_DIR" \
+    "$CUDA_CACHE_PATH" "$PIP_CACHE_DIR" "$UV_CACHE_DIR" "$MPLCONFIGDIR" "$XDG_CACHE_HOME" \
+    "$XDG_DATA_HOME" "$WANDB_CACHE_DIR" "$WANDB_CONFIG_DIR" "$WANDB_DATA_DIR" \
     "$VLSFT_LOCAL_ROOT" "$VLSFT_LOCAL_MODELS" "$VLSFT_STANZA_DIR"
 }
 

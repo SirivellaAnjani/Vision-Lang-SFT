@@ -140,12 +140,28 @@ if [[ ! -f "${PROJECT_DIR}/models/nltk-punkt_tab-4f15a3d8.sha256" ]]; then
 fi
 
 # 5. Offline Python 3.11 Linux x86_64 wheelhouses (train + score)
-# Uses a temporary seed venv built from standalone Python 3.11 (NO Alliance _manylinux.py,
-# NO Alliance pip.conf) so EVERY exact uv.lock manylinux/cu126 wheel downloads cleanly.
+# IMPORTANT: Alliance's StdEnv/2023 injects CVMFS site-packages (containing _manylinux.py=False)
+# into PYTHONPATH and sets PIP_* vars. Unset them so standalone Python 3.11 sees full manylinux
+# tags and downloads our exact uv.lock PyPI/cu126 binary wheels (zero CVMFS interference).
 echo "=== [5/6] Downloading offline wheelhouses (train + score) ==="
+unset PYTHONPATH PIP_FIND_LINKS PIP_NO_INDEX PIP_EXTRA_INDEX_URL
 DL_VENV="${TMPDIR}/dl_pip_venv"
 rm -rf "$DL_VENV"
 "$UV_BIN" venv --no-project --seed --managed-python --python 3.11 "$DL_VENV"
+"${DL_VENV}/bin/python" -c "
+import sys, pip._vendor.packaging.tags as t
+tags = [str(x) for x in t.sys_tags() if 'manylinux' in str(x)]
+if not tags:
+    try:
+        import _manylinux
+        print('BLOCKER _manylinux:', getattr(_manylinux, '__file__', _manylinux), file=sys.stderr)
+    except Exception:
+        pass
+    print('sys.path:', sys.path, file=sys.stderr)
+    print('top tags:', [str(x) for x in list(t.sys_tags())[:5]], file=sys.stderr)
+    raise SystemExit('manylinux tags still blocked!')
+print('manylinux tags OK:', tags[:3])
+"
 
 PIP_CONFIG_FILE=/dev/null PIP_NO_USER=1 "${DL_VENV}/bin/pip" download --cache-dir "$PIP_CACHE_DIR" \
   --no-deps --only-binary=:all: \
