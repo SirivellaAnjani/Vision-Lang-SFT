@@ -70,13 +70,13 @@ if [[ -L "${ACTIVE_ROOT}/data/processed" ]]; then
 fi
 mkdir -p "${ACTIVE_ROOT}/data/processed"
 if [[ -d "${PROJECT_DIR}/data/processed" ]]; then
-  rsync -r --times --whole-file "${PROJECT_DIR}/data/processed/" "${ACTIVE_ROOT}/data/processed/"
+  rsync -rl --times --whole-file "${PROJECT_DIR}/data/processed/" "${ACTIVE_ROOT}/data/processed/"
 fi
 
 "$PY" "${CODE_DIR}/scripts/drac_bootstrap_frozen.py" --server-root "$ACTIVE_ROOT"
 
 echo "=== Archiving verified frozen inputs to ${PROJECT_DIR}/data/processed/ ==="
-rsync -rv --times --no-g --no-p --whole-file \
+rsync -rlv --times --no-g --no-p --whole-file \
   "${ACTIVE_ROOT}/data/processed/" "${PROJECT_DIR}/data/processed/"
 
 echo "=== [02_cpu_verify_and_p0] ALL GREEN ==="

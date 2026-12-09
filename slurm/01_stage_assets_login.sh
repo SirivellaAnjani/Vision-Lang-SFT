@@ -206,7 +206,13 @@ if [[ "$STAGE_SCORERS" == "1" ]]; then
       "${VENV_TMP}/bin/python" "${CODE_DIR}/score/warmup.py" \
       --repo "$CODE_DIR" --staging "$STAGE_DIR" --allow-non-opt --only-steps "$grp"
   done
-  rsync -rv --times --no-g --no-p --whole-file "${STAGE_DIR}/" "${PROJECT_DIR}/models/scorers-v1/"
+  # -l (--links) is REQUIRED so HuggingFace Hub snapshots/<sha>/* -> ../../blobs/* symlinks
+  # are preserved (rsync -r without -l silently drops symlinks, causing LocalEntryNotFoundError!).
+  rsync -rlv --times --no-g --no-p --whole-file "${STAGE_DIR}/" "${PROJECT_DIR}/models/scorers-v1/"
+  if ! find "${PROJECT_DIR}/models/scorers-v1/hf" -path '*/snapshots/*' \( -type l -o -type f \) | grep -q .; then
+    echo "[01_stage_assets_login] ERROR: scorers-v1/hf snapshots/ has no files or symlinks!" >&2
+    exit 3
+  fi
   PYTHONPATH="${CODE_DIR}/src" "${VENV_TMP}/bin/python" -c "
 from pathlib import Path
 from vlsft import frozen

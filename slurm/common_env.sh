@@ -190,13 +190,13 @@ drac_prepare_active_root() {
     fi
   done
   if [[ -d "${PROJECT_DIR}/cache/stanza" && -d "$VLSFT_STANZA_DIR" ]]; then
-    rsync -r --times --whole-file "${PROJECT_DIR}/cache/stanza/" "${VLSFT_STANZA_DIR}/"
+    rsync -rl --times --whole-file "${PROJECT_DIR}/cache/stanza/" "${VLSFT_STANZA_DIR}/"
   fi
 }
 
 # Archive one finished job folder (runs/<id> or analysis/<id>) from $SCRATCH to durable /project.
 # Follows DRAC-BUGS-AND-GOTCHAS.md #6:
-#   - Uses --no-g --no-p --whole-file (never -a/-g/-p/-z) to avoid /project group quota errors.
+#   - Uses -rlv --times --no-g --no-p --whole-file (preserves symlinks, never -a/-g/-p/-z).
 #   - Copies payload first and STATUS last so an interrupted copy never looks complete.
 #   - Excludes ARCHIVE_SHA256SUMS* when writing integrity hashes.
 drac_archive_folder() {
@@ -207,7 +207,7 @@ drac_archive_folder() {
     return 1
   fi
   mkdir -p "$dst"
-  rsync -rv --times --no-g --no-p --whole-file --exclude='STATUS' "${src}/" "${dst}/"
+  rsync -rlv --times --no-g --no-p --whole-file --exclude='STATUS' "${src}/" "${dst}/"
   if [[ -f "${src}/STATUS" ]]; then
     rsync -v --times --no-g --no-p --whole-file "${src}/STATUS" "${dst}/STATUS"
   fi

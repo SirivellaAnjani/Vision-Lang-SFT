@@ -59,20 +59,20 @@ mkdir -p "${JOB_ROOT}/data" "${JOB_ROOT}/models"
 ln -s "${ACTIVE_ROOT}/runs" "${JOB_ROOT}/runs"
 ln -s "${ACTIVE_ROOT}/analysis" "${JOB_ROOT}/analysis"
 ln -s "${ACTIVE_ROOT}/scratch" "${JOB_ROOT}/scratch"
-rsync -r --times --whole-file "${PROJECT_DIR}/data/open-i-790f3151/" "${JOB_ROOT}/data/open-i-790f3151/"
-rsync -r --times --whole-file "${PROJECT_DIR}/data/processed/" "${JOB_ROOT}/data/processed/"
-rsync -r --times --whole-file "${PROJECT_DIR}/models/Qwen2.5-VL-3B-Instruct/" "${JOB_ROOT}/models/Qwen2.5-VL-3B-Instruct/"
+rsync -rl --times --whole-file "${PROJECT_DIR}/data/open-i-790f3151/" "${JOB_ROOT}/data/open-i-790f3151/"
+rsync -rl --times --whole-file "${PROJECT_DIR}/data/processed/" "${JOB_ROOT}/data/processed/"
+rsync -rl --times --whole-file "${PROJECT_DIR}/models/Qwen2.5-VL-3B-Instruct/" "${JOB_ROOT}/models/Qwen2.5-VL-3B-Instruct/"
 cp "${PROJECT_DIR}/models/Qwen2.5-VL-3B-Instruct.sha256" "${JOB_ROOT}/models/Qwen2.5-VL-3B-Instruct.sha256"
 if [[ -d "${PROJECT_DIR}/models/GREEN-RadLlama2-7b-832389d5" ]]; then
-  rsync -r --times --whole-file "${PROJECT_DIR}/models/GREEN-RadLlama2-7b-832389d5/" "${JOB_ROOT}/models/GREEN-RadLlama2-7b-832389d5/"
+  rsync -rl --times --whole-file "${PROJECT_DIR}/models/GREEN-RadLlama2-7b-832389d5/" "${JOB_ROOT}/models/GREEN-RadLlama2-7b-832389d5/"
   cp "${PROJECT_DIR}/models/GREEN-RadLlama2-7b-832389d5.sha256" "${JOB_ROOT}/models/GREEN-RadLlama2-7b-832389d5.sha256"
 fi
 if [[ -d "${PROJECT_DIR}/models/scorers-v1" ]]; then
-  rsync -r --times --whole-file "${PROJECT_DIR}/models/scorers-v1/" "${JOB_ROOT}/models/scorers-v1/"
+  rsync -rl --times --whole-file "${PROJECT_DIR}/models/scorers-v1/" "${JOB_ROOT}/models/scorers-v1/"
   cp "${PROJECT_DIR}/models/scorers-v1.sha256" "${JOB_ROOT}/models/scorers-v1.sha256"
 fi
 if [[ -d "${PROJECT_DIR}/models/nltk-punkt_tab-4f15a3d8" ]]; then
-  rsync -r --times --whole-file "${PROJECT_DIR}/models/nltk-punkt_tab-4f15a3d8/" "${JOB_ROOT}/models/nltk-punkt_tab-4f15a3d8/"
+  rsync -rl --times --whole-file "${PROJECT_DIR}/models/nltk-punkt_tab-4f15a3d8/" "${JOB_ROOT}/models/nltk-punkt_tab-4f15a3d8/"
   cp "${PROJECT_DIR}/models/nltk-punkt_tab-4f15a3d8.sha256" "${JOB_ROOT}/models/nltk-punkt_tab-4f15a3d8.sha256"
 fi
 export VLSFT_SERVER_ROOT="$JOB_ROOT"
@@ -80,13 +80,23 @@ export VLSFT_SERVER_ROOT="$JOB_ROOT"
 # frozen.local_model_copy() so score.py doesn't make a redundant second 5.5 GB copy on $SLURM_TMPDIR.
 export VLSFT_LOCAL_MODELS=off
 
-# Ensure archived training/NLL runs from /project are visible in $ACTIVE_ROOT/runs if /scratch was cleaned
+# Ensure archived training/NLL/gen runs & analyses from /project are visible in $ACTIVE_ROOT
+# even if /scratch was cleaned (required for --score-from / --fill-from / Stage T --v-from).
 if [[ -d "${ARCHIVE_DIR}/runs" ]]; then
   for d in "${ARCHIVE_DIR}/runs"/main-*; do
     [[ -d "$d" ]] || continue
     bn=$(basename "$d")
     if [[ ! -e "${ACTIVE_ROOT}/runs/${bn}" ]]; then
       ln -s "$d" "${ACTIVE_ROOT}/runs/${bn}"
+    fi
+  done
+fi
+if [[ -d "${ARCHIVE_DIR}/analysis" ]]; then
+  for d in "${ARCHIVE_DIR}/analysis"/main-*; do
+    [[ -d "$d" ]] || continue
+    bn=$(basename "$d")
+    if [[ ! -e "${ACTIVE_ROOT}/analysis/${bn}" ]]; then
+      ln -s "$d" "${ACTIVE_ROOT}/analysis/${bn}"
     fi
   done
 fi

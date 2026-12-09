@@ -216,7 +216,8 @@ def verify_runs(
         if listed_ckpts != sorted(EXPECTED_CKPTS):
             errors.append(f"[{key}] checkpoint list mismatch: {listed_ckpts}")
         if require_ckpts_on_disk:
-            missing_disk = [c for c in EXPECTED_CKPTS if not (tr_dir / c).is_dir()]
+            ckpt_root = tr_dir / "checkpoints"
+            missing_disk = [c for c in EXPECTED_CKPTS if not (ckpt_root / c).is_dir()]
             if missing_disk:
                 errors.append(f"[{key}] checkpoints missing on disk: {missing_disk}")
 
