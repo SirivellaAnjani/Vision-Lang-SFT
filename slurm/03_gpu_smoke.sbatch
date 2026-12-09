@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=vlsft_gpu_smoke
-#SBATCH --account=def-glaucia
+#SBATCH --account=def-glaucia_gpu
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --gpus-per-node=nvidia_h100_80gb_hbm3_3g.40gb:1

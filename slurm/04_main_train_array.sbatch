@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=vlsft_main_train
-#SBATCH --account=def-glaucia
+#SBATCH --account=def-glaucia_gpu
 #SBATCH --array=0-10
 #SBATCH --nodes=1
 #SBATCH --ntasks=1

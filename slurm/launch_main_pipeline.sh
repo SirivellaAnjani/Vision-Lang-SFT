@@ -17,7 +17,8 @@
 #     bash code-drac/slurm/launch_main_pipeline.sh
 #
 # Optional env overrides:
-#   ACCOUNT=def-glaucia        # Slurm account (check Stage 1.1 discovery output!)
+#   GPU_ACCOUNT=def-glaucia_gpu # Slurm GPU account (confirmed on Fir)
+#   CPU_ACCOUNT=def-glaucia_cpu # Slurm CPU account (confirmed on Fir)
 #   ARRAY_SPEC=0-10            # Subset of array tasks (e.g. "0-4,10" or "3")
 #   CHAIN_STAGE_V=1            # Set 0 to skip auto-chaining Stage V
 #   SUBMIT_DONOR_MAPS=1        # Set 0 to skip CPU donor_maps job
@@ -30,7 +31,8 @@ set -euo pipefail
 PROJECT_DIR="${PROJECT_DIR:-/project/def-glaucia/${USER}/dlproject}"
 CODE_DIR="${CODE_DIR:-${PROJECT_DIR}/code-drac}"
 ACTIVE_ROOT="${ACTIVE_ROOT:-${SCRATCH}/dlproject}"
-ACCOUNT="${ACCOUNT:-def-glaucia}"
+GPU_ACCOUNT="${GPU_ACCOUNT:-def-glaucia_gpu}"
+CPU_ACCOUNT="${CPU_ACCOUNT:-def-glaucia_cpu}"
 ARRAY_SPEC="${ARRAY_SPEC:-0-10}"
 CHAIN_STAGE_V="${CHAIN_STAGE_V:-1}"
 SUBMIT_DONOR_MAPS="${SUBMIT_DONOR_MAPS:-1}"
@@ -105,7 +107,7 @@ submit_job() {
 
 echo "=== [1/3] Submitting 11-task parallel training + F5 NLL array (${ARRAY_SPEC}) ==="
 ARR_ID=$(submit_job \
-  --account="$ACCOUNT" \
+  --account="$GPU_ACCOUNT" \
   --array="$ARRAY_SPEC" \
   "${MAIL_ARGS[@]}" \
   --export="$EXPORT_COMMON" \
@@ -116,7 +118,7 @@ DONOR_ID=""
 if [[ "$SUBMIT_DONOR_MAPS" == "1" ]]; then
   echo "=== [2/3] Submitting parallel CPU donor_maps (needed for Stage T) ==="
   DONOR_ID=$(submit_job \
-    --account="$ACCOUNT" \
+    --account="$CPU_ACCOUNT" \
     "${MAIL_ARGS[@]}" \
     --export="$EXPORT_COMMON" \
     "${CODE_DIR}/slurm/05b_donor_maps_cpu.sbatch")
@@ -127,7 +129,7 @@ STAGE_V_ID=""
 if [[ "$CHAIN_STAGE_V" == "1" ]]; then
   echo "=== [3/3] Auto-chaining Stage V (gen + parallel-card score + D-231) afterok:${ARR_ID} ==="
   STAGE_V_ID=$(submit_job \
-    --account="$ACCOUNT" \
+    --account="$GPU_ACCOUNT" \
     --dependency="afterok:${ARR_ID}" \
     --kill-on-invalid-dep=yes \
     "${MAIL_ARGS[@]}" \

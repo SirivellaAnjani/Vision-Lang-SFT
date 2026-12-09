@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=vlsft_main_4gpu
-#SBATCH --account=def-glaucia
+#SBATCH --account=def-glaucia_gpu
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --gpus-per-node=h100:4

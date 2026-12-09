@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=vlsft_cpu_p0
-#SBATCH --account=def-glaucia
+#SBATCH --account=def-glaucia_cpu
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4

@@ -15,7 +15,7 @@
   echo "=== GPU PARTITIONS & GRES (sinfo) ==="
   sinfo -o "%P %a %l %D %G %m %c" | grep -iE "PARTITION|h100|gpu|3g\.40gb" || true
   echo "=== FAIR-SHARE (sshare) ==="
-  sshare -u "$USER" || true
+  sshare -a -A def-glaucia_cpu,def-glaucia_gpu 2>/dev/null | grep -iE "Account|def-glaucia" || true
   echo "=== STORAGE QUOTAS (diskusage_report) ==="
   diskusage_report || true
   echo "=== DIRECTORY CHECK ==="
