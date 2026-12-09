@@ -118,19 +118,30 @@ if [[ ! -f "${PROJECT_DIR}/models/nltk-punkt_tab-4f15a3d8.sha256" ]]; then
 fi
 
 # 5. Offline Python 3.11 Linux x86_64 wheelhouses (train + score)
+# IMPORTANT: PIP_CONFIG_FILE=/dev/null disables Alliance's cluster pip.conf (which sets
+# PIP_FIND_LINKS to CVMFS +computecanada wheels) so ONLY exact PyPI/cu126 wheels matching
+# our uv.lock enter the wheelhouses — zero CVMFS ABI mixing.
 echo "=== [5/6] Downloading offline wheelhouses (train + score) ==="
-pip download --no-deps --only-binary=:all: \
-  --python-version 3.11 --platform manylinux_2_31_x86_64 --platform manylinux2014_x86_64 --platform linux_x86_64 \
+PIP_CONFIG_FILE=/dev/null PIP_NO_USER=1 pip download --cache-dir "$PIP_CACHE_DIR" \
+  --no-deps --only-binary=:all: \
   --dest "${PROJECT_DIR}/wheelhouse_train" \
   -r "${CODE_DIR}/drac_envs/requirements-train-download.txt"
 
 # For score: 4 packages are sdist/git (medspacy, medspacy-quickumls, rouge-score, radeval).
 # `pip wheel --no-deps` downloads prebuilt wheels as-is and builds .whl for sdist/git packages
 # once on the login node so compute nodes run 100% --only-binary=:all: offline.
-pip wheel --no-deps --wheel-dir "${PROJECT_DIR}/wheelhouse_score" \
+PIP_CONFIG_FILE=/dev/null PIP_NO_USER=1 pip wheel --cache-dir "$PIP_CACHE_DIR" \
+  --no-deps --wheel-dir "${PROJECT_DIR}/wheelhouse_score" \
   -r "${CODE_DIR}/drac_envs/requirements-score-download.txt"
-pip wheel --no-deps --wheel-dir "${PROJECT_DIR}/wheelhouse_score" \
+PIP_CONFIG_FILE=/dev/null PIP_NO_USER=1 pip wheel --cache-dir "$PIP_CACHE_DIR" \
+  --no-deps --wheel-dir "${PROJECT_DIR}/wheelhouse_score" \
   -r "${CODE_DIR}/drac_envs/requirements-score-git.txt"
+
+# Verify zero Alliance +computecanada wheels entered either wheelhouse
+if find "${PROJECT_DIR}/wheelhouse_train" "${PROJECT_DIR}/wheelhouse_score" -iname '*computecanada*' | grep -q .; then
+  echo "[01_stage_assets_login] ERROR: +computecanada wheel found in wheelhouse!" >&2
+  exit 3
+fi
 
 # 6. Optional: RadEval scorers-v1 warmup (run with STAGE_SCORERS=1 after wheelhouse_score is ready)
 if [[ "$STAGE_SCORERS" == "1" ]]; then
@@ -139,7 +150,8 @@ if [[ "$STAGE_SCORERS" == "1" ]]; then
   STAGE_DIR="${TMPDIR}/scorers-v1"
   mkdir -p "$STAGE_DIR"/{hf,radgraph,nltk}
   virtualenv --no-download "$VENV_TMP"
-  "${VENV_TMP}/bin/pip" install -q --no-index --no-deps --only-binary=:all: \
+  PIP_CONFIG_FILE=/dev/null PIP_NO_USER=1 "${VENV_TMP}/bin/pip" install -q --no-cache-dir \
+    --no-index --no-deps --only-binary=:all: \
     --find-links="${PROJECT_DIR}/wheelhouse_score" \
     -r "${CODE_DIR}/drac_envs/requirements-score-offline.txt"
   # Run step groups separately to stay well within Fir's ~4 GB login-node RAM cap.

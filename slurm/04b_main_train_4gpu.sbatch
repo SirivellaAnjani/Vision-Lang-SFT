@@ -8,6 +8,7 @@
 #SBATCH --mem=0
 #SBATCH --time=06:00:00
 #SBATCH --signal=B:USR1@900
+#SBATCH --mail-type=BEGIN,END,FAIL,TIME_LIMIT_90
 #SBATCH --output=/project/def-glaucia/%u/dlproject/logs/%x_%j.out
 #SBATCH --error=/project/def-glaucia/%u/dlproject/logs/%x_%j.err
 
@@ -24,12 +25,12 @@ source "${CODE_DIR}/slurm/common_env.sh"
 T_START=$(date +%s)
 drac_load_modules
 drac_export_offline_caches
+drac_check_gpu_health
 drac_prepare_active_root
 drac_build_venv train "${SLURM_TMPDIR}/envs/train"
 
 PY="${SLURM_TMPDIR}/envs/train/bin/python"
-export VLSFT_CODE_PIN
-VLSFT_CODE_PIN=$(git -C "$CODE_DIR" rev-parse HEAD)
+drac_pin_code
 
 JOB_ROOT="${SLURM_TMPDIR}/job_root"
 mkdir -p "${JOB_ROOT}/data" "${JOB_ROOT}/models"

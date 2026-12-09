@@ -46,6 +46,8 @@ drac_export_offline_caches() {
   export TORCHINDUCTOR_CACHE_DIR="$tmp/torchinductor_cache"
   export CUDA_CACHE_PATH="$tmp/nv_cache"
   export PIP_CACHE_DIR="$tmp/pip_cache"
+  export PIP_CONFIG_FILE=/dev/null
+  export PIP_NO_USER=1
   export MPLCONFIGDIR="$tmp/mpl_config"
   export XDG_CACHE_HOME="$tmp/xdg_cache"
   export XDG_DATA_HOME="$tmp/xdg_data"
@@ -72,6 +74,40 @@ drac_export_offline_caches() {
     "$CUDA_CACHE_PATH" "$PIP_CACHE_DIR" "$MPLCONFIGDIR" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" \
     "$WANDB_CACHE_DIR" "$WANDB_CONFIG_DIR" "$WANDB_DATA_DIR" \
     "$VLSFT_LOCAL_ROOT" "$VLSFT_LOCAL_MODELS" "$VLSFT_STANZA_DIR"
+}
+
+# Pin VLSFT_CODE_PIN to a single commit across all tasks in a pipeline.
+# If VLSFT_CODE_PIN is already set (e.g. exported at sbatch submission time by launch_main_pipeline.sh),
+# verify CODE_DIR is still at that exact commit so mid-queue edits can never contaminate a run.
+drac_pin_code() {
+  local head_sha
+  head_sha=$(git -C "$CODE_DIR" rev-parse HEAD)
+  if [[ -n "${VLSFT_CODE_PIN:-}" && "${VLSFT_CODE_PIN}" != "${head_sha}" ]]; then
+    echo "[common_env] ERROR: code drift! expected VLSFT_CODE_PIN=${VLSFT_CODE_PIN} but ${CODE_DIR} HEAD=${head_sha}" >&2
+    return 2
+  fi
+  export VLSFT_CODE_PIN="$head_sha"
+  echo "[common_env] pinned VLSFT_CODE_PIN=${VLSFT_CODE_PIN}"
+}
+
+# Hardware & node-health prologue for GPU jobs (DRAC audit Track 4 #5).
+# Logs GPU SKU/driver/clocks/temp/ECC, NVMe + /dev/shm headroom, and open-file limit.
+# Fails fast before training if any GPU reports uncorrected volatile ECC errors.
+drac_check_gpu_health() {
+  echo "=== [common_env] Node & GPU Health Prologue ($(hostname)) ==="
+  df -h "$SLURM_TMPDIR" /dev/shm || true
+  echo "ulimit -n: $(ulimit -n)"
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    nvidia-smi --query-gpu=index,name,driver_version,memory.total,temperature.gpu,clocks.sm,ecc.errors.uncorrected.volatile.total \
+      --format=csv
+    local bad_ecc
+    bad_ecc=$(nvidia-smi --query-gpu=ecc.errors.uncorrected.volatile.total --format=csv,noheader,nounits 2>/dev/null \
+      | awk '$1 ~ /^[0-9]+$/ && $1 > 0 {print $1}')
+    if [[ -n "$bad_ecc" ]]; then
+      echo "[common_env] ERROR: GPU reported uncorrected volatile ECC errors (${bad_ecc}) on $(hostname)! Aborting." >&2
+      return 3
+    fi
+  fi
 }
 
 # Build an ephemeral virtualenv on node-local NVMe ($SLURM_TMPDIR/envs/<kind>).
@@ -101,12 +137,22 @@ drac_build_venv() {
   local t0 t1
   t0=$(date +%s)
   virtualenv --no-download "$target" >/dev/null
-  # Install every locked package from the pre-built offline wheelhouse (zero internet, zero
-  # build isolation, exact uv.lock graph including D-249 spacy>=3.8 override for score).
-  "${target}/bin/pip" install -q --no-index --no-deps --only-binary=:all: \
+  # PIP_CONFIG_FILE=/dev/null disables Alliance's global pip.conf (which sets PIP_FIND_LINKS to
+  # CVMFS +computecanada wheels). Without it, --find-links appends rather than replaces and could
+  # silently mix Alliance CVMFS ABI builds into our self-contained uv.lock wheelhouse!
+  PIP_CONFIG_FILE=/dev/null PIP_NO_USER=1 \
+    "${target}/bin/pip" install -q --no-cache-dir --no-index --no-deps --only-binary=:all: \
     --find-links="$whl_dir" -r "$req_file"
+  # Fail closed if any Alliance +computecanada wheel leaked into the venv.
+  local leaked
+  leaked=$("${target}/bin/pip" list --format=freeze | grep -i 'computecanada' || true)
+  if [[ -n "$leaked" ]]; then
+    echo "[common_env] ERROR: Alliance +computecanada wheel leaked into ${kind} venv:" >&2
+    echo "$leaked" >&2
+    return 3
+  fi
   t1=$(date +%s)
-  echo "[common_env] built ephemeral ${kind} venv at ${target} in $((t1 - t0))s"
+  echo "[common_env] built ephemeral ${kind} venv at ${target} in $((t1 - t0))s (0 +computecanada wheels)"
 }
 
 # Ensure $ACTIVE_ROOT on $SCRATCH has skeleton dirs and links to immutable /project assets.

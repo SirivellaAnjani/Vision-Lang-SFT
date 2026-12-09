@@ -8,6 +8,7 @@
 #SBATCH --mem=160G
 #SBATCH --time=08:00:00
 #SBATCH --signal=B:USR1@900
+#SBATCH --mail-type=BEGIN,END,FAIL,TIME_LIMIT_90
 #SBATCH --output=/project/def-glaucia/%u/dlproject/logs/%x_%j.out
 #SBATCH --error=/project/def-glaucia/%u/dlproject/logs/%x_%j.err
 
@@ -40,6 +41,7 @@ echo "=== [05_main_gen_stage] STAGE=${STAGE} | GPUS=${GPUS} | Job ${SLURM_JOB_ID
 
 drac_load_modules
 drac_export_offline_caches
+drac_check_gpu_health
 drac_prepare_active_root
 
 # Build BOTH ephemeral venvs on node-local NVMe ($SLURM_TMPDIR)
@@ -49,8 +51,7 @@ drac_build_venv score "${SLURM_TMPDIR}/envs/score"
 PY_TRAIN="${SLURM_TMPDIR}/envs/train/bin/python"
 export VLSFT_SCORE_PYTHON="${SLURM_TMPDIR}/envs/score/bin/python"
 export VLSFT_SCORE_ENV="${SLURM_TMPDIR}/envs/score"
-export VLSFT_CODE_PIN
-VLSFT_CODE_PIN=$(git -C "$CODE_DIR" rev-parse HEAD)
+drac_pin_code
 
 # Stage read-only models + datasets onto local NVMe ($SLURM_TMPDIR)
 JOB_ROOT="${SLURM_TMPDIR}/job_root"
@@ -101,24 +102,46 @@ if [[ -n "$EXTRA_GEN_ARGS" ]]; then
   fi
 fi
 
+archive_new_outputs() {
+  local mode="$1"
+  echo "=== [05_main_gen_stage] Archiving (${mode}) new runs & analyses to ${ARCHIVE_DIR} ==="
+  while IFS= read -r d; do
+    [[ -d "$d" ]] || continue
+    bn=$(basename "$d")
+    drac_archive_folder "$d" "${ARCHIVE_DIR}/runs/${bn}"
+  done < <(find "${ACTIVE_ROOT}/runs" -mindepth 1 -maxdepth 1 -type d -newer "$STAMP_FILE" | sort)
+
+  while IFS= read -r d; do
+    [[ -d "$d" ]] || continue
+    bn=$(basename "$d")
+    drac_archive_folder "$d" "${ARCHIVE_DIR}/analysis/${bn}"
+  done < <(find "${ACTIVE_ROOT}/analysis" -mindepth 1 -maxdepth 1 -type d -newer "$STAMP_FILE" | sort)
+}
+
+SIGUSR1_FIRED=0
+EMERGENCY_ARCHIVED=0
+trap 'SIGUSR1_FIRED=1; echo "=== [05_main_gen_stage] SIGUSR1 received at $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="' USR1
+
 echo "=== Running: ${CMD[*]} ==="
 set +e
-"${CMD[@]}"
-MG_RC=$?
+"${CMD[@]}" &
+CMD_PID=$!
+MG_RC=0
+while true; do
+  wait "$CMD_PID"
+  WAIT_RC=$?
+  if ! kill -0 "$CMD_PID" 2>/dev/null; then
+    MG_RC=$WAIT_RC
+    break
+  fi
+  if (( SIGUSR1_FIRED == 1 && EMERGENCY_ARCHIVED == 0 )); then
+    archive_new_outputs "sigusr1-snapshot" || true
+    EMERGENCY_ARCHIVED=1
+  fi
+done
 set -e
 
-echo "=== [05_main_gen_stage] Archiving new runs & analyses to ${ARCHIVE_DIR} ==="
-while IFS= read -r d; do
-  [[ -d "$d" ]] || continue
-  bn=$(basename "$d")
-  drac_archive_folder "$d" "${ARCHIVE_DIR}/runs/${bn}"
-done < <(find "${ACTIVE_ROOT}/runs" -mindepth 1 -maxdepth 1 -type d -newer "$STAMP_FILE" | sort)
-
-while IFS= read -r d; do
-  [[ -d "$d" ]] || continue
-  bn=$(basename "$d")
-  drac_archive_folder "$d" "${ARCHIVE_DIR}/analysis/${bn}"
-done < <(find "${ACTIVE_ROOT}/analysis" -mindepth 1 -maxdepth 1 -type d -newer "$STAMP_FILE" | sort)
+archive_new_outputs "final"
 
 T_END=$(date +%s)
 echo "=== [05_main_gen_stage] Finished in $((T_END - T_START))s (rc=${MG_RC}) ==="

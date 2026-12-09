@@ -96,21 +96,37 @@ Isolated DRAC/Fir copy of the main-run codebase (`code-drac/`, branch `drac-main
 
 ---
 
-## Main Run — Training + F5 NLL (11 Items)
+## Main Run — Automated Parallel Launch (Training + F5 NLL + Chained Stage V)
 
-**Primary (recommended): 11 independent `1× H100` array jobs (`≤3h` each, fast backfill):**
+**Recommended: One-command automated pipeline (`launch_main_pipeline.sh`):**
+- Pins `VLSFT_CODE_PIN` once at submission time (refuses dirty tree).
+- Launches all **11 main training + F5 NLL tasks in parallel** on identical `h100:1` (`--time=02:55:00`, fastest `b1 <=3h` backfill; hardware-symmetric across A1 & Bt).
+- Runs `05b_donor_maps_cpu.sbatch` in parallel on CPU.
+- Auto-chains Stage V (`05_main_gen_stage.sbatch`, `STAGE=V`) via `--dependency=afterok:<ARR_ID> --kill-on-invalid-dep=yes` if `scorers-v1` is staged.
+- Saves all Job IDs atomically to `${PROJECT_DIR}/logs/latest_main_jobs.sh`.
+
 ```bash
 (
   set -euo pipefail
   export PROJECT_DIR="/project/def-glaucia/${USER}/dlproject"
-  JID=$(sbatch --parsable "${PROJECT_DIR}/code-drac/slurm/04_main_train_array.sbatch")
-  echo "MAIN_TRAIN_ARRAY=${JID%%;*}"
+  # Optional: export MAIL_USER=you@university.edu
+  bash "${PROJECT_DIR}/code-drac/slurm/launch_main_pipeline.sh"
 )
 ```
-- Monitor: `squeue -u "$USER"` and `sacct -j <JOB_ID> --format=JobID,JobName,State,ExitCode,Elapsed,MaxRSS,AllocTRES`
-- Verify all 11 × 10 archived checkpoints on `/project`:
+*(To launch training only without auto-chaining Stage V yet: `CHAIN_STAGE_V=0 bash .../launch_main_pipeline.sh`.)*
+
+- Monitor live queue + estimated start times:
+  `squeue -u "$USER" -o '%.12i %.18j %.8T %.10M %.10l %.19S %R'`
+- Check completed tasks & efficiency:
+  `sacct -j <JOB_ID> --format=JobID,JobName%18,State,ExitCode,Elapsed,MaxRSS,AllocTRES`
+- Verify all 11 × 10 archived checkpoints, zero `+computecanada` wheel leakage, identical GPU SKU/commit, and A100-vs-H100 scientific parity:
   ```bash
-  ( set -euo pipefail; for d in /project/def-glaucia/"$USER"/dlproject/archive/runs/main-train-*; do [ -d "$d" ] || continue; c=$(ls -d "$d"/checkpoints/checkpoint-* 2>/dev/null | wc -l); echo "$(basename "$d") | STATUS $(head -1 "$d/STATUS") | $c checkpoints"; done )
+  (
+    set -euo pipefail
+    export PROJECT_DIR="/project/def-glaucia/${USER}/dlproject"
+    python "${PROJECT_DIR}/code-drac/scripts/drac_verify_main_runs.py" \
+      --runs-dir "${PROJECT_DIR}/archive/runs" --check-sha256
+  )
   ```
 - Push small training + F5 files to `results` (`drac-main` branch) from **FIR login node**:
   ```bash

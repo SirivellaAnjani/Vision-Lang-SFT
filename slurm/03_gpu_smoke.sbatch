@@ -28,12 +28,12 @@ source "${CODE_DIR}/slurm/common_env.sh"
 
 drac_load_modules
 drac_export_offline_caches
+drac_check_gpu_health
 drac_prepare_active_root
 drac_build_venv train "${SLURM_TMPDIR}/envs/train"
 
 PY="${SLURM_TMPDIR}/envs/train/bin/python"
-export VLSFT_CODE_PIN
-VLSFT_CODE_PIN=$(git -C "$CODE_DIR" rev-parse HEAD)
+drac_pin_code
 
 echo "=== [1/4] GPU, Driver & PyTorch sm_90 Check ==="
 nvidia-smi
