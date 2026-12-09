@@ -63,7 +63,7 @@ ln -s "${PROJECT_DIR}/models/Qwen2.5-VL-3B-Instruct" "${SMOKE_ROOT}/models/Qwen2
 ln -s "${PROJECT_DIR}/models/Qwen2.5-VL-3B-Instruct.sha256" "${SMOKE_ROOT}/models/Qwen2.5-VL-3B-Instruct.sha256"
 
 CUDA_VISIBLE_DEVICES=0 "$PY" "${CODE_DIR}/scripts/smoke_e2e.py" \
-  --arm Bt --steps 2 --n-gen 2 --server-root "$SMOKE_ROOT" --no-wandb
+  --arm Bt --steps 2 --n-gen 2 --server-root "$SMOKE_ROOT"
 
 echo "=== [4/4] Testing Lustre /project Archive (--no-g --no-p) ==="
 SMOKE_ARCHIVE="${ARCHIVE_DIR}/smoke_test_job_${SLURM_JOB_ID}"
