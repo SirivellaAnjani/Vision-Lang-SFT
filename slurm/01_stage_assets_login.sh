@@ -125,7 +125,7 @@ export UV_PYTHON_INSTALL_DIR="${PROJECT_DIR}/tools/python"
 export UV_CACHE_DIR="${TMPDIR}/uv_cache"
 mkdir -p "$UV_CACHE_DIR"
 if [[ ! -x "$UV_BIN" ]]; then
-  UV_UNMANAGED_INSTALL="${PROJECT_DIR}/tools/bin" curl -LsSf https://astral.sh/uv/install.sh | sh
+  curl -LsSf https://astral.sh/uv/install.sh | env UV_UNMANAGED_INSTALL="${PROJECT_DIR}/tools/bin" sh
 fi
 "$UV_BIN" python install 3.11
 UV_PY=$("$UV_BIN" python find --managed-python 3.11)
