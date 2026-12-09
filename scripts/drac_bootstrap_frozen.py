@@ -31,6 +31,9 @@ CANONICAL_SOURCES: dict[str, str] = {
     "monitor_ids": "pilot-p0b-all-s42-split-20261123-160847-7d30d9",
     "medoid": "pilot-prep-all-s42-medoid-pick-20261125-063317-45ef92",
 }
+# Canonical medoid-rank parent run ID embedded inside medoid.json ("rank_run") on the
+# university server (select_medoid.py:266). All 25 other fields in medoid.json are deterministic.
+CANONICAL_MEDOID_RANK_RUN = "pilot-prep-all-s42-medoid-rank-20261123-195858-afdec5"
 
 
 def freeze_with_canonical_source(
@@ -61,6 +64,14 @@ def freeze_with_canonical_source(
         version=version,
     )
     source_id = canonical_source or CANONICAL_SOURCES[preset]
+    if preset == "medoid":
+        med_path = folder / "medoid.json"
+        med_data = json.loads(med_path.read_text(encoding="utf-8"))
+        med_data["rank_run"] = CANONICAL_MEDOID_RANK_RUN
+        med_path.write_text(
+            json.dumps(med_data, indent=2, sort_keys=True, ensure_ascii=False),
+            encoding="utf-8",
+        )
     (folder / frozen.SOURCE_FILE).write_text(source_id + "\n", encoding="utf-8")
     (folder / frozen.SUMS_FILE).write_text(frozen.sums_text(folder), encoding="utf-8")
     actual_sha = frozen.sha256_file(folder / frozen.SUMS_FILE)
