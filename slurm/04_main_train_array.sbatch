@@ -73,7 +73,8 @@ drac_pin_code
 # and a done F5 NLL run in ARCHIVE_DIR/runs, exit 0 without burning GPU time.
 SKIP_IF_ARCHIVED="${SKIP_IF_ARCHIVED:-1}"
 if [[ "$SKIP_IF_ARCHIVED" == "1" && -d "${ARCHIVE_DIR}/runs" ]]; then
-  if python - "${ARCHIVE_DIR}/runs" "$ITEM" "$VLSFT_CODE_PIN" <<'PYEOF'
+  SKIP_PY=$("$UV_BIN" python find --managed-python 3.11)
+  if "$SKIP_PY" - "${ARCHIVE_DIR}/runs" "$ITEM" "$VLSFT_CODE_PIN" <<'PYEOF'
 import json, re, sys
 from pathlib import Path
 

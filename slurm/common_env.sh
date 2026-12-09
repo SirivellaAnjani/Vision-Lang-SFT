@@ -14,17 +14,19 @@ export ARCHIVE_DIR="${ARCHIVE_DIR:-${PROJECT_DIR}/archive}"
 export ACTIVE_ROOT="${ACTIVE_ROOT:-${SCRATCH}/dlproject}"
 export WHEELHOUSE_TRAIN="${WHEELHOUSE_TRAIN:-${PROJECT_DIR}/wheelhouse_train}"
 export WHEELHOUSE_SCORE="${WHEELHOUSE_SCORE:-${PROJECT_DIR}/wheelhouse_score}"
+export UV_BIN="${UV_BIN:-${PROJECT_DIR}/tools/bin/uv}"
+export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-${PROJECT_DIR}/tools/python}"
 export ENVS_DIR="${CODE_DIR}/drac_envs"
 
 # Preserve Slurm CPU count for srun steps
 export SRUN_CPUS_PER_TASK="${SLURM_CPUS_PER_TASK:-8}"
 
-# Load Alliance StdEnv/2023 + Python 3.11 + CUDA 12.2 (verified DRAC H100 baseline).
-# Note: torch==2.8.0+cu126 and torch==2.9.1 bundle their own CUDA 12.x runtime libs;
-# loading python/3.11 provides the native cluster Python 3.11 interpreter and virtualenv.
+# Reset modules to a clean baseline. We intentionally do NOT load Alliance's python/3.11 module
+# because Alliance's CVMFS python ships _manylinux.py=False and Gentoo-linked libstdc++, which
+# conflicts with our exact uv.lock manylinux/cu126 wheels. Instead we use standalone uv + Python 3.11
+# staged in ${PROJECT_DIR}/tools/ (matching the university container's uv Python 3.11 + torch 2.8.0+cu126).
 drac_load_modules() {
-  module reset
-  module load StdEnv/2023 gcc/12.3 python/3.11
+  module reset >/dev/null 2>&1 || true
 }
 
 # Mandatory compute-node offline & cache-hygiene exports (DRAC STUDENT-GUIDE-AGENT.md §4).
@@ -48,6 +50,10 @@ drac_export_offline_caches() {
   export PIP_CACHE_DIR="$tmp/pip_cache"
   export PIP_CONFIG_FILE=/dev/null
   export PIP_NO_USER=1
+  export UV_CACHE_DIR="$tmp/uv_cache"
+  export UV_OFFLINE=1
+  export UV_PYTHON_DOWNLOADS=never
+  export UV_NO_PROJECT=1
   export MPLCONFIGDIR="$tmp/mpl_config"
   export XDG_CACHE_HOME="$tmp/xdg_cache"
   export XDG_DATA_HOME="$tmp/xdg_data"
@@ -136,23 +142,26 @@ drac_build_venv() {
   fi
   local t0 t1
   t0=$(date +%s)
-  virtualenv --no-download "$target" >/dev/null
-  # PIP_CONFIG_FILE=/dev/null disables Alliance's global pip.conf (which sets PIP_FIND_LINKS to
-  # CVMFS +computecanada wheels). Without it, --find-links appends rather than replaces and could
-  # silently mix Alliance CVMFS ABI builds into our self-contained uv.lock wheelhouse!
-  PIP_CONFIG_FILE=/dev/null PIP_NO_USER=1 \
-    "${target}/bin/pip" install -q --no-cache-dir --no-index --no-deps --only-binary=:all: \
-    --find-links="$whl_dir" -r "$req_file"
+  if [[ ! -x "$UV_BIN" ]]; then
+    echo "[common_env] ERROR: missing standalone uv binary: $UV_BIN (run 01_stage_assets_login.sh)" >&2
+    return 2
+  fi
+  rm -rf "$target"
+  "$UV_BIN" venv --no-project --managed-python --python 3.11 "$target" >/dev/null
+  # Install every locked package strictly offline from our pre-built uv.lock wheelhouse
+  # (zero internet, zero Alliance pip.conf / CVMFS +computecanada leakage, ~5-15s on NVMe).
+  "$UV_BIN" pip install --python "${target}/bin/python" --offline --no-index --no-deps \
+    --only-binary :all: --no-cache --find-links "$whl_dir" -r "$req_file" >/dev/null
   # Fail closed if any Alliance +computecanada wheel leaked into the venv.
   local leaked
-  leaked=$("${target}/bin/pip" list --format=freeze | grep -i 'computecanada' || true)
+  leaked=$("$UV_BIN" pip list --python "${target}/bin/python" --format=freeze | grep -i 'computecanada' || true)
   if [[ -n "$leaked" ]]; then
     echo "[common_env] ERROR: Alliance +computecanada wheel leaked into ${kind} venv:" >&2
     echo "$leaked" >&2
     return 3
   fi
   t1=$(date +%s)
-  echo "[common_env] built ephemeral ${kind} venv at ${target} in $((t1 - t0))s (0 +computecanada wheels)"
+  echo "[common_env] built ephemeral ${kind} venv at ${target} in $((t1 - t0))s via uv (0 +computecanada wheels)"
 }
 
 # Ensure $ACTIVE_ROOT on $SCRATCH has skeleton dirs and links to immutable /project assets.

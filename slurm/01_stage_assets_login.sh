@@ -25,12 +25,13 @@ export XDG_CACHE_HOME="${TMPDIR}/xdg_cache"
 mkdir -p "$TMPDIR" "$PIP_CACHE_DIR" "$HF_HOME" "$XDG_CACHE_HOME"
 
 echo "=== [01_stage_assets_login] PROJECT_DIR=${PROJECT_DIR} ==="
-mkdir -p "${PROJECT_DIR}"/{data/open-i-790f3151/data,data/processed,models,archive/runs,archive/analysis,logs,wheelhouse_train,wheelhouse_score,cache/stanza}
+mkdir -p "${PROJECT_DIR}"/{data/open-i-790f3151/data,data/processed,models,archive/runs,archive/analysis,logs,wheelhouse_train,wheelhouse_score,cache/stanza,tools/bin,tools/python}
 chmod g+s "${PROJECT_DIR}" "${PROJECT_DIR}/data" "${PROJECT_DIR}/data/processed" \
   "${PROJECT_DIR}/models" "${PROJECT_DIR}/archive" "${PROJECT_DIR}/archive/runs" \
   "${PROJECT_DIR}/archive/analysis" "${PROJECT_DIR}/logs" \
   "${PROJECT_DIR}/wheelhouse_train" "${PROJECT_DIR}/wheelhouse_score" "${PROJECT_DIR}/cache" \
-  "${PROJECT_DIR}/cache/stanza"
+  "${PROJECT_DIR}/cache/stanza" "${PROJECT_DIR}/tools" "${PROJECT_DIR}/tools/bin" \
+  "${PROJECT_DIR}/tools/python"
 
 # 1. Open-i (ykumards/open-i @ 790f3151f867653cd90371e28cbca2f131dea8f2) — 5 parquet shards (~2.0 GB)
 echo "=== [1/6] Staging Open-i (ykumards/open-i @ 790f3151) ==="
@@ -116,12 +117,22 @@ while read -r want_sha fname; do
 done < "$GREEN_SHA"
 (cd "$GREEN_DIR" && sha256sum -c "$GREEN_SHA")
 
-# 4. NLTK punkt_tab (4f15a3d8, 4.3 MB)
-echo "=== [4/6] Staging nltk-punkt_tab-4f15a3d8 ==="
-module reset
-module load StdEnv/2023 gcc/12.3 python/3.11
+# 4. Standalone uv + Python 3.11 (matches university container; avoids Alliance StdEnv _manylinux.py
+#    blocking PyPI manylinux wheels and avoids Gentoo CVMFS libstdc++/glibc ABI clashes) & NLTK punkt_tab
+echo "=== [4/6] Staging standalone uv + Python 3.11 & nltk-punkt_tab-4f15a3d8 ==="
+UV_BIN="${PROJECT_DIR}/tools/bin/uv"
+export UV_PYTHON_INSTALL_DIR="${PROJECT_DIR}/tools/python"
+export UV_CACHE_DIR="${TMPDIR}/uv_cache"
+mkdir -p "$UV_CACHE_DIR"
+if [[ ! -x "$UV_BIN" ]]; then
+  UV_UNMANAGED_INSTALL="${PROJECT_DIR}/tools/bin" curl -LsSf https://astral.sh/uv/install.sh | sh
+fi
+"$UV_BIN" python install 3.11
+UV_PY=$("$UV_BIN" python find --managed-python 3.11)
+echo "Standalone uv: $("$UV_BIN" --version) | Python: $("$UV_PY" --version) (${UV_PY})"
+
 if [[ ! -f "${PROJECT_DIR}/models/nltk-punkt_tab-4f15a3d8.sha256" ]]; then
-  python "${CODE_DIR}/scripts/fetch_test_assets.py" \
+  "$UV_PY" "${CODE_DIR}/scripts/fetch_test_assets.py" \
     "${CODE_DIR}/tests/assets/hf_test_assets.json" \
     "${PROJECT_DIR}/models" \
     --only nltk-punkt_tab-4f15a3d8
@@ -129,11 +140,14 @@ if [[ ! -f "${PROJECT_DIR}/models/nltk-punkt_tab-4f15a3d8.sha256" ]]; then
 fi
 
 # 5. Offline Python 3.11 Linux x86_64 wheelhouses (train + score)
-# IMPORTANT: PIP_CONFIG_FILE=/dev/null disables Alliance's cluster pip.conf (which sets
-# PIP_FIND_LINKS to CVMFS +computecanada wheels) so ONLY exact PyPI/cu126 wheels matching
-# our uv.lock enter the wheelhouses — zero CVMFS ABI mixing.
+# Uses a temporary seed venv built from standalone Python 3.11 (NO Alliance _manylinux.py,
+# NO Alliance pip.conf) so EVERY exact uv.lock manylinux/cu126 wheel downloads cleanly.
 echo "=== [5/6] Downloading offline wheelhouses (train + score) ==="
-PIP_CONFIG_FILE=/dev/null PIP_NO_USER=1 pip download --cache-dir "$PIP_CACHE_DIR" \
+DL_VENV="${TMPDIR}/dl_pip_venv"
+rm -rf "$DL_VENV"
+"$UV_BIN" venv --no-project --seed --managed-python --python 3.11 "$DL_VENV"
+
+PIP_CONFIG_FILE=/dev/null PIP_NO_USER=1 "${DL_VENV}/bin/pip" download --cache-dir "$PIP_CACHE_DIR" \
   --no-deps --only-binary=:all: \
   --dest "${PROJECT_DIR}/wheelhouse_train" \
   -r "${CODE_DIR}/drac_envs/requirements-train-download.txt"
@@ -141,12 +155,13 @@ PIP_CONFIG_FILE=/dev/null PIP_NO_USER=1 pip download --cache-dir "$PIP_CACHE_DIR
 # For score: 4 packages are sdist/git (medspacy, medspacy-quickumls, rouge-score, radeval).
 # `pip wheel --no-deps` downloads prebuilt wheels as-is and builds .whl for sdist/git packages
 # once on the login node so compute nodes run 100% --only-binary=:all: offline.
-PIP_CONFIG_FILE=/dev/null PIP_NO_USER=1 pip wheel --cache-dir "$PIP_CACHE_DIR" \
+PIP_CONFIG_FILE=/dev/null PIP_NO_USER=1 "${DL_VENV}/bin/pip" wheel --cache-dir "$PIP_CACHE_DIR" \
   --no-deps --wheel-dir "${PROJECT_DIR}/wheelhouse_score" \
   -r "${CODE_DIR}/drac_envs/requirements-score-download.txt"
-PIP_CONFIG_FILE=/dev/null PIP_NO_USER=1 pip wheel --cache-dir "$PIP_CACHE_DIR" \
+PIP_CONFIG_FILE=/dev/null PIP_NO_USER=1 "${DL_VENV}/bin/pip" wheel --cache-dir "$PIP_CACHE_DIR" \
   --no-deps --wheel-dir "${PROJECT_DIR}/wheelhouse_score" \
   -r "${CODE_DIR}/drac_envs/requirements-score-git.txt"
+rm -rf "$DL_VENV"
 
 # Verify zero Alliance +computecanada wheels entered either wheelhouse
 if find "${PROJECT_DIR}/wheelhouse_train" "${PROJECT_DIR}/wheelhouse_score" -iname '*computecanada*' | grep -q .; then
@@ -160,10 +175,11 @@ if [[ "$STAGE_SCORERS" == "1" ]]; then
   VENV_TMP="${TMPDIR}/score_warmup_env"
   STAGE_DIR="${TMPDIR}/scorers-v1"
   mkdir -p "$STAGE_DIR"/{hf,radgraph,nltk}
-  virtualenv --no-download "$VENV_TMP"
-  PIP_CONFIG_FILE=/dev/null PIP_NO_USER=1 "${VENV_TMP}/bin/pip" install -q --no-cache-dir \
-    --no-index --no-deps --only-binary=:all: \
-    --find-links="${PROJECT_DIR}/wheelhouse_score" \
+  rm -rf "$VENV_TMP"
+  "$UV_BIN" venv --no-project --managed-python --python 3.11 "$VENV_TMP"
+  "$UV_BIN" pip install --python "${VENV_TMP}/bin/python" --offline --no-index --no-deps \
+    --only-binary :all: --no-cache \
+    --find-links "${PROJECT_DIR}/wheelhouse_score" \
     -r "${CODE_DIR}/drac_envs/requirements-score-offline.txt"
   # Run step groups separately to stay well within Fir's ~4 GB login-node RAM cap.
   for grp in "import radeval,bleu-4" "rouge-l" "radgraph-xl" "chexbert" "temporal" "nice-to-have"; do
