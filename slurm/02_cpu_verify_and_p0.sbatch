@@ -4,7 +4,7 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=16G
+#SBATCH --mem=48G
 #SBATCH --time=01:00:00
 #SBATCH --output=/project/def-glaucia/%u/dlproject/logs/%x_%j.out
 #SBATCH --error=/project/def-glaucia/%u/dlproject/logs/%x_%j.err

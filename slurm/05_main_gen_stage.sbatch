@@ -71,7 +71,14 @@ if [[ -d "${PROJECT_DIR}/models/scorers-v1" ]]; then
   rsync -r --times --whole-file "${PROJECT_DIR}/models/scorers-v1/" "${JOB_ROOT}/models/scorers-v1/"
   cp "${PROJECT_DIR}/models/scorers-v1.sha256" "${JOB_ROOT}/models/scorers-v1.sha256"
 fi
+if [[ -d "${PROJECT_DIR}/models/nltk-punkt_tab-4f15a3d8" ]]; then
+  rsync -r --times --whole-file "${PROJECT_DIR}/models/nltk-punkt_tab-4f15a3d8/" "${JOB_ROOT}/models/nltk-punkt_tab-4f15a3d8/"
+  cp "${PROJECT_DIR}/models/nltk-punkt_tab-4f15a3d8.sha256" "${JOB_ROOT}/models/nltk-punkt_tab-4f15a3d8.sha256"
+fi
 export VLSFT_SERVER_ROOT="$JOB_ROOT"
+# Models and scorers are already staged onto node-local NVMe ($JOB_ROOT/models); disable
+# frozen.local_model_copy() so score.py doesn't make a redundant second 5.5 GB copy on $SLURM_TMPDIR.
+export VLSFT_LOCAL_MODELS=off
 
 # Ensure archived training/NLL runs from /project are visible in $ACTIVE_ROOT/runs if /scratch was cleaned
 if [[ -d "${ARCHIVE_DIR}/runs" ]]; then
