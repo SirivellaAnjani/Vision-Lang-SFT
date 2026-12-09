@@ -32,24 +32,27 @@ chmod g+s "${PROJECT_DIR}" "${PROJECT_DIR}/data" "${PROJECT_DIR}/data/processed"
   "${PROJECT_DIR}/wheelhouse_train" "${PROJECT_DIR}/wheelhouse_score" "${PROJECT_DIR}/cache" \
   "${PROJECT_DIR}/cache/stanza"
 
-# 1. Open-i (ykumards/open-i @ 790f3151f867653cd90371e28cbca2f131dea8f2) — 5 parquet shards (~0.8 GB)
+# 1. Open-i (ykumards/open-i @ 790f3151f867653cd90371e28cbca2f131dea8f2) — 5 parquet shards (~2.0 GB)
 echo "=== [1/6] Staging Open-i (ykumards/open-i @ 790f3151) ==="
 OPENI_DIR="${PROJECT_DIR}/data/open-i-790f3151"
 OPENI_SHA="${PROJECT_DIR}/data/open-i-790f3151.sha256"
-if [[ ! -f "$OPENI_SHA" ]]; then
-  cat > "$OPENI_SHA" <<'EOF'
+cat > "$OPENI_SHA" <<'EOF'
 00da6229396742114bdb6ce6ab7a607594342ebe130a3edd36507a9b23ac3c70  data/train-00000-of-00005-c80629f6027d8eb1.parquet
 915f83e44198134bad2a3dde8925a2a1a4485453ca9aebfb88040b4920c031f7  data/train-00001-of-00005-07e6c158a3f56170.parquet
-8bd7b8316a0a92dcfa9cbf25a2440b3ddacd51b43d90ef786a3a6a78675a23fe  data/train-00002-of-00005-653f05c8b15c22c6.parquet
+8bd7b8316a0a92dcfa9cbf25a6440b3ddacd51b43d90ef786a3a6a78675a23fe  data/train-00002-of-00005-653f05c8b15c22c6.parquet
 8e85861666ce434ae2f874e2d193aae671746d5f5e69363c487ec087408e9380  data/train-00003-of-00005-1d66a487a8489b7f.parquet
 86ffa191e612e3c7b250f9ce2e15e5f0d0d32d34dbef85822ad549c1606ebf7b  data/train-00004-of-00005-208b7d689f1c7b70.parquet
 EOF
-fi
 OPENI_URL="https://huggingface.co/datasets/ykumards/open-i/resolve/790f3151f867653cd90371e28cbca2f131dea8f2"
-while read -r _sha rel; do
+while read -r want_sha rel; do
   [[ -n "$rel" ]] || continue
-  mkdir -p "${OPENI_DIR}/$(dirname "$rel")"
-  curl -fL --retry 5 -C - -o "${OPENI_DIR}/${rel}" "${OPENI_URL}/${rel}"
+  dst="${OPENI_DIR}/${rel}"
+  mkdir -p "$(dirname "$dst")"
+  if [[ -f "$dst" ]] && echo "${want_sha}  ${dst}" | sha256sum -c --status -; then
+    echo "  skip (verified): ${rel}"
+    continue
+  fi
+  curl -fL --retry 5 -C - -o "$dst" "${OPENI_URL}/${rel}"
 done < "$OPENI_SHA"
 (cd "$OPENI_DIR" && sha256sum -c "$OPENI_SHA")
 
@@ -58,8 +61,7 @@ echo "=== [2/6] Staging Qwen2.5-VL-3B-Instruct ==="
 QWEN_DIR="${PROJECT_DIR}/models/Qwen2.5-VL-3B-Instruct"
 QWEN_SHA="${PROJECT_DIR}/models/Qwen2.5-VL-3B-Instruct.sha256"
 mkdir -p "$QWEN_DIR"
-if [[ ! -f "$QWEN_SHA" ]]; then
-  cat > "$QWEN_SHA" <<'EOF'
+cat > "$QWEN_SHA" <<'EOF'
 ad60d90252ed0b0705ba14e2d0ad0fec0beac1ea955642b54059b36052d8bc96  chat_template.json
 7ed3eed5be6924cc800e8a5e53fc405c1aab1aaf36bad65c33403b36c56827f5  config.json
 533f191cc257b7de37a4fccd0a7a1706d75e1aa660f93efaa54e5a2a9f9aace9  generation_config.json
@@ -68,15 +70,19 @@ ad60d90252ed0b0705ba14e2d0ad0fec0beac1ea955642b54059b36052d8bc96  chat_template.
 365531ff8752420e89dee707b79d021fb2d6e25abafe486f080555a4fe6972e4  model-00002-of-00002.safetensors
 c7dd78a4c6bea60b51332f1baf37b8f8124ecab2c35395a29a29825bf2619768  model.safetensors.index.json
 f2058c716eef96ccaed1cc1e2d0c08306b62586d535b28d9d08e691b2fab7ca0  preprocessor_config.json
-c0382117ea329cdf097041132f6d735924b6f6fc3945713e96ce87539  tokenizer.json
+c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539  tokenizer.json
 4abd3520120e266da84c0864fee064d1fb10806f02225911a47253dd38dc5f56  tokenizer_config.json
 ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910  vocab.json
 EOF
-fi
 QWEN_URL="https://huggingface.co/Qwen/Qwen2.5-VL-3B-Instruct/resolve/66285546d2b821cf421d4f5eb2576359d3770cd3"
-while read -r _sha fname; do
+while read -r want_sha fname; do
   [[ -n "$fname" ]] || continue
-  curl -fL --retry 5 -C - -o "${QWEN_DIR}/${fname}" "${QWEN_URL}/${fname}"
+  dst="${QWEN_DIR}/${fname}"
+  if [[ -f "$dst" ]] && echo "${want_sha}  ${dst}" | sha256sum -c --status -; then
+    echo "  skip (verified): ${fname}"
+    continue
+  fi
+  curl -fL --retry 5 -C - -o "$dst" "${QWEN_URL}/${fname}"
 done < "$QWEN_SHA"
 (cd "$QWEN_DIR" && sha256sum -c "$QWEN_SHA")
 
@@ -96,12 +102,17 @@ d1082c88976866c4c91fad6522c521a911a5f5026f0b371357d0341c2c9be21b  model-00003-of
 7142ace60dcc4f3baba2057b7427e8130ec3e1bc4098d466249dbffe044dfb44  special_tokens_map.json
 41cd5a036cb6f78b0ed3e8557e36a9f16739f9e977568c3d6d8e50f7e6d98b07  tokenization_chexagent.py
 9e556afd44213b6bd1be2b850ebbbd98f5481437a8021afaf58ee7fb1818d347  tokenizer.model
-f3f9570f456ef91657c1f38b0c767f52df66bfb2bc10b468c4a7de9eceff217a  tokenizer_config.json
+f3f9570f456ef91657c1f3f38b75f48a54f59db84fcc8e55a5c04057b1540685  tokenizer_config.json
 EOF
 GREEN_URL="https://huggingface.co/StanfordAIMI/GREEN-RadLlama2-7b/resolve/832389d56bbd45a36bbd61dfa4f0be76e99f1dad"
-while read -r _sha fname; do
+while read -r want_sha fname; do
   [[ -n "$fname" ]] || continue
-  curl -fL --retry 5 -C - -o "${GREEN_DIR}/${fname}" "${GREEN_URL}/${fname}"
+  dst="${GREEN_DIR}/${fname}"
+  if [[ -f "$dst" ]] && echo "${want_sha}  ${dst}" | sha256sum -c --status -; then
+    echo "  skip (verified): ${fname}"
+    continue
+  fi
+  curl -fL --retry 5 -C - -o "$dst" "${GREEN_URL}/${fname}"
 done < "$GREEN_SHA"
 (cd "$GREEN_DIR" && sha256sum -c "$GREEN_SHA")
 
