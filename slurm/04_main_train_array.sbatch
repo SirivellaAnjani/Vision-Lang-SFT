@@ -130,6 +130,7 @@ fi
 drac_build_venv train "${SLURM_TMPDIR}/envs/train"
 
 PY="${SLURM_TMPDIR}/envs/train/bin/python"
+drac_check_cuda_sanity "$PY"
 
 # Stage read-only base model + Open-i onto node-local NVMe ($SLURM_TMPDIR) for zero Lustre read stalls.
 JOB_ROOT="${SLURM_TMPDIR}/job_root"

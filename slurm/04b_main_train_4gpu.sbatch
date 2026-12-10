@@ -30,6 +30,7 @@ drac_prepare_active_root
 drac_build_venv train "${SLURM_TMPDIR}/envs/train"
 
 PY="${SLURM_TMPDIR}/envs/train/bin/python"
+drac_check_cuda_sanity "$PY"
 drac_pin_code
 
 JOB_ROOT="${SLURM_TMPDIR}/job_root"

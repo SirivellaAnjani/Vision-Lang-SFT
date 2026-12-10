@@ -99,16 +99,27 @@ drac_pin_code() {
   echo "[common_env] pinned VLSFT_CODE_PIN=${VLSFT_CODE_PIN}"
 }
 
-# Hardware & node-health prologue for GPU jobs (DRAC audit Track 4 #5).
+# Hardware & node-health prologue for GPU jobs (DRAC audit Track 4 #5; BUG-FIR-17).
 # Logs GPU SKU/driver/clocks/temp/ECC, NVMe + /dev/shm headroom, and open-file limit.
-# Fails fast before training if any GPU reports uncorrected volatile ECC errors.
+# Fails fast before burning GPU hours if any GPU requires reset, reports NVML errors,
+# or reports uncorrected volatile ECC errors.
 drac_check_gpu_health() {
   echo "=== [common_env] Node & GPU Health Prologue ($(hostname)) ==="
   df -h "$SLURM_TMPDIR" /dev/shm || true
   echo "ulimit -n: $(ulimit -n)"
   if command -v nvidia-smi >/dev/null 2>&1; then
-    nvidia-smi --query-gpu=index,name,driver_version,memory.total,temperature.gpu,clocks.sm,ecc.errors.uncorrected.volatile.total \
-      --format=csv
+    local smi_out
+    if ! smi_out=$(nvidia-smi --query-gpu=index,name,driver_version,memory.total,temperature.gpu,clocks.sm,ecc.errors.uncorrected.volatile.total \
+        --format=csv 2>&1); then
+      echo "$smi_out" >&2
+      echo "[common_env] ERROR: nvidia-smi failed on $(hostname)! Aborting (exclude this node)." >&2
+      return 3
+    fi
+    echo "$smi_out"
+    if echo "$smi_out" | grep -qiE 'GPU requires reset|ERR!|Unknown Error|Unable to determine'; then
+      echo "[common_env] ERROR: Faulted GPU detected on $(hostname) (e.g. [GPU requires reset])! Aborting — resubmit with --exclude=$(hostname)." >&2
+      return 3
+    fi
     local bad_ecc
     bad_ecc=$(nvidia-smi --query-gpu=ecc.errors.uncorrected.volatile.total --format=csv,noheader,nounits 2>/dev/null \
       | awk '$1 ~ /^[0-9]+$/ && $1 > 0 {print $1}')
@@ -117,6 +128,29 @@ drac_check_gpu_health() {
       return 3
     fi
   fi
+}
+
+# 2-second PyTorch CUDA matmul sanity gate (BUG-FIR-17).
+# Verifies every visible GPU executes fp16 matmul on-device cleanly and quickly (catches
+# broken CUDA contexts, silent CPU fallback, or severely throttled/faulted nodes).
+drac_check_cuda_sanity() {
+  local py="$1"
+  "$py" - <<'PYEOF'
+import time, torch
+assert torch.cuda.is_available(), "torch.cuda.is_available() is False on a GPU node!"
+n = torch.cuda.device_count()
+assert n >= 1, f"expected >=1 visible GPU, got {n}"
+for i in range(n):
+    t0 = time.perf_counter()
+    a = torch.randn(2048, 2048, device=f"cuda:{i}", dtype=torch.float16)
+    b = torch.randn(2048, 2048, device=f"cuda:{i}", dtype=torch.float16)
+    c = a @ b
+    torch.cuda.synchronize(i)
+    dt = time.perf_counter() - t0
+    assert torch.isfinite(c).all(), f"cuda:{i} matmul produced non-finite values"
+    assert dt < 10.0, f"cuda:{i} 2048x2048 fp16 matmul took {dt:.2f}s (degraded/faulted GPU!)"
+    print(f"[common_env] CUDA sanity OK on cuda:{i} ({torch.cuda.get_device_name(i)}) in {dt:.3f}s")
+PYEOF
 }
 
 # Build an ephemeral virtualenv on node-local NVMe ($SLURM_TMPDIR/envs/<kind>).

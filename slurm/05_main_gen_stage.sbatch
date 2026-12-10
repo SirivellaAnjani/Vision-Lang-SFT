@@ -51,6 +51,7 @@ drac_build_venv score "${SLURM_TMPDIR}/envs/score"
 PY_TRAIN="${SLURM_TMPDIR}/envs/train/bin/python"
 export VLSFT_SCORE_PYTHON="${SLURM_TMPDIR}/envs/score/bin/python"
 export VLSFT_SCORE_ENV="${SLURM_TMPDIR}/envs/score"
+drac_check_cuda_sanity "$VLSFT_SCORE_PYTHON"
 drac_pin_code
 
 # Stage read-only models + datasets onto local NVMe ($SLURM_TMPDIR)
