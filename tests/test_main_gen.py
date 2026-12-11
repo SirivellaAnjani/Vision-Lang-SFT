@@ -2431,3 +2431,32 @@ def test_main_stage_generation_reads_only_decided_keys(tmp_path, hf_assets, tiny
     assert gen_folder.name.startswith("main-gen-A1-s1000-img-c4-") and len(rows) == 2
     assert all(jcfg.leaf(k) is None or jcfg.leaf(k).is_final for k in jcfg.keys_read)
     assert "prompt.image_only_user_text" not in jcfg.keys_read
+
+
+def test_stage_t_seeds_cache_from_stage_v_pair_caches(tree: Path) -> None:
+    """BUG-FIR-18: Stage T seeds score_all(cache_from=...) with on-disk done Stage-V caches."""
+    s_done = tree / "runs" / "main-score-A1-s1000-all-20261209-234318-23a1f6"
+    s_done.mkdir(parents=True)
+    (s_done / "STATUS").write_text("done\n", encoding="utf-8")
+    (s_done / "pair_cache.jsonl").write_text('{"header": {}}\n', encoding="utf-8")
+
+    s_nocache = tree / "runs" / "main-score-A1-s2000-all-20261209-234319-23a1f6"
+    s_nocache.mkdir(parents=True)
+    (s_nocache / "STATUS").write_text("done\n", encoding="utf-8")
+
+    s_failed = tree / "runs" / "main-score-A1-s3000-all-20261209-234320-23a1f6"
+    s_failed.mkdir(parents=True)
+    (s_failed / "STATUS").write_text("failed: boom\n", encoding="utf-8")
+    (s_failed / "pair_cache.jsonl").write_text('{"header": {}}\n', encoding="utf-8")
+
+    v_rec = {
+        "scores": [
+            {"score_run": s_done.name, "result": "done"},
+            {"score_run": s_done.name, "result": "done"},  # deduplicated
+            {"score_run": s_nocache.name, "result": "done"},  # no pair_cache.jsonl
+            {"score_run": s_failed.name, "result": "done"},  # STATUS != done
+            {"score_run": "main-score-missing", "result": "failed"},
+        ]
+    }
+    assert MG._seed_v_caches(tree, v_rec) == [s_done.name]
+    assert MG._seed_v_caches(tree, None) == []

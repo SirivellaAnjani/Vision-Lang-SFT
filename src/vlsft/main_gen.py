@@ -1392,6 +1392,26 @@ def _preflight_probe_checkpoints(cfg: Any, root: Path, v_rec: Mapping[str, Any])
         raise MainGenError(f"D-255 probe pre-flight failed: {e}") from e
 
 
+def _seed_v_caches(root: Path, v_rec: Mapping[str, Any] | None) -> list[str]:
+    """Done stage-V score runs whose ``pair_cache.jsonl`` is on disk (BUG-FIR-18).
+
+    ``score.py`` checks I-C2 across every ``pair_cache.jsonl`` in ``runs/`` with the same
+    fingerprint. Seeding stage-T scoring with stage-V's finished pair caches ensures shared
+    ``(ref, hyp)`` pairs reuse the exact stage-V cached score (D-104 / D-172 R5) rather than
+    re-scoring in a different batch and tripping float32 ULP ``I-C2`` conflicts.
+    """
+    if not v_rec:
+        return []
+    out: list[str] = []
+    for x in v_rec.get("scores", []):
+        sid = x.get("score_run")
+        if x.get("result") == "done" and sid:
+            sdir = root / "runs" / str(sid)
+            if (sdir / "pair_cache.jsonl").is_file() and runs.read_status(sdir) == runs.DONE:
+                out.append(str(sid))
+    return list(dict.fromkeys(out))
+
+
 def _run_probe(
     rec: dict[str, Any],
     gpu: str,
@@ -1690,6 +1710,10 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
             work.mkdir()
             rec["scores"] = list(earlier_scores)  # carried over; new ones appended as they end
             score_kw = {"parallel_cards": True} if cfg.get("scoring.parallel_cards") else {}
+            seed_caches = _seed_v_caches(root, v_rec) if a.stage == "T" else []
+            init_cache = list(
+                dict.fromkeys([*seed_caches, *[x["score_run"] for x in earlier_scores]])
+            )
             score_all(
                 to_score,
                 root,
@@ -1697,7 +1721,7 @@ def main_gen_job(cfgs: Mapping[str, Any], root: Path, a: argparse.Namespace) -> 
                 logs,
                 work,
                 rec["scores"],
-                cache_from=[x["score_run"] for x in earlier_scores],
+                cache_from=init_cache,
                 **score_kw,
             )
             failed += [x for x in rec["scores"] if x["result"] != "done"]
