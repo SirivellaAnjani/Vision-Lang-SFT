@@ -109,6 +109,7 @@ def perturb_job(
     expected_uids: Sequence[str],
     inputs: Mapping[str, str],
     read: bool | None = None,
+    variant_suffix: str | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     folders = [root / "runs" / g for g in gen_ids]
     head, outs = read_outputs(folders)
@@ -126,6 +127,8 @@ def perturb_job(
             cfg.get("seeds.main")
         )
     variant = "d147-mismopp" if head["donor_pass"] == "opposite_label" else "d147"
+    if variant_suffix:
+        variant = f"{variant}-{variant_suffix}"
     run_id = runs.build_run_id(
         phase=phase, stage="pc", arm=arm, seed=seed, variant=variant, cfg6=cfg.cfg6()
     )

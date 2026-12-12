@@ -56,6 +56,9 @@ ALLOW_EXACT=(
   copy_header.json p7_monitor.json p7_monitor_report.md
   # Main-run generation + scoring driver (track main-gen-score) + D-255 linear probe + final analysis: numbers, IDs, tables.
   main_gen_result.json probe_result.json final_analysis_result.json final_analysis_report.md
+  # Step 2 (D-147 positive control + D-200 validity read + official RadGraph-XL P1 DSP): numbers, IDs, tables only; no report text.
+  pc_summary.json d200_answers.csv d200_result.json step2_prep.json p1_radgraph_scores.json
+  step2_result.json step2_report.md
   # Ablation A26 adaptive fine-tuning eval & analysis (D-229, D-230, D-232; aft_trace.jsonl and
   # aft_summary.json already listed above): numbers, epochs, run IDs, tables only; no report text.
   aft_eval_result.json aft_analysis_result.json aft_analysis_report.md
@@ -69,6 +72,7 @@ NEVER_PUSH=(
   p1_rendered_prompt.txt
   medoid_ranking.csv medoid_look_sheet.html medoid.json
   pair_cache.jsonl judge_texts.jsonl radgraph_annotations.jsonl score_inputs.json
+  assignment.jsonl pairs.jsonl d147_pairs_all.jsonl read_sheet.md
 )
 REQUIRED_IGNORES=(checkpoints/ secrets/ 'id_ecdsa*' '*_deploy' .netrc data/)
 
