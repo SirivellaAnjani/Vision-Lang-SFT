@@ -54,8 +54,8 @@ ALLOW_EXACT=(
   # model outputs only; references.jsonl itself is never copied.
   monitor_scores.csv score_header.json reference_sha256.csv monitor_copy.csv reference_copy.csv
   copy_header.json p7_monitor.json p7_monitor_report.md
-  # Main-run generation + scoring driver (track main-gen-score) + D-255 linear probe: numbers, IDs, checkpoints.
-  main_gen_result.json probe_result.json
+  # Main-run generation + scoring driver (track main-gen-score) + D-255 linear probe + final analysis: numbers, IDs, tables.
+  main_gen_result.json probe_result.json final_analysis_result.json final_analysis_report.md
   # Ablation A26 adaptive fine-tuning eval & analysis (D-229, D-230, D-232; aft_trace.jsonl and
   # aft_summary.json already listed above): numbers, epochs, run IDs, tables only; no report text.
   aft_eval_result.json aft_analysis_result.json aft_analysis_report.md
