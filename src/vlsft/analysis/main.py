@@ -150,26 +150,41 @@ def _group_boot_and_flip(
     if n_ok < 2:
         return {
             "n": n_ok,
-            "mean": None,
+            "n_groups": int(np.unique(groups[ok]).size) if n_ok else 0,
+            "mean": float(vals[ok][0]) if n_ok == 1 else None,
             "ci95": None,
             "ci90": None,
             "se": None,
-            "p": 1.0,
-            "p_mc_se": 0.0,
+            "p": None,
+            "p_mc_se": None,
+            "insufficient_groups": True,
         }
     x = vals[ok]
     g = groups[ok]
     sums = cluster_sums(x, None, g)
+    keep = sums.N[:, 0] > 0
+    n_groups = int(keep.sum())
+    if n_groups < 2:
+        return {
+            "n": n_ok,
+            "n_groups": n_groups,
+            "mean": float(x.mean()),
+            "ci95": None,
+            "ci90": None,
+            "se": None,
+            "p": None,
+            "p_mc_se": None,
+            "insufficient_groups": True,
+        }
     idx = draw_indices(copy.deepcopy(rng_boot), sums.n_clusters, n_boot)
     dr = bootstrap_draws(sums, idx)
     rstar = dr.rstar[:, 0]
     fin = rstar[np.isfinite(rstar)]
     se = float(np.std(fin, ddof=1)) if fin.size > 1 else 0.0
-    keep = sums.N[:, 0] > 0
     if np.ptp(x) <= 1e-12 * max(1.0, float(np.abs(x).max())):
         return {
             "n": n_ok,
-            "n_groups": int(sums.n_clusters),
+            "n_groups": n_groups,
             "mean": float(x[0]),
             "se": 0.0,
             "detectable_2p8_se": 0.0,
@@ -182,12 +197,12 @@ def _group_boot_and_flip(
     pr = group_sign_flip(sums.S[keep, 0], n_ok, n_perm, copy.deepcopy(rng_perm), batch=perm_batch)
     return {
         "n": n_ok,
-        "n_groups": int(sums.n_clusters),
+        "n_groups": n_groups,
         "mean": float(dr.m_hat[0]),
         "se": se,
         "detectable_2p8_se": 2.8 * se,
-        "ci95": list(percentile_interval(fin, 0.95)),
-        "ci90": list(percentile_interval(fin, 0.90)),
+        "ci95": list(percentile_interval(fin, 0.95)) if fin.size else None,
+        "ci90": list(percentile_interval(fin, 0.90)) if fin.size else None,
         "p": pr.p,
         "p_mc_se": pr.mc_se,
         "degenerate": False,
@@ -215,6 +230,16 @@ def _product_weight_boot(
     )
     _, d_inv = np.unique(d_keys, return_inverse=True)
     D = int(d_inv.max()) + 1
+    if G < 2 or D < 2:
+        return {
+            "n": int(ok.sum()),
+            "n_recipient_groups": G,
+            "n_donor_pairs": D,
+            "se": None,
+            "ci95": None,
+            "ci90": None,
+            "insufficient_groups": True,
+        }
     rng_local = copy.deepcopy(rng)
     draws = np.empty(n_boot, dtype=float)
     # Exponential(1) Bayesian/product weights (mean 1, var 1) per factor -> product weight w_g * w_d
@@ -265,6 +290,19 @@ def _token_gap_ols(
     slope_hat, int_hat = _fit(np.ones(len(yy)))
     _, inv = np.unique(gg, return_inverse=True)
     G = int(inv.max()) + 1
+    if G < 2:
+        return {
+            "n": int(ok.sum()),
+            "n_groups": G,
+            "mean_token_gap": float(xx.mean()),
+            "token_gap_q05_q95": [q05, q95],
+            "zero_within_central_90": zero_in_90,
+            "slope": slope_hat,
+            "slope_ci95": None,
+            "intercept": int_hat if zero_in_90 else "not estimable without extrapolation",
+            "intercept_ci95": None,
+            "insufficient_groups": True,
+        }
     idx = draw_indices(copy.deepcopy(rng), G, n_boot)
     slopes = np.empty(n_boot, dtype=float)
     ints = np.empty(n_boot, dtype=float)
@@ -433,16 +471,24 @@ def _d255_readouts(
     c_same_norm_k = int(np.nansum(c_same[norm_mask]))
     c_same_norm_n = int(np.isfinite(c_same[norm_mask]).sum())
 
-    # Clean-pair mask (D-102 clean normal recipient + clean normal same-label donor)
+    # Clean-pair masks (D-255 §7.12, using frozen split-v1 D-102 mesh_stratum):
+    # - P1: clean_normal recipient + abnormal_ref opposite-label donor (excludes "unknown")
+    # - P2/P3: same plus clean_normal same-label donor
     mesh_by_cid = {cid: cases.mesh_stratum[i] for i, cid in enumerate(cases.ids)}
-    clean_p2_p3 = np.array(
+    clean_p1 = np.array(
         [
             bool(
                 norm_mask[i]
                 and cases.mesh_stratum[i] == "clean_normal"
-                and mesh_by_cid.get(str(don_opp[i]), "") == "mesh_finding"
-                and mesh_by_cid.get(str(don_same[i]), "") == "clean_normal"
+                and mesh_by_cid.get(str(don_opp[i]), "") == "abnormal_ref"
             )
+            for i in range(n_cases)
+        ],
+        dtype=bool,
+    )
+    clean_p2_p3 = np.array(
+        [
+            bool(clean_p1[i] and mesh_by_cid.get(str(don_same[i]), "") == "clean_normal")
             for i in range(n_cases)
         ],
         dtype=bool,
@@ -674,6 +720,15 @@ def _d255_readouts(
         rng_boot=rng_bd,
         rng_perm=rng_p1,
     )
+    p1_rl_clean = _group_boot_and_flip(
+        np.where(clean_p1, dsp_rl, np.nan),
+        groups,
+        n_boot=n_boot,
+        n_perm=n_perm,
+        perm_batch=perm_batch,
+        rng_boot=rng_bm,
+        rng_perm=rng_p1,
+    )
 
     # Probe summary (if available)
     probe_summary = None
@@ -710,6 +765,7 @@ def _d255_readouts(
             "dp_mean_normal": float(np.nanmean(dp_rl)),
             "dsp_group": p1_rl_main,
             "dsp_donor_cluster_ci95": p1_rl_donor.get("ci95"),
+            "clean_pair_normal": p1_rl_clean,
         },
         "p2_swap_specificity": p2_dict,
         "p3_teacher_forced_dlogp": p3_dict,
@@ -760,44 +816,106 @@ def _subgroup_analysis(
     n_perm: int,
     perm_batch: int,
 ) -> dict[str, Any]:
+    """Exploratory subgroups aligned with plan §7.6, D-102, and D-118.
+
+    Tested BH (q = 0.10) strata require >= 2 active D-037 groups; D-102's "unknown"
+    (No Indexing) bin, D-118's abnormal multi-case cell, and single-cluster big_group
+    are reported descriptively outside BH.
+    """
     cases = table_pick.cases
     groups = cases.group
-    strata: dict[str, np.ndarray] = {
-        "label_normal=True": cases.label_normal,
-        "label_normal=False": ~cases.label_normal,
+    norm = cases.label_normal
+    abn = ~norm
+    is_multi = np.array([x == "multi" for x in cases.dup_stratum], dtype=bool)
+    is_sing = np.array([x == "singleton" for x in cases.dup_stratum], dtype=bool)
+    no_big = ~cases.big_group
+
+    tested_strata: dict[str, np.ndarray] = {
+        "label_normal=True": norm,
+        "label_normal=False": abn,
     }
-    for val in sorted(set(cases.mesh_stratum)):
-        if val:
-            strata[f"mesh_stratum={val}"] = np.array(
-                [x == val for x in cases.mesh_stratum], dtype=bool
-            )
-    for val in sorted(set(cases.dup_stratum)):
-        if val:
-            strata[f"dup_stratum={val}"] = np.array(
-                [x == val for x in cases.dup_stratum], dtype=bool
-            )
+    for val in ("clean_normal", "no_acute_coded", "abnormal_ref"):
+        m_val = np.array([x == val for x in cases.mesh_stratum], dtype=bool)
+        if bool(m_val.any()):
+            tested_strata[f"mesh_stratum={val}"] = m_val
+    if bool((norm & is_multi).any()):
+        tested_strata["normal_multi"] = norm & is_multi
+    if bool((norm & is_sing).any()):
+        tested_strata["normal_singleton"] = norm & is_sing
     if bool(cases.big_group.any()):
-        strata["big_group=True"] = cases.big_group
-        strata["big_group=False"] = ~cases.big_group
+        if bool((norm & is_multi & no_big).any()):
+            tested_strata["normal_multi_no_big_group"] = norm & is_multi & no_big
+        tested_strata["no_big_group"] = no_big
+
+    descriptive_strata: dict[str, tuple[np.ndarray, str]] = {}
+    unk_mask = np.array([x == "unknown" for x in cases.mesh_stratum], dtype=bool)
+    if bool(unk_mask.any()):
+        descriptive_strata["mesh_stratum=unknown"] = (
+            unk_mask,
+            "D-102 untested No Indexing bin",
+        )
+    if bool((abn & is_multi).any()):
+        descriptive_strata["abnormal_multi"] = (
+            abn & is_multi,
+            "D-118 abnormal multi-case cell (counts only)",
+        )
+    if bool(cases.big_group.any()):
+        descriptive_strata["big_group=True"] = (
+            cases.big_group,
+            "D-118 big_group descriptive only (few/1 D-037 cluster)",
+        )
+    if bool(is_multi.any()):
+        descriptive_strata["dup_stratum=multi"] = (is_multi, "overall multi-case descriptive")
+    if bool(is_sing.any()):
+        descriptive_strata["dup_stratum=singleton"] = (is_sing, "overall singleton descriptive")
 
     out: dict[str, Any] = {}
     for cname, cmp_cell, idx in (
         ("type_i", T.NO_IMAGE, idx_ti),
         ("type_ii", T.BT, idx_tii),
     ):
-        rows = {}
+        tested_rows: dict[str, Any] = {}
+        desc_rows: dict[str, Any] = {}
         p_keys: list[tuple[str, str]] = []
         p_vals: list[float] = []
-        for sname, mask in strata.items():
-            if int(mask.sum()) < 10:
+        dbars = {
+            m: TI.seed_averaged(T.oriented_delta(table_pick, m, T.IMAGE, cmp_cell, "stripped"))
+            for m in PRIMARIES
+        }
+        for sname, mask in tested_strata.items():
+            n_cases = int(mask.sum())
+            n_grp_mask = int(np.unique(groups[mask]).size) if n_cases else 0
+            if n_cases < 10 or n_grp_mask < 2:
+                desc_rows[sname] = {
+                    "n_cases": n_cases,
+                    "n_groups": n_grp_mask,
+                    "reason": "below minimum size (need >=10 cases and >=2 D-037 groups)",
+                    "metrics": {
+                        m: {
+                            "n": int(np.isfinite(dbars[m][mask]).sum()),
+                            "mean_delta": (
+                                float(np.nanmean(dbars[m][mask]))
+                                if np.isfinite(dbars[m][mask]).any()
+                                else None
+                            ),
+                        }
+                        for m in PRIMARIES
+                    },
+                }
                 continue
-            s_out: dict[str, Any] = {"n_cases": int(mask.sum())}
+            s_out: dict[str, Any] = {"n_cases": n_cases, "n_groups": n_grp_mask}
             for m in PRIMARIES:
-                dbar = TI.seed_averaged(
-                    T.oriented_delta(table_pick, m, T.IMAGE, cmp_cell, "stripped")
-                )
-                sub = np.where(mask, dbar, np.nan)
-                if int(np.isfinite(sub).sum()) < 5:
+                sub = np.where(mask, dbars[m], np.nan)
+                fin_mask = np.isfinite(sub)
+                n_fin = int(fin_mask.sum())
+                n_grp_fin = int(np.unique(groups[fin_mask]).size) if n_fin else 0
+                if n_fin < 5 or n_grp_fin < 2:
+                    s_out[m] = {
+                        "n": n_fin,
+                        "n_groups": n_grp_fin,
+                        "mean_delta": float(np.nanmean(sub)) if n_fin else None,
+                        "untested_reason": "insufficient_groups_or_cases",
+                    }
                     continue
                 res = V.paired_test(
                     sub, groups, idx, copy.deepcopy(rng_perm), n_perm, batch=perm_batch
@@ -805,13 +923,32 @@ def _subgroup_analysis(
                 s_out[m] = res
                 p_keys.append((sname, m))
                 p_vals.append(float(res["p"]))
-            rows[sname] = s_out
+            tested_rows[sname] = s_out
         if p_vals:
             b = BH.bh(p_vals, 0.10)
             for k_idx, (sname, m) in enumerate(p_keys):
-                rows[sname][m]["bh_q10_rejected"] = bool(b["rejected"][k_idx])
-                rows[sname][m]["bh_adjusted"] = float(b["adjusted"][k_idx])
-        out[cname] = rows
+                tested_rows[sname][m]["bh_q10_rejected"] = bool(b["rejected"][k_idx])
+                tested_rows[sname][m]["bh_adjusted"] = float(b["adjusted"][k_idx])
+        for sname, (mask, reason) in descriptive_strata.items():
+            n_cases = int(mask.sum())
+            n_grp_mask = int(np.unique(groups[mask]).size) if n_cases else 0
+            desc_rows[sname] = {
+                "n_cases": n_cases,
+                "n_groups": n_grp_mask,
+                "reason": reason,
+                "metrics": {
+                    m: {
+                        "n": int(np.isfinite(dbars[m][mask]).sum()),
+                        "mean_delta": (
+                            float(np.nanmean(dbars[m][mask]))
+                            if np.isfinite(dbars[m][mask]).any()
+                            else None
+                        ),
+                    }
+                    for m in PRIMARIES
+                },
+            }
+        out[cname] = {"tested_bh_q10": tested_rows, "descriptive_untested": desc_rows}
     return out
 
 
@@ -892,7 +1029,8 @@ def _format_report(res: Mapping[str, Any]) -> str:
     p3 = ir["p3_teacher_forced_dlogp"]
     p1r = ir["p1_rougeL_stdlib"]
     p2m = p2["primary_normal"]
-    p2_ci = [x * 100 for x in p2m["ci95"]]
+    p2_mean_pp = None if p2m.get("mean") is None else p2m["mean"] * 100
+    p2_ci = [x * 100 for x in p2m["ci95"]] if p2m.get("ci95") else None
     c_opp_r = p2["c_opp_normal"]["rate"] * 100
     c_same_r = p2["c_same_normal"]["rate"] * 100
     c_med_r = (p2["c_medoid_normal"] or 0.0) * 100
@@ -900,24 +1038,27 @@ def _format_report(res: Mapping[str, Any]) -> str:
         [
             "## 7. D-255 Image-Reliance Readouts (Exact D-039 Normal Recipients `n = "
             f"{p2['n_normal']}`)",
-            f"- **P1 ROUGE-L DSP (stdlib LCS):** `mean = {p1r['dsp_group']['mean']:+.5f}`, "
-            f"95% D-037 CI `{p1r['dsp_group']['ci95']}`, `p = {p1r['dsp_group']['p']:.4g}` "
+            f"- **P1 ROUGE-L DSP (stdlib LCS):** `mean = {_fmt_f(p1r['dsp_group'].get('mean'))}`, "
+            f"95% D-037 CI `{_fmt_iv(p1r['dsp_group'].get('ci95'), '+.5f')}`, "
+            f"`p = {_fmt_f(p1r['dsp_group'].get('p'), '.4g')}` "
             f"(changed pairs=`{p1r['changed_normal_seed_pairs']}`, "
             f"cases=`{p1r['changed_normal_cases']}`)",
-            f"- **P2 Swap-Specificity (`c_opp - c_same`):** `mean = {p2m['mean'] * 100:+.3f} pp`, "
-            f"95% D-037 CI `[{p2_ci[0]:+.3f}, {p2_ci[1]:+.3f}] pp`, `p = {p2m['p']:.4g}` "
+            f"- **P2 Swap-Specificity (`c_opp - c_same`):** "
+            f"`mean = {_fmt_f(p2_mean_pp, '+.3f')} pp`, "
+            f"95% D-037 CI `{_fmt_iv(p2_ci, '+.3f')} pp`, `p = {_fmt_f(p2m.get('p'), '.4g')}` "
             f"(`c_opp={c_opp_r:.2f}%`, `c_same={c_same_r:.2f}%`, `c_medoid={c_med_r:.2f}%`)",
         ]
     )
     if "primary_normal" in p3:
         pm = p3["primary_normal"]
-        pm_ci = pm["ci95"]
         lines.append(
-            f"- **P3 Teacher-Forced dlogP (`ell_same - ell_opp`):** `mean = {pm['mean']:+.6f}` "
-            f"(`e^x = {p3['primary_normal_exp']:.5f}`), "
-            f"95% D-037 CI `[{pm_ci[0]:+.6f}, {pm_ci[1]:+.6f}]`, "
-            f"`p = {pm['p']:.4g}` (`drop_opp = {p3['drop_opp_normal']['mean']:+.6f}`, "
-            f"`drop_same = {p3['drop_same_normal']['mean']:+.6f}`)"
+            f"- **P3 Teacher-Forced dlogP (`ell_same - ell_opp`):** "
+            f"`mean = {_fmt_f(pm.get('mean'), '+.6f')}` "
+            f"(`e^x = {_fmt_f(p3.get('primary_normal_exp'), '.5f')}`), "
+            f"95% D-037 CI `{_fmt_iv(pm.get('ci95'), '+.6f')}`, "
+            f"`p = {_fmt_f(pm.get('p'), '.4g')}` "
+            f"(`drop_opp = {_fmt_f(p3['drop_opp_normal'].get('mean'), '+.6f')}`, "
+            f"`drop_same = {_fmt_f(p3['drop_same_normal'].get('mean'), '+.6f')}`)"
         )
     lines.append("")
     return "\n".join(lines) + "\n"
@@ -1214,13 +1355,25 @@ def run_final_analysis(
             },
             "well_formed_only_n": int(wf_mask.sum()),
             "well_formed_only_type_i": {
-                m: V.paired_test(
-                    np.where(wf_mask, TI.seed_averaged(deltas_ti[m]), np.nan),
-                    groups,
-                    idx_ti,
-                    copy.deepcopy(rng_perm_conf),
-                    n_p,
-                    batch=perm_batch,
+                m: (
+                    V.paired_test(
+                        np.where(wf_mask, TI.seed_averaged(deltas_ti[m]), np.nan),
+                        groups,
+                        idx_ti,
+                        copy.deepcopy(rng_perm_conf),
+                        n_p,
+                        batch=perm_batch,
+                    )
+                    if int(
+                        np.unique(
+                            groups[wf_mask & np.isfinite(TI.seed_averaged(deltas_ti[m]))]
+                        ).size
+                    )
+                    >= 2
+                    else {
+                        "n": int((wf_mask & np.isfinite(TI.seed_averaged(deltas_ti[m]))).sum()),
+                        "untested_reason": "insufficient_groups (< 2 D-037 groups)",
+                    }
                 )
                 for m in PRIMARIES
             },
@@ -1230,12 +1383,16 @@ def run_final_analysis(
         }
 
         # Secondary metrics (D-079 BH q=0.10) + D-241 BERTScore views
-        sec_avail = [
-            m
-            for m in DEFAULT_SECONDARIES
-            if np.isfinite(tab_pick.values(m, T.IMAGE, "stripped")).any()
-            and np.isfinite(tab_pick.values(m, T.NO_IMAGE, "stripped")).any()
-        ]
+        sec_avail = []
+        for m in DEFAULT_SECONDARIES:
+            ok_sec = (
+                T.complete_cases(tab_pick.values(m, T.IMAGE, "stripped"))
+                & T.complete_cases(tab_pick.values(m, T.NO_IMAGE, "stripped"))
+                & T.complete_cases(tab_pick.values(m, T.BT, "stripped"))
+                & T.complete_cases(tab_pick.values(m, T.DONOR_OPP, "stripped"))
+            )
+            if int(np.unique(groups[ok_sec]).size) >= 2:
+                sec_avail.append(m)
         sec_ti = V.secondary_family(
             tab_pick,
             sec_avail,

@@ -64,11 +64,15 @@ def paired_test(
     sums = cluster_sums(dbar, None, groups)
     if idx.shape[1] != sums.n_clusters:
         raise StatsError(f"index draw has {idx.shape[1]} groups, the table {sums.n_clusters}")
-    dr = bootstrap_draws(sums, idx)
     keep = sums.N[:, 0] > 0
+    n_active_groups = int(keep.sum())
+    if n_active_groups < 2:
+        raise StatsError(f"paired_test needs at least 2 active groups, got {n_active_groups}")
+    dr = bootstrap_draws(sums, idx)
     pr = group_sign_flip(sums.S[keep, 0], int(ok.sum()), n_perm, rng_perm, batch=batch)
     return {
         "n": int(ok.sum()),
+        "n_groups": n_active_groups,
         "mean_delta": float(dr.m_hat[0]),
         "ci95": list(percentile_interval(dr.rstar[:, 0], 0.95)),
         "p": pr.p,

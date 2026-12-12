@@ -219,15 +219,15 @@ def agreement(
     }
     spearman = {}
     for a, b in itertools.combinations(metrics, 2):
-        da = np.nanmean(np.where(np.isfinite(deltas[a]), deltas[a], np.nan), axis=1)
-        db = np.nanmean(np.where(np.isfinite(deltas[b]), deltas[b], np.nan), axis=1)
         ok = (
             changed
             & np.all(np.isfinite(deltas[a]), axis=1)
             & np.all(np.isfinite(deltas[b]), axis=1)
         )
         if ok.sum() >= 3:
-            rho = sps.spearmanr(da[ok], db[ok]).statistic
+            da = np.mean(deltas[a][ok], axis=1)
+            db = np.mean(deltas[b][ok], axis=1)
+            rho = sps.spearmanr(da, db).statistic
             spearman[f"{a}|{b}"] = {"rho": float(rho), "n": int(ok.sum())}
         else:
             spearman[f"{a}|{b}"] = {"rho": None, "n": int(ok.sum())}

@@ -40,6 +40,8 @@ def group_sign_flip(
     gs = np.asarray(group_sums, dtype=float)
     if gs.ndim != 1 or gs.size == 0 or not np.all(np.isfinite(gs)):
         raise StatsError("group sums must be a non-empty finite 1-D array")
+    if gs.size < 2:
+        raise StatsError(f"group sign-flip needs at least 2 groups, got {gs.size}")
     if n_total <= 0:
         raise StatsError("n_total must be positive")
     if n_resamples <= 0 or batch <= 0 or n_resamples % batch != 0:
