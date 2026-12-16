@@ -22,6 +22,8 @@ DECODE_ERRORS = (UnidentifiedImageError, OSError, FileNotFoundError)  # D-101
 REQUIRED_MODE = "L"  # 8-bit greyscale; anything else raises (spec C7)
 REQUIRED_FIELDS = ("findings", "impression", "img_frontal")  # register #5; decided, D-182
 VIEWS = "frontal_only"  # register #6; decided, D-251
+VIEWS_TWO_VIEW = "frontal_plus_lateral_optional"  # ablation A27 (D-252)
+VALID_VIEWS = (VIEWS, VIEWS_TWO_VIEW)
 
 
 class CohortError(RuntimeError):
@@ -44,6 +46,13 @@ class Case:
     frontal_height: int
     lateral_bytes_sha256: str | None
     lateral_pixel_sha256: str | None
+    lateral: bytes | None = None
+    lateral_width: int | None = None
+    lateral_height: int | None = None
+
+    @property
+    def has_lateral(self) -> bool:
+        return self.lateral is not None
 
 
 @dataclass(frozen=True)
@@ -100,11 +109,17 @@ def build_cohort(rows: Iterable[Mapping[str, Any]]) -> CohortResult:
         funnel["decodable"] += 1
         lat_bytes = r.get("img_lateral")
         lat_b_sha = lat_p_sha = None
+        lat_payload: bytes | None = None
+        lat_w: int | None = None
+        lat_h: int | None = None
         if lat_bytes is not None:
             funnel["with_lateral"] += 1
             lat_b_sha = bytes_sha256(lat_bytes)
             try:
-                lat_p_sha = pixel_sha256(_open_image(lat_bytes))
+                lat_img = _open_image(lat_bytes)
+                lat_p_sha = pixel_sha256(lat_img)
+                lat_payload = lat_bytes
+                lat_w, lat_h = lat_img.size
             except DECODE_ERRORS as e:
                 lateral_failures.append({"uid": uid, "reason": f"{type(e).__name__}: {e}"})
         impression = model_input_text(r["impression"])
@@ -124,6 +139,9 @@ def build_cohort(rows: Iterable[Mapping[str, Any]]) -> CohortResult:
                 frontal_height=img.size[1],
                 lateral_bytes_sha256=lat_b_sha,
                 lateral_pixel_sha256=lat_p_sha,
+                lateral=lat_payload,
+                lateral_width=lat_w,
+                lateral_height=lat_h,
             )
         )
     return CohortResult(cases, funnel, excluded, lateral_failures)
@@ -139,4 +157,17 @@ def verify_frontal(data: bytes, bytes_sha: str, pixel_sha: str) -> Image.Image:
         raise CohortError(f"frontal no longer decodes: {e}") from e
     if pixel_sha256(img) != pixel_sha:
         raise CohortError("frontal pixel hash differs from split.csv")
+    return img
+
+
+def verify_lateral(data: bytes, bytes_sha: str, pixel_sha: str) -> Image.Image:
+    """Verify a lateral image against its byte and pixel hashes (ablation A27, D-252)."""
+    if bytes_sha256(data) != bytes_sha:
+        raise CohortError("lateral byte hash differs from expected")
+    try:
+        img = _open_image(data)
+    except DECODE_ERRORS as e:
+        raise CohortError(f"lateral no longer decodes: {e}") from e
+    if pixel_sha256(img) != pixel_sha:
+        raise CohortError("lateral pixel hash differs from expected")
     return img

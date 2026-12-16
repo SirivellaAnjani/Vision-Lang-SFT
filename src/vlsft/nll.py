@@ -38,12 +38,24 @@ from typing import Any
 from vlsft import manifest, runs, schema
 from vlsft import model as M
 from vlsft import noimg_template as NT
+from vlsft.data import cohort
 
 REPO = Path(__file__).resolve().parents[2]
 CONDITIONS = ("real", "no_image", "opposite_label", "same_label")  # D-056; donors: D-255
 DONOR_CONDITIONS = ("opposite_label", "same_label")
 SLICES = {"V": ("V",), "R": ("R",), "T10": ("T10",), "T20": ("T20",), "T": ("T20", "T10")}
 GRID_HEADER = ("case_id", "t", "h", "w", "n_image_tokens")
+GRID_HEADER_TWO_VIEW = (
+    "case_id",
+    "n_views",
+    "t",
+    "h",
+    "w",
+    "lat_t",
+    "lat_h",
+    "lat_w",
+    "n_image_tokens",
+)
 log = logging.getLogger("nll")
 
 
@@ -73,17 +85,38 @@ def variant_code(cond: str) -> str:
     return schema.CONDITION_TO_VARIANT[cond]
 
 
-def grid_record(row: Any, batch: Mapping[str, Any], image_pad_id: int) -> list[Any]:
-    """D-255 item 3: the batch's ``image_grid_thw`` (t, h, w) and its image-token count."""
+def grid_record(
+    row: Any, batch: Mapping[str, Any], image_pad_id: int, *, two_view: bool = False
+) -> list[Any]:
+    """D-255 item 3: the batch's ``image_grid_thw`` and its image-token count.
+
+    Under ``two_view=True`` (A27, D-252), records ``n_views``, frontal ``(t, h, w)``, and
+    optional lateral ``(lat_t, lat_h, lat_w)`` alongside total ``n_image_tokens``.
+    """
     g = batch.get("image_grid_thw")
     n_tok = int((batch["input_ids"] == image_pad_id).sum())
+    if not two_view:
+        if g is None:
+            return [row["case_id"], "", "", "", n_tok]
+        t, h, w = (int(x) for x in g.reshape(-1, 3)[0].tolist())
+        return [row["case_id"], t, h, w, n_tok]
     if g is None:
-        return [row["case_id"], "", "", "", n_tok]
-    t, h, w = (int(x) for x in g.reshape(-1, 3)[0].tolist())
-    return [row["case_id"], t, h, w, n_tok]
+        return [row["case_id"], 0, "", "", "", "", "", "", n_tok]
+    grids = g.reshape(-1, 3).tolist()
+    n_v = len(grids)
+    ft, fh, fw = (int(x) for x in grids[0])
+    if n_v >= 2:
+        lt: Any = int(grids[1][0])
+        lh: Any = int(grids[1][1])
+        lw: Any = int(grids[1][2])
+    else:
+        lt = lh = lw = ""
+    return [row["case_id"], n_v, ft, fh, fw, lt, lh, lw, n_tok]
 
 
-def write_grid_csv(path: Path, rows: Iterable[Sequence[Any]]) -> None:
+def write_grid_csv(
+    path: Path, rows: Iterable[Sequence[Any]], *, header: Sequence[str] = GRID_HEADER
+) -> None:
     """Write ``grid.csv`` atomically once without overwriting an existing file (D-255 item 3)."""
     if path.exists():
         raise FileExistsError(path)
@@ -91,7 +124,7 @@ def write_grid_csv(path: Path, rows: Iterable[Sequence[Any]]) -> None:
     try:
         with tmp.open("x", encoding="utf-8", newline="") as fh:
             gw = csv.writer(fh, lineterminator="\n")
-            gw.writerow(GRID_HEADER)
+            gw.writerow(header)
             gw.writerows(rows)
         tmp.replace(path)
     except BaseException:
@@ -101,10 +134,15 @@ def write_grid_csv(path: Path, rows: Iterable[Sequence[Any]]) -> None:
 
 def check_image_content(batch: Mapping[str, Any], n_images: int, image_pad_id: int) -> None:
     """Every F5 batch: an image row carries pixels and image tokens, a no-image row neither."""
-    pixels = batch.get("pixel_values") is not None or batch.get("image_grid_thw") is not None
+    g = batch.get("image_grid_thw")
+    pixels = batch.get("pixel_values") is not None or g is not None
     pads = bool((batch["input_ids"] == image_pad_id).any())
     if n_images and not (pixels and pads):
         raise InputCheckError(f"image row without pixels/image tokens ({pixels=}, {pads=})")
+    if n_images and g is not None and int(g.reshape(-1, 3).shape[0]) != n_images:
+        raise InputCheckError(
+            f"image_grid_thw has {int(g.reshape(-1, 3).shape[0])} rows for {n_images} image(s)"
+        )
     if not n_images and (pixels or pads):
         raise InputCheckError(f"no-image row reached the model with ({pixels=}, {pads=})")
 
@@ -126,6 +164,7 @@ def per_case_nll(
     amp: bool = True,
     check: Callable[[Mapping[str, Any], Mapping[str, Any]], None] | None = None,
     grid: list[list[Any]] | None = None,
+    two_view: bool = False,
 ) -> list[tuple[float, int]]:
     """(summed NLL in nats, target-token count) per row, in row order, model in eval mode.
     ``check(row, batch)`` runs on each collated batch before the model (C-1 for no-image)."""
@@ -144,7 +183,7 @@ def per_case_nll(
             if check is not None:
                 check(r, batch)
             if grid is not None:
-                grid.append(grid_record(r, batch, pad_id))
+                grid.append(grid_record(r, batch, pad_id, two_view=two_view))
             labels = batch.pop("labels").to(device)
             batch = {k: v.to(device) if hasattr(v, "to") else v for k, v in batch.items()}
             with torch.no_grad(), autocast(device, amp):
@@ -249,9 +288,17 @@ def nll_job(
     dtype = dtype or torch.bfloat16
     amp = True  # matches the Trainer's eval forward (bf16 autocast; generation_autocast_choice.md)
     cond = resolve_condition(arm, condition)
+    views = (
+        cfg.get("data.views")
+        if hasattr(cfg, "entries") and "data.views" in cfg.entries
+        else M.views_for(arm)
+    )
+    two_view = views == cohort.VIEWS_TWO_VIEW
     own = cond == own_condition(arm)
     base = slice_ if own else f"{slice_}-{variant_code(cond)}"
     donor = cond in DONOR_CONDITIONS
+    if two_view and donor:
+        raise SystemExit(f"--condition {cond} is out of scope for two-view A27 (D-252)")
     if donor and (donor_of is None or donor_pool is None or donor_map_sha is None):
         raise SystemExit(f"--condition {cond} needs --donor-map (D-039 map, D-255 item 2)")
     tag = train_meta.get("variant")
@@ -272,6 +319,7 @@ def nll_job(
         "autocast_bf16": amp,
         "condition": cond,
         "arm_own_condition": own,
+        "views": views,
         **({"run_kind": run_kind} if run_kind is not None else {}),
         **({"merger_lr": merger_lr} if merger_lr is not None else {}),
     }
@@ -294,6 +342,7 @@ def nll_job(
             extra_meta={
                 "input_condition": cond,
                 "arm_own_condition": own,
+                "views": views,
                 **({"run_kind": run_kind} if run_kind is not None else {}),
                 **({"merger_lr": merger_lr} if merger_lr is not None else {}),
             },
@@ -303,7 +352,7 @@ def nll_job(
         if noimg:  # C-1: every input checked before any model loads, then again per checkpoint
             check = noimg_checker(proc, cases)
             coll = M.collator(proc)
-            for r in M.iter_rows(cases, arm, cond):
+            for r in M.iter_rows(cases, arm, cond, views=views):
                 check(r, coll([M.RowDataset([r])[0]]))
             log.info("no-image template check passed on %d inputs (%s)", len(cases), NT.GOLDEN_NAME)
             summary["noimg_template"] = NT.GOLDEN_NAME
@@ -318,9 +367,10 @@ def nll_job(
                 from vlsft.donor_rows import iter_donor_rows
 
                 return iter_donor_rows(cases, arm, donor_of, donor_pool)
-            return M.iter_rows(cases, arm, cond)
+            return M.iter_rows(cases, arm, cond, views=views)
 
         wrote_grid = False
+        grid_header = GRID_HEADER_TWO_VIEW if two_view else GRID_HEADER
         with (folder / "nll.csv").open("x", encoding="utf-8", newline="") as fh:
             w = csv.writer(fh, lineterminator="\n")
             w.writerow(["step", "case_id", "nll_sum", "n_tokens"])
@@ -342,9 +392,10 @@ def nll_job(
                     amp=amp,
                     check=check,
                     grid=None if wrote_grid else grid,
+                    two_view=two_view,
                 )
                 if not wrote_grid and grid:
-                    write_grid_csv(folder / "grid.csv", grid)
+                    write_grid_csv(folder / "grid.csv", grid, header=grid_header)
                     wrote_grid = True
                 for c, (x, tok) in zip(cases, pairs, strict=True):
                     w.writerow([step, c.uid, repr(x), tok])
@@ -395,7 +446,9 @@ def main(argv: list[str] | None = None) -> int:
     from vlsft.generate import resolve_train_run
 
     _, run_kind, merger_lr = resolve_train_run(cfg, a.train_run, train_meta)
-    resolve_condition(arm, a.condition)  # refuse before loading data
+    cond = resolve_condition(arm, a.condition)  # refuse before loading data
+    if cfg.peek("data.views") == cohort.VIEWS_TWO_VIEW and cond in DONOR_CONDITIONS:
+        raise SystemExit(f"--condition {cond}: donor conditions are out of scope for A27 (D-252)")
     slices = SLICES[a.slice]
     donor_of = pool = sha = None
     if a.condition in DONOR_CONDITIONS:

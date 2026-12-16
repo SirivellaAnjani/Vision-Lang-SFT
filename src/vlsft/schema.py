@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 1
+SCHEMA_VERSION_TWO_VIEW = 2  # ablation A27 (D-252): adds lateral_image_id and n_views
+SUPPORTED_SCHEMA_VERSIONS = (SCHEMA_VERSION, SCHEMA_VERSION_TWO_VIEW)
 
 # C-1 hooks (plan §5 v5 box) plus no_image (planning/nice_to_have.md l.242).
 INPUT_CONDITIONS = frozenset(
@@ -55,6 +57,15 @@ GENERATION_FIELDS: Mapping[str, tuple[type, ...]] = {
     "decoding": (dict,),
     "seconds": (float, int),
 }
+GENERATION_FIELDS_V2: Mapping[str, tuple[type, ...]] = {
+    **GENERATION_FIELDS,
+    "lateral_image_id": (str, _NONE),
+    "n_views": (int,),
+}
+FIELDS_BY_VERSION: Mapping[int, Mapping[str, tuple[type, ...]]] = {
+    SCHEMA_VERSION: GENERATION_FIELDS,
+    SCHEMA_VERSION_TWO_VIEW: GENERATION_FIELDS_V2,
+}
 
 
 class SchemaError(ValueError):
@@ -68,18 +79,22 @@ def _type_ok(value: Any, allowed: tuple[type, ...]) -> bool:
 
 
 def validate_generation_row(row: Mapping[str, Any]) -> None:
+    if "schema_version" not in row:
+        raise SchemaError("missing fields ['schema_version']")
+    sv = row["schema_version"]
+    if not _type_ok(sv, (int,)) or sv not in FIELDS_BY_VERSION:
+        raise SchemaError(
+            f"schema_version {sv!r}; this code reads {list(SUPPORTED_SCHEMA_VERSIONS)}"
+        )
+    spec = FIELDS_BY_VERSION[sv]
     fields = set(row)
-    unknown = fields - set(GENERATION_FIELDS)
-    missing = set(GENERATION_FIELDS) - fields
+    unknown = fields - set(spec)
+    missing = set(spec) - fields
     if unknown:
         raise SchemaError(f"unknown fields {sorted(unknown)}")
     if missing:
         raise SchemaError(f"missing fields {sorted(missing)}")
-    if row["schema_version"] != SCHEMA_VERSION:
-        raise SchemaError(
-            f"schema_version {row['schema_version']!r}; this code reads {SCHEMA_VERSION}"
-        )
-    for name, allowed in GENERATION_FIELDS.items():
+    for name, allowed in spec.items():
         if not _type_ok(row[name], allowed):
             raise SchemaError(f"{name}: {type(row[name]).__name__} not allowed")
     if row["split"] not in SPLITS:
@@ -102,6 +117,27 @@ def validate_generation_row(row: Mapping[str, Any]) -> None:
         raise SchemaError("flipped is true exactly when input_condition is flipped")
     if (condition == "medoid") != (row["medoid_id"] is not None):
         raise SchemaError("medoid_id is set exactly when input_condition is medoid")
+    if sv == SCHEMA_VERSION_TWO_VIEW:
+        n_views = row["n_views"]
+        if n_views not in (0, 1, 2):
+            raise SchemaError(f"n_views {n_views!r} must be 0, 1, or 2")
+        if condition == "no_image":
+            if row["frontal_image_id"] is not None or row["lateral_image_id"] is not None:
+                raise SchemaError(
+                    "no_image v2 row must have null frontal_image_id/lateral_image_id"
+                )
+            if n_views != 0:
+                raise SchemaError(f"no_image v2 row must have n_views=0, got {n_views}")
+        elif condition == "real":
+            if row["frontal_image_id"] is None:
+                raise SchemaError("real v2 row must have non-null frontal_image_id")
+            want_views = 2 if row["lateral_image_id"] is not None else 1
+            if n_views != want_views:
+                raise SchemaError(f"real v2 row n_views={n_views}, expected {want_views}")
+        else:
+            raise SchemaError(
+                f"schema_version 2 supports only 'real'/'no_image' (D-252), got {condition!r}"
+            )
 
 
 def write_generations(path: Path, rows: Iterable[Mapping[str, Any]]) -> int:

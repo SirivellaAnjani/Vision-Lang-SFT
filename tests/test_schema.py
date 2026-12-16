@@ -64,7 +64,35 @@ def test_unknown_and_missing_fields_raise() -> None:
 
 def test_wrong_version_raises() -> None:
     with pytest.raises(SchemaError, match="schema_version"):
+        validate_generation_row(row(schema_version=99))
+
+
+def test_v2_two_view_rows_validate_and_reject_inconsistent() -> None:
+    v2_two = row(schema_version=2, lateral_image_id="lat_sha_1", n_views=2)
+    v2_one = row(schema_version=2, lateral_image_id=None, n_views=1)
+    v2_noimg = row(
+        schema_version=2,
+        input_condition="no_image",
+        frontal_image_id=None,
+        lateral_image_id=None,
+        n_views=0,
+    )
+    for r in (v2_two, v2_one, v2_noimg):
+        validate_generation_row(r)
+    with pytest.raises(SchemaError, match="missing fields"):
         validate_generation_row(row(schema_version=2))
+    with pytest.raises(SchemaError, match="n_views"):
+        validate_generation_row(row(schema_version=2, lateral_image_id="lat_sha_1", n_views=1))
+    with pytest.raises(SchemaError, match="no_image"):
+        validate_generation_row(
+            row(
+                schema_version=2,
+                input_condition="no_image",
+                frontal_image_id=None,
+                lateral_image_id="lat_sha_1",
+                n_views=0,
+            )
+        )
 
 
 @pytest.mark.parametrize("condition", sorted(INPUT_CONDITIONS))

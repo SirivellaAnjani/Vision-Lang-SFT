@@ -28,6 +28,7 @@ from vlsft import donor_maps, donor_rows, manifest, nll, runs, schema
 from vlsft import model as M
 from vlsft import noimg_template as NT
 from vlsft.config import override
+from vlsft.data import cohort
 
 REPO = Path(__file__).resolve().parents[2]
 CONDITIONS = ("real", "no_image", "medoid", *nll.DONOR_CONDITIONS)
@@ -263,6 +264,7 @@ def generate(
     *,
     amp: bool = False,
     check: Callable[[Mapping[str, Any], Any], None] | None = None,
+    two_view: bool = False,
 ) -> list[dict[str, Any]]:
     """Greedy, one case at a time. Every input passes D-209's check (always on), then
     ``check(row, enc)`` if given, before the model sees it."""
@@ -278,7 +280,7 @@ def generate(
         n_image_tokens = d209(r, enc)
         if check is not None:
             check(r, enc)
-        grid = nll.grid_record(r, enc, pad_id)
+        grid = nll.grid_record(r, enc, pad_id, two_view=two_view)
         enc = enc.to(device)
         t0 = time.perf_counter()
         with torch.no_grad(), amp_context(device, amp):
@@ -312,6 +314,7 @@ def generation_rows(
     medoid: Any | None = None,
     donor_of: Mapping[str, str] | None = None,
     donor_pool: Mapping[str, Any] | None = None,
+    two_view: bool = False,
 ) -> list[dict[str, Any]]:
     if (condition == "medoid") != (medoid is not None):
         raise MedoidMismatch("the medoid case is given exactly for the medoid condition")
@@ -322,6 +325,10 @@ def generation_rows(
         )
     if not is_donor and (donor_of is not None or donor_pool is not None):
         raise donor_rows.DonorRowError("donor_of/donor_pool are only for donor conditions")
+    if two_view and condition not in ("real", "no_image"):
+        raise ValueError(
+            f"two-view generation supports only real/no_image (D-252), got {condition!r}"
+        )
 
     def donor_case(c: Any) -> Any | None:
         if not is_donor:
@@ -349,32 +356,45 @@ def generation_rows(
             input_cond = condition
             donor_pass = None
             donor_id = None
-        rows.append(
-            {
-                "schema_version": schema.SCHEMA_VERSION,
-                "run_id": run_id,
-                "parent_run": parent_run,
-                "checkpoint": checkpoint,
-                "arm": arm,
-                "seed": seed,
-                "case_id": str(c.uid),
-                "split": split,
-                "input_condition": input_cond,
-                "donor_pass": donor_pass,
-                "donor_case_id": donor_id,
-                "frontal_image_id": image_id,
-                "flipped": False,
-                "medoid_id": None if medoid is None else str(medoid.uid),
-                "output": o["output"],
-                "n_new_tokens": len(o["ids"]),
-                "hit_cap": o["hit_cap"],
-                "starts_with_impression_prefix": (
-                    o["output"].lstrip().lower().startswith("impression:")
-                ),
-                "decoding": dict(dec),
-                "seconds": o["seconds"],
-            }
-        )
+        rec: dict[str, Any] = {
+            "schema_version": (
+                schema.SCHEMA_VERSION_TWO_VIEW if two_view else schema.SCHEMA_VERSION
+            ),
+            "run_id": run_id,
+            "parent_run": parent_run,
+            "checkpoint": checkpoint,
+            "arm": arm,
+            "seed": seed,
+            "case_id": str(c.uid),
+            "split": split,
+            "input_condition": input_cond,
+            "donor_pass": donor_pass,
+            "donor_case_id": donor_id,
+            "frontal_image_id": image_id,
+            "flipped": False,
+            "medoid_id": None if medoid is None else str(medoid.uid),
+            "output": o["output"],
+            "n_new_tokens": len(o["ids"]),
+            "hit_cap": o["hit_cap"],
+            "starts_with_impression_prefix": (
+                o["output"].lstrip().lower().startswith("impression:")
+            ),
+            "decoding": dict(dec),
+            "seconds": o["seconds"],
+        }
+        if two_view:
+            has_lat = bool(getattr(c, "has_lateral", False))
+            if condition == "real" and has_lat:
+                if c.lateral_bytes_sha256 is None:
+                    raise ValueError(
+                        f"case {c.uid}: has_lateral is True but lateral_bytes_sha256 is None"
+                    )
+                lat_id: str | None = str(c.lateral_bytes_sha256)
+            else:
+                lat_id = None
+            rec["lateral_image_id"] = lat_id
+            rec["n_views"] = 0 if condition == "no_image" else (2 if lat_id is not None else 1)
+        rows.append(rec)
     return rows
 
 
@@ -488,6 +508,14 @@ def gen_job(
         raise MedoidMismatch("a medoid pass needs load_medoid's (case, record), and only it")
     if condition not in CONDITIONS:
         raise ValueError(f"unsupported condition {condition!r}; expected {CONDITIONS}")
+    views = (
+        cfg.get("data.views")
+        if hasattr(cfg, "entries") and "data.views" in cfg.entries
+        else M.views_for(arm)
+    )
+    two_view = views == cohort.VIEWS_TWO_VIEW
+    if two_view and condition not in ("real", "no_image"):
+        raise ValueError(f"two-view A27 supports only real/no_image (D-252), got {condition!r}")
     is_donor = condition in nll.DONOR_CONDITIONS
     if is_donor and (donor_of is None or donor_pool is None or donor_map_sha is None):
         raise donor_rows.DonorRowError("a donor pass needs donor_of, donor_pool, and donor_map_sha")
@@ -523,7 +551,7 @@ def gen_job(
         if is_donor:
             assert donor_map_sha is not None
             inputs = {**inputs, f"donor_map_{condition}.csv": donor_map_sha}
-        extra_meta: dict[str, Any] = {"run_kind": run_kind, "merger_lr": actual_mlr}
+        extra_meta: dict[str, Any] = {"run_kind": run_kind, "merger_lr": actual_mlr, "views": views}
         if is_donor:
             extra_meta.update(
                 {
@@ -555,7 +583,7 @@ def gen_job(
         check = None
         if noimg:  # C-1: every input checked before any generation, then again in the loop
             check = noimg_checker(proc, cases)
-            for r in M.iter_rows(cases, arm, condition):
+            for r in M.iter_rows(cases, arm, condition, views=views):
                 check(r, encode(proc, r))
             log.info("no-image template check passed on %d inputs (%s)", len(cases), NT.GOLDEN_NAME)
         m_case = None
@@ -573,7 +601,7 @@ def gen_job(
             assert donor_of is not None and donor_pool is not None
             row_iter = donor_rows.iter_donor_rows(cases, arm, donor_of, donor_pool)
         else:
-            row_iter = M.iter_rows(cases, arm, condition, medoid=m_case)
+            row_iter = M.iter_rows(cases, arm, condition, medoid=m_case, views=views)
         outs = generate(
             model,
             proc,
@@ -582,10 +610,15 @@ def gen_job(
             dec,
             amp=amp,
             check=check,
+            two_view=two_view,
         )
         grid_rows = [o["grid"] for o in outs if "grid" in o]
         if grid_rows:
-            nll.write_grid_csv(folder / "grid.csv", grid_rows)
+            nll.write_grid_csv(
+                folder / "grid.csv",
+                grid_rows,
+                header=nll.GRID_HEADER_TWO_VIEW if two_view else nll.GRID_HEADER,
+            )
         rows = generation_rows(
             run_id=run_id,
             parent_run=parent_run,
@@ -600,6 +633,7 @@ def gen_job(
             medoid=m_case,
             donor_of=donor_of,
             donor_pool=donor_pool,
+            two_view=two_view,
         )
         schema.write_generations(folder / "generations.jsonl", rows)
         summary: dict[str, Any] = {
@@ -610,6 +644,16 @@ def gen_job(
             "empty": sum(not r["output"].strip() for r in rows),
             "autocast_bf16": amp,
             "repetition_penalty": dec["repetition_penalty"],
+            "views": views,
+            **(
+                {
+                    "n_two_view": sum(r["n_views"] == 2 for r in rows),
+                    "n_one_view": sum(r["n_views"] == 1 for r in rows),
+                    "n_zero_view": sum(r["n_views"] == 0 for r in rows),
+                }
+                if two_view
+                else {}
+            ),
             **(extra or {}),
             "run_kind": run_kind,
             "merger_lr": actual_mlr,
@@ -705,6 +749,10 @@ def main(argv: list[str] | None = None) -> int:
     is_donor = condition in nll.DONOR_CONDITIONS
     if condition in ("real", "medoid", *nll.DONOR_CONDITIONS) and not M.arm_has_image(arm):
         raise SystemExit(f"--condition {condition}: arm {arm} has no image input (D-054)")
+    if cfg.peek("data.views") == cohort.VIEWS_TWO_VIEW and condition not in ("real", "no_image"):
+        raise SystemExit(
+            f"--condition {condition}: two-view arm {arm} supports only real/no_image (D-252)"
+        )
     if is_donor:
         if SPLIT_OF_SLICE[a.slice] != "T":
             raise SystemExit("donor conditions run on the test split (T10, T20, or T; D-039)")

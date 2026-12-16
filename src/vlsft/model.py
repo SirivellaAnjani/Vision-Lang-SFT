@@ -28,8 +28,8 @@ from vlsft.data import cohort, source
 MODEL_NAME = "Qwen2.5-VL-3B-Instruct"
 MERGER_SUFFIX = "visual.merger"
 IMAGE_PAD = "<|image_pad|>"
-# P4a for the 3B (D-093; guide P4): LoRA r16 on the 7 LM linears, plus A1's merger copy.
-EXPECTED_3B = {"Bt": 29_933_568, "A1": 66_642_176}
+# P4a for the 3B (D-093; guide P4): LoRA r16 on the 7 LM linears, plus A1/A27's merger copy.
+EXPECTED_3B = {"Bt": 29_933_568, "A1": 66_642_176, "A27": 66_642_176}
 
 
 class ModelCheckError(RuntimeError):
@@ -80,7 +80,32 @@ def load_cases(
 
 
 def arm_has_image(arm: str) -> bool:
-    return arm == "A1"
+    return arm in ("A1", "A27")
+
+
+def views_for(arm: str, views: str | None = None) -> str:
+    """Resolve ``data.views`` for an arm: ``frontal_plus_lateral_optional`` for A27 (D-252)."""
+    if views is not None:
+        if views not in cohort.VALID_VIEWS:
+            raise ModelCheckError(f"unknown data.views {views!r}; allowed {cohort.VALID_VIEWS}")
+        return views
+    return cohort.VIEWS_TWO_VIEW if arm == "A27" else cohort.VIEWS
+
+
+def _case_images(c: cohort.Case, *, views: str, medoid: cohort.Case | None) -> list[Any]:
+    from PIL import Image
+
+    if medoid is not None:
+        return [Image.open(io.BytesIO(medoid.frontal))]
+    imgs = [Image.open(io.BytesIO(c.frontal))]
+    if views == cohort.VIEWS_TWO_VIEW:
+        if c.lateral is not None:
+            imgs.append(Image.open(io.BytesIO(c.lateral)))
+        elif c.lateral_bytes_sha256 is not None:
+            raise cohort.CohortError(
+                f"uid {c.uid}: lateral image present in parquet but failed decode"
+            )
+    return imgs
 
 
 def make_rows(
@@ -89,21 +114,20 @@ def make_rows(
     condition: str | None = None,
     *,
     medoid: cohort.Case | None = None,
+    views: str | None = None,
 ) -> list[dict[str, Any]]:
     """M1's row builder; the only arm difference is the image (D-116). ``medoid`` condition
-    (D-149, D-185): every case gets the medoid case's frontal and ``medoid_id`` = its uid."""
-    from PIL import Image
-
+    (D-149, D-185): every case gets the medoid case's frontal and ``medoid_id`` = its uid.
+    Under ``frontal_plus_lateral_optional`` (A27, D-252), ``real`` rows carry
+    ``[frontal, lateral]`` when lateral exists and ``[frontal]`` otherwise."""
     has_image = arm_has_image(arm)
+    resolved_views = views_for(arm, views)
     condition = condition or ("real" if has_image else "no_image")
     if (condition == "medoid") != (medoid is not None):
         raise ModelCheckError("the medoid case is given exactly for the medoid condition")
+    if resolved_views == cohort.VIEWS_TWO_VIEW and condition == "medoid":
+        raise ModelCheckError("medoid condition is out of scope for two-view A27 (D-252)")
     with_image = condition in ("real", "medoid")
-
-    def image_of(c: cohort.Case) -> Any:
-        if not with_image:
-            return None
-        return Image.open(io.BytesIO(medoid.frontal if medoid is not None else c.frontal))
 
     rows = [
         prompts.build_row(
@@ -111,13 +135,13 @@ def make_rows(
             findings=c.findings,
             impression=c.impression,
             condition=condition,
-            image=image_of(c),
+            images=_case_images(c, views=resolved_views, medoid=medoid) if with_image else None,
             arm_has_image=has_image,
             medoid_id=None if medoid is None else medoid.uid,
         )
         for c in cases
     ]
-    prompts.check_rows(rows)
+    prompts.check_rows(rows, views=resolved_views)
     return rows
 
 
@@ -127,26 +151,56 @@ def iter_rows(
     condition: str | None = None,
     *,
     medoid: cohort.Case | None = None,
+    views: str | None = None,
 ) -> Iterator[dict[str, Any]]:
-    """Rows one case at a time, so at most one decoded X-ray is held (a full-size frontal is
+    """Rows one case at a time, so at most one decoded X-ray study is held (a full-size frontal is
     ~5 MB once PIL decodes it; ~2,000 kept rows would hold ~10 GB) [inferred arithmetic]."""
     for c in cases:
-        yield make_rows([c], arm, condition, medoid=medoid)[0]
+        yield make_rows([c], arm, condition, medoid=medoid, views=views)[0]
 
 
 class CaseDataset:
     """The training/eval dataset: each fetch builds a fresh row from the case (image opened from
     bytes then), so neither the main process nor a loader worker keeps decoded images."""
 
-    def __init__(self, cases: Sequence[cohort.Case], arm: str, condition: str | None = None):
-        self.cases, self.arm, self.condition = list(cases), arm, condition
-        make_rows(self.cases[:1], arm, condition)  # fail early on a prompt-rule break
+    def __init__(
+        self,
+        cases: Sequence[cohort.Case],
+        arm: str,
+        condition: str | None = None,
+        *,
+        views: str | None = None,
+    ):
+        self.cases = list(cases)
+        self.arm = arm
+        self.condition = condition
+        self.views = views_for(arm, views)
+        sample: list[cohort.Case] = []
+        if self.cases:
+            if self.views == cohort.VIEWS_TWO_VIEW:
+                bad_lat = [
+                    c.uid
+                    for c in self.cases
+                    if c.lateral is None and c.lateral_bytes_sha256 is not None
+                ]
+                if bad_lat:
+                    raise cohort.CohortError(
+                        f"lateral image present in parquet but failed decode for uid(s) "
+                        f"{bad_lat[:5]}; refusing silent 1-view fallback (D-252)"
+                    )
+            sample.append(self.cases[0])
+            if self.views == cohort.VIEWS_TWO_VIEW:
+                first_has = self.cases[0].has_lateral
+                other = next((c for c in self.cases[1:] if c.has_lateral != first_has), None)
+                if other is not None:
+                    sample.append(other)
+        make_rows(sample, arm, condition, views=self.views)  # fail early on a prompt-rule break
 
     def __len__(self) -> int:
         return len(self.cases)
 
     def __getitem__(self, i: int) -> dict[str, Any]:
-        r = make_rows([self.cases[i]], self.arm, self.condition)[0]
+        r = make_rows([self.cases[i]], self.arm, self.condition, views=self.views)[0]
         return {"prompt": r["prompt"], "completion": r["completion"], "images": r["images"]}
 
 

@@ -27,6 +27,7 @@ import json
 import logging
 import math
 import os
+import re
 import statistics
 import sys
 import time
@@ -64,6 +65,7 @@ TRAIN_KEYS = (
     "adapter.family",
     "data.source.local_dir",
     "data.source.shard_sha256",
+    "data.views",
     "frozen.split",
     "lora.alpha",
     "lora.bias",
@@ -111,7 +113,7 @@ def require_train_keys(cfg: Config, step: str) -> None:
 
 
 def stage_for(phase: str) -> str:
-    if phase.startswith("abl"):
+    if phase.startswith("abl") or re.fullmatch(r"a\d+[a-z]?", phase):
         return "ablation"
     if phase.startswith("x"):
         return "pilot"
@@ -136,6 +138,23 @@ def require_one_gpu() -> None:
 
 
 def load_cfg(arm: str, stage: str = "pilot", pilot: bool = True) -> Config:
+    if arm == "A27":
+        from vlsft.data import cohort
+
+        if stage != "ablation" or pilot:
+            raise SystemExit("arm A27 is ablation-only (D-052, D-252): use stage='ablation'")
+        cfg = load_config(
+            CONFIGS / "base.yaml", CONFIGS / "arms" / "A1.yaml", stage="ablation", pilot=False
+        )
+        override(cfg, "arm.label", "A27", "ablation A27 two-view arm (D-252)")
+        override(
+            cfg,
+            "data.views",
+            cohort.VIEWS_TWO_VIEW,
+            "ablation A27 frontal+lateral where available (D-252)",
+        )
+        override(cfg, "passes.medoid", False, "ablation A27: real and no_image only (D-252)")
+        return cfg
     return load_config(
         CONFIGS / "base.yaml", CONFIGS / "arms" / f"{arm}.yaml", stage=stage, pilot=pilot
     )
@@ -161,6 +180,13 @@ def job_config(train_folder: Path) -> tuple[Config, Path, str, int, dict[str, An
     for key in LOADING_KEYS:
         if _value(resolved[key]) != cfg.peek(key):
             raise SystemExit(f"{key} differs between the repo config and {train_folder.name}")
+    if "data.views" in resolved:
+        if _value(resolved["data.views"]) != cfg.peek("data.views"):
+            raise SystemExit(f"data.views differs between the repo config and {train_folder.name}")
+    elif meta["arm"] == "A27":
+        raise SystemExit(
+            f"data.views missing from A27 run {train_folder.name}/config.resolved.yaml"
+        )
     return cfg, train_folder.parent.parent, meta["arm"], int(meta["seed"]), meta
 
 
@@ -490,6 +516,7 @@ def train_job(
         determinism=determinism,
     )
     plan = dict(plan or steps_plan(len(train_cases), cfg))
+    views = cfg.get("data.views") if "data.views" in cfg.entries else M.views_for(arm)
     meta = {
         "run_id": run_id,
         "arm": arm,
@@ -498,11 +525,14 @@ def train_job(
         "variant": variant,
         "stage": cfg.get("run.stage"),
         "pilot": cfg.pilot,
+        "views": views,
         "lr": cfg.get("optim.lr"),
         "merger_lr": cfg.get("merger.lr"),
         "sched": cfg.get("sched.type"),
         "n_train": len(train_cases),
+        "n_train_two_view": sum(bool(getattr(c, "has_lateral", False)) for c in train_cases),
         "n_eval": len(eval_cases or []),
+        "n_eval_two_view": sum(bool(getattr(c, "has_lateral", False)) for c in (eval_cases or [])),
         "train_case_ids": [c.uid for c in train_cases],
         **plan,
     }
@@ -522,8 +552,8 @@ def train_job(
                 "placeholders.md (D-262)"
             )
         has_image = M.arm_has_image(arm)
-        train_ds = M.CaseDataset(train_cases, arm)  # rows built per fetch (memory)
-        eval_ds = M.CaseDataset(eval_cases, arm) if eval_cases else None
+        train_ds = M.CaseDataset(train_cases, arm, views=views)  # rows built per fetch (memory)
+        eval_ds = M.CaseDataset(eval_cases, arm, views=views) if eval_cases else None
         proc = M.load_processor(model_dir, cfg)
         model = M.load_model(model_dir, dtype, device)
         if cfg.get("merger.train"):
@@ -660,7 +690,7 @@ def train_job(
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m vlsft.train", description=__doc__.splitlines()[0])
-    p.add_argument("--arm", choices=("Bt", "A1"), required=True)
+    p.add_argument("--arm", choices=("Bt", "A1", "A27"), required=True)
     p.add_argument("--seed", type=int, required=True)
     p.add_argument("--lr", type=float, default=None, help="LoRA LR (default: optim.lr)")
     p.add_argument("--sched", choices=sorted(SCHEDULES), default=None)
@@ -674,6 +704,10 @@ def main(argv: list[str] | None = None) -> int:
     require_one_gpu()
     stage = stage_for(a.phase)
     pilot = stage in PILOT_STAGES
+    if a.arm == "A27" and stage != "ablation":
+        raise SystemExit(
+            f"arm A27 requires an ablation phase (e.g. --phase a27), got --phase {a.phase!r}"
+        )
     cfg = load_cfg(a.arm, stage, pilot)
     if not pilot:  # D-262: refuse in seconds, not hours into training
         require_train_keys(cfg, f"{a.phase} training")
@@ -687,8 +721,8 @@ def main(argv: list[str] | None = None) -> int:
         override(cfg, "merger.lr", a.merger_lr, "--merger-lr (D-055 sensitivity run)")
     if cfg.get("seeds.pilot").count(a.seed) == 0 and a.phase == "pilot":
         raise SystemExit(f"pilot runs use seeds.pilot {cfg.get('seeds.pilot')} (D-087)")
-    if cfg.get("seeds.main").count(a.seed) == 0 and a.phase == "main":
-        raise SystemExit(f"main runs use seeds.main {cfg.get('seeds.main')} (D-087, D-088)")
+    if cfg.get("seeds.main").count(a.seed) == 0 and (a.phase == "main" or a.arm == "A27"):
+        raise SystemExit(f"{a.phase} runs use seeds.main {cfg.get('seeds.main')} (D-087, D-088)")
     variant = a.variant or lr_tag(cfg.get("optim.lr")) + (
         "-const" if cfg.get("sched.type") == "constant" else ""
     )
@@ -702,6 +736,11 @@ def main(argv: list[str] | None = None) -> int:
     frozen.verify_model(model_dir, M.sha_file_of(model_dir))
     cases, inputs = M.load_cases(cfg, root, ["R", "V"])
     inputs = {**inputs, M.sha_file_of(model_dir).name: frozen.sha256_file(M.sha_file_of(model_dir))}
+    run_kind: str | None = None
+    if a.merger_lr is not None:
+        run_kind = "pre-registered sensitivity (D-055)"
+    elif a.arm == "A27":
+        run_kind = "ablation A27: frontal+lateral two-view (D-252)"
     folder, _, _ = train_job(
         cfg,
         root,
@@ -715,7 +754,7 @@ def main(argv: list[str] | None = None) -> int:
         eval_cases=cases["V"],
         inputs=inputs,
         report_to=[] if a.no_wandb else list(cfg.get("tracking.report_to")),
-        run_kind="pre-registered sensitivity (D-055)" if a.merger_lr is not None else None,
+        run_kind=run_kind,
     )
     if a.out_file:
         a.out_file.write_text(str(folder) + "\n", encoding="utf-8")

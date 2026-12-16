@@ -62,6 +62,8 @@ ALLOW_EXACT=(
   # Ablation A26 adaptive fine-tuning eval & analysis (D-229, D-230, D-232; aft_trace.jsonl and
   # aft_summary.json already listed above): numbers, epochs, run IDs, tables only; no report text.
   aft_eval_result.json aft_analysis_result.json aft_analysis_report.md
+  # Ablation A27 frontal+lateral two-view smoke, eval & analysis (D-252): numbers, IDs, tables only; no report text.
+  a27_smoke_summary.json a27_eval_result.json a27_analysis_result.json a27_analysis_report.md
 )
 ALLOW_GLOBS=('scores*.jsonl' '*_summary.txt' 'p*_result.json')
 # Never pushed, whatever the lists above say: report text, images or per-case dataset tables
@@ -83,7 +85,7 @@ fi
 SRC="$ROOT/$KIND/$ID"
 DEST="$RESULTS/$KIND/$ID"
 
-[[ -d "$RESULTS/.git" ]] || die "$RESULTS is not a git clone"
+[[ -d "$RESULTS/.git" || -f "$RESULTS/.git" ]] || die "$RESULTS is not a git clone/worktree"
 [[ -f "$RESULTS/.gitignore" ]] || die "$RESULTS/.gitignore is missing"
 for pat in "${REQUIRED_IGNORES[@]}"; do
   grep -qxF -- "$pat" "$RESULTS/.gitignore" || die "results .gitignore lacks '$pat'"

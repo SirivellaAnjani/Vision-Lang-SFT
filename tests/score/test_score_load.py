@@ -38,9 +38,34 @@ def two_case_file(tmp_path: Path, name: str, **over) -> Path:
 
 
 def test_wrong_schema_version_raises(tmp_path: Path) -> None:
-    p = write_jsonl(tmp_path / "g.jsonl", [gen_row(schema_version=2)])
+    p = write_jsonl(tmp_path / "g.jsonl", [gen_row(schema_version=99)])
     with pytest.raises(SchemaError, match="schema_version"):
         load.load_generation_files([p])
+
+
+def test_v2_two_view_generations_load_cleanly(tmp_path: Path) -> None:
+    rows = [
+        gen_row(
+            schema_version=2,
+            arm="A27",
+            case_id="CXR1",
+            frontal_image_id="front_sha_1",
+            lateral_image_id="lat_sha_1",
+            n_views=2,
+        ),
+        gen_row(
+            schema_version=2,
+            arm="A27",
+            case_id="CXR2",
+            frontal_image_id="front_sha_2",
+            lateral_image_id=None,
+            n_views=1,
+        ),
+    ]
+    p = write_jsonl(tmp_path / "g_v2.jsonl", rows)
+    loaded, infos = load.load_generation_files([p])
+    assert len(loaded) == 2 and infos[0].rows == 2
+    assert [r["n_views"] for r in loaded] == [2, 1]
 
 
 def test_duplicate_key_in_a_file_raises(tmp_path: Path) -> None:

@@ -112,3 +112,52 @@ def test_pixel_limits_take_effect_on_a_full_size_frontal(processor) -> None:
     img = Image.new("L", (2496, 2048), 128)
     out = processor.image_processor(images=[img], return_tensors="pt")
     assert out["image_grid_thw"].tolist() == [[1, 40, 48]]
+
+
+def test_mixed_two_view_and_one_view_batch_collates_cleanly(collator, processor) -> None:
+    """Ablation A27 (D-252): mixed [2-view, 1-view] batch collates with exact pad/label masks."""
+    from PIL import Image
+
+    from fixtures import synth
+
+    frontal_1 = Image.fromarray(synth.picture(3, (112, 84)), mode="L")
+    lateral_1 = Image.fromarray(synth.picture(4, (84, 112)), mode="L")
+    frontal_2 = Image.fromarray(synth.picture(5, (112, 84)), mode="L")
+
+    r_two = P.build_row(
+        case_id=1,
+        findings="Heart size normal. Lungs clear.",
+        impression="No acute disease.",
+        condition="real",
+        arm_has_image=True,
+        images=[frontal_1, lateral_1],
+    )
+    r_one = P.build_row(
+        case_id=2,
+        findings="Mild cardiomegaly.",
+        impression="Borderline heart size.",
+        condition="real",
+        arm_has_image=True,
+        images=[frontal_2],
+    )
+    batch = collator(
+        [
+            {k: r_two[k] for k in ("prompt", "completion", "images")},
+            {k: r_one[k] for k in ("prompt", "completion", "images")},
+        ]
+    )
+    assert batch["image_grid_thw"].shape[0] == 3  # 2 views + 1 view
+    want_pads = int(batch["image_grid_thw"].prod(-1).sum()) // 4
+    got_pads = int((batch["input_ids"] == PAD_ID).sum())
+    assert got_pads == want_pads
+
+    expected_targets = [
+        "No acute disease." + P.TARGET_SUFFIX,
+        "Borderline heart size." + P.TARGET_SUFFIX,
+    ]
+    for i, want in enumerate(expected_targets):
+        ids, labels = batch["input_ids"][i], batch["labels"][i]
+        sup = ids[labels != -100].tolist()
+        assert processor.tokenizer.decode(sup) == want
+        assert sup[-2:] == [IM_END_ID, NEWLINE_ID]
+        assert PAD_ID not in sup

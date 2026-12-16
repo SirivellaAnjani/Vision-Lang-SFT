@@ -52,11 +52,12 @@ ARM_SPECIFIC_KEYS = frozenset(
 )
 
 # Ablation-only switches and their only allowed value outside run.stage == "ablation" (C9, C13;
-# D-052; considerations A26, B66).
+# D-052, D-251/D-252; considerations A26, B66).
 ABLATION_ONLY_DEFAULTS: Mapping[str, Any] = {
     "lora.use_dora": False,
     "prompt.include_indication": False,
     "adapter.family": "lora",
+    "data.views": "frontal_only",
 }
 
 # The run ID is never part of the hashed config (C11; D-144).

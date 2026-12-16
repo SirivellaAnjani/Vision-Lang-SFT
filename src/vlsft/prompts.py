@@ -12,6 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from vlsft.data import cohort
 from vlsft.data.text import model_input_text
 
 # D-116: Van Veen et al. 2024, clin-summ @16648c7, byte for byte.
@@ -57,6 +58,7 @@ def build_row(
     impression: str,
     condition: str,
     image: Any | None = None,
+    images: Sequence[Any] | None = None,
     arm_has_image: bool,
     donor_case_id: int | None = None,
     donor_pass: str | None = None,
@@ -65,20 +67,40 @@ def build_row(
     include_indication: bool = False,
     flags: Flags | None = None,
 ) -> dict[str, Any]:
-    """One row for training or generation. The only arm difference is the image (D-116)."""
+    """One row for training or generation. The only arm difference is the image (D-116).
+
+    Single-view callers pass ``image=...``; two-view callers (A27, D-252) pass
+    ``images=[frontal, lateral]`` or ``images=[frontal]`` in fixed ``[frontal, lateral]`` order.
+    """
     if system_override is not None:
         raise PromptError("prompt.system_override is not null; no N7 path exists in M1 (F3)")
     if include_indication:
         raise PromptError("prompt.include_indication is ablation-only (D-041, D-046)")
     if condition not in CONDITIONS:
         raise PromptError(f"unknown input_condition {condition!r}")
+    if image is not None and images is not None:
+        raise PromptError("pass image or images, not both")
+    if images is not None:
+        img_list = list(images)
+    elif image is not None:
+        img_list = [image]
+    else:
+        img_list = []
+    if any(x is None for x in img_list):
+        raise PromptError(f"case {case_id}: images list contains None")
     wants_image = condition in _WITH_IMAGE or (condition == "zero_shot" and arm_has_image)
     if not arm_has_image and wants_image:
         raise PromptError(f"arm without image input can't build condition {condition!r} (D-054)")
-    if wants_image and image is None:
+    if wants_image and not img_list:
         raise PromptError(f"condition {condition!r} needs an image")
-    if not wants_image and image is not None:
+    if not wants_image and img_list:
         raise PromptError(f"condition {condition!r} must not carry an image")
+    max_allowed = 2 if condition == "real" else 1
+    if len(img_list) > max_allowed:
+        raise PromptError(
+            f"case {case_id}: condition {condition!r} allows at most {max_allowed} image(s), "
+            f"got {len(img_list)}"
+        )
     if condition == "donor" and (donor_case_id is None or donor_pass is None):
         raise PromptError("a donor row needs donor_case_id and donor_pass")
     if condition == "medoid" and medoid_id is None:
@@ -100,7 +122,7 @@ def build_row(
             {"role": "user", "content": text},
         ],
         "completion": [{"role": "assistant", "content": target}],
-        "images": [image] if wants_image else [],
+        "images": img_list if wants_image else [],
         "case_id": case_id,
         "input_condition": condition,
         "donor_case_id": donor_case_id,
@@ -109,9 +131,20 @@ def build_row(
     }
 
 
-def check_rows(rows: Sequence[Mapping[str, Any]]) -> None:
-    """The dataset-schema assert before the trainer (TRL read, guard 3; spec F10, F11)."""
-    n_images = None
+def check_rows(rows: Sequence[Mapping[str, Any]], *, views: str = cohort.VIEWS) -> None:
+    """The dataset-schema assert before the trainer (TRL read, guard 3; spec F10, F11).
+
+    Under ``frontal_only`` (D-251), every row has 0 or 1 image and all rows in a run share the
+    same count. Under ``frontal_plus_lateral_optional`` (A27, D-252), an image run may mix 1-image
+    (frontal-only) and 2-image (frontal + lateral) rows, while still forbidding mixing 0-image
+    rows with image rows.
+    """
+    if views not in cohort.VALID_VIEWS:
+        raise PromptError(f"unknown data.views {views!r}; allowed {cohort.VALID_VIEWS}")
+    two_view = views == cohort.VIEWS_TWO_VIEW
+    allowed_k = (0, 1, 2) if two_view else (0, 1)
+    n_images: int | None = None
+    has_images: bool | None = None
     for r in rows:
         extra = set(r) - ROW_COLUMNS
         if extra:
@@ -127,11 +160,18 @@ def check_rows(rows: Sequence[Mapping[str, Any]]) -> None:
         if IM_END in completion[0]["content"]:
             raise PromptError(f"the completion contains {IM_END}")
         k = len(r["images"])
-        if k not in (0, 1):
-            raise PromptError(f"{k} images in one row")
-        if n_images is None:
-            n_images = k
-        elif k != n_images:
-            raise PromptError("rows of one run mix image and no-image rows")
+        if k not in allowed_k:
+            raise PromptError(f"{k} images in one row (views={views!r})")
+        if two_view:
+            row_has = k > 0
+            if has_images is None:
+                has_images = row_has
+            elif row_has != has_images:
+                raise PromptError("rows of one run mix image and no-image rows")
+        else:
+            if n_images is None:
+                n_images = k
+            elif k != n_images:
+                raise PromptError("rows of one run mix image and no-image rows")
         if prompt[0]["content"] != SYSTEM_TEXT:
             raise PromptError("system text differs from D-116's constant")
