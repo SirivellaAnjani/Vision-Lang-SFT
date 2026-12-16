@@ -15,7 +15,7 @@ SCHEMA_VERSION = 1
 
 # C-1 hooks (plan §5 v5 box) plus no_image (planning/nice_to_have.md l.242).
 INPUT_CONDITIONS = frozenset(
-    {"real", "no_image", "donor", "flipped", "zero_shot", "medoid", "image_only"}
+    {"real", "no_image", "donor", "flipped", "zero_shot", "medoid", "image_only", "black"}
 )
 DONOR_PASSES = frozenset({"opposite_label", "same_label"})  # D-039
 SPLITS = frozenset({"R", "V", "T"})
@@ -29,6 +29,7 @@ VARIANT_TO_CONDITION: Mapping[str, str] = {
     "medoid": "medoid",
     "zs": "zero_shot",
     "imgonly": "image_only",
+    "black": "black",
 }
 CONDITION_TO_VARIANT: Mapping[str, str] = {v: k for k, v in VARIANT_TO_CONDITION.items()}
 

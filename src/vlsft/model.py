@@ -80,7 +80,7 @@ def load_cases(
 
 
 def arm_has_image(arm: str) -> bool:
-    return arm == "A1"
+    return arm in ("A1", "base")
 
 
 def make_rows(
@@ -90,20 +90,32 @@ def make_rows(
     *,
     medoid: cohort.Case | None = None,
 ) -> list[dict[str, Any]]:
-    """M1's row builder; the only arm difference is the image (D-116). ``medoid`` condition
-    (D-149, D-185): every case gets the medoid case's frontal and ``medoid_id`` = its uid."""
-    from PIL import Image
+    """M1's row builder; the only arm difference is the image (D-116).
+
+    - ``medoid`` (D-149, D-185): every case gets the medoid case's frontal and ``medoid_id``.
+    - ``black`` (N8, D-183): all-zero RGB image matching each case's frontal ``(W, H)`` size.
+    - ``flipped`` (N5, D-109): horizontally mirrored frontal via ``PIL.ImageOps.mirror``.
+    """
+    from PIL import Image, ImageOps
 
     has_image = arm_has_image(arm)
     condition = condition or ("real" if has_image else "no_image")
     if (condition == "medoid") != (medoid is not None):
         raise ModelCheckError("the medoid case is given exactly for the medoid condition")
-    with_image = condition in ("real", "medoid")
+    with_image = condition in ("real", "medoid", "black", "flipped")
 
     def image_of(c: cohort.Case) -> Any:
         if not with_image:
             return None
-        return Image.open(io.BytesIO(medoid.frontal if medoid is not None else c.frontal))
+        if condition == "medoid":
+            assert medoid is not None
+            return Image.open(io.BytesIO(medoid.frontal))
+        img = Image.open(io.BytesIO(c.frontal))
+        if condition == "black":
+            return Image.new("RGB", img.size, (0, 0, 0))
+        if condition == "flipped":
+            return ImageOps.mirror(img)
+        return img
 
     rows = [
         prompts.build_row(

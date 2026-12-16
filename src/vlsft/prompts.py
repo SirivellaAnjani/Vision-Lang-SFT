@@ -24,8 +24,8 @@ IMAGE_ONLY_USER_TEXT = "impression:"  # D-081 as amended by D-116; candidate; pl
 IM_END = "<|im_end|>"
 TARGET_SUFFIX = "<|im_end|>\n"  # D-162: what the template adds after the completion
 
-CONDITIONS = ("real", "no_image", "donor", "flipped", "medoid", "zero_shot", "image_only")
-_WITH_IMAGE = {"real", "donor", "flipped", "medoid", "image_only"}
+CONDITIONS = ("real", "no_image", "donor", "flipped", "medoid", "zero_shot", "image_only", "black")
+_WITH_IMAGE = {"real", "donor", "flipped", "medoid", "image_only", "black"}
 ID_COLUMNS = ("case_id", "input_condition", "donor_case_id", "donor_pass", "medoid_id")
 ROW_COLUMNS = {"prompt", "completion", "images", *ID_COLUMNS}
 

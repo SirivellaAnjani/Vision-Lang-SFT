@@ -24,13 +24,13 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from vlsft import donor_maps, donor_rows, manifest, nll, runs, schema
+from vlsft import donor_maps, donor_rows, manifest, nll, paths, runs, schema
 from vlsft import model as M
 from vlsft import noimg_template as NT
 from vlsft.config import override
 
 REPO = Path(__file__).resolve().parents[2]
-CONDITIONS = ("real", "no_image", "medoid", *nll.DONOR_CONDITIONS)
+CONDITIONS = ("real", "no_image", "medoid", "black", "flipped", *nll.DONOR_CONDITIONS)
 SLICES = nll.SLICES
 SPLIT_OF_SLICE = {s: ("T" if s in ("T10", "T20", "T") else s) for s in SLICES}
 log = logging.getLogger("generate")
@@ -254,6 +254,50 @@ def noimg_checker(proc: Any, cases: Sequence[Any]) -> Callable[[Mapping[str, Any
     return check
 
 
+def same_grid_as_real_checker(
+    proc: Any, cases: Sequence[Any], condition: str
+) -> Callable[[Mapping[str, Any], Any], None]:
+    """Fail-closed check for ``black`` (N8) and ``flipped`` (N5): pixel content matches the
+    intended transform (all-zero RGB or horizontal mirror) and ``image_grid_thw`` equals the
+    case's unperturbed ``real`` frontal image (preserving D-083 visual token budget)."""
+    import io
+
+    from PIL import Image, ImageOps
+
+    by_uid = {c.uid: c for c in cases}
+
+    def check(row: Mapping[str, Any], enc: Any) -> None:
+        c = by_uid[int(row["case_id"])]
+        if len(row["images"]) != 1:
+            raise InputCheckError(f"case {c.uid}: {condition} row must carry exactly 1 image")
+        img = row["images"][0]
+        orig = Image.open(io.BytesIO(c.frontal))
+        if img.size != orig.size:
+            raise InputCheckError(
+                f"case {c.uid}: {condition} image size {img.size} != frontal {orig.size}"
+            )
+        if condition == "black":
+            if img.mode != "RGB" or img.getextrema() != ((0, 0), (0, 0), (0, 0)):
+                raise InputCheckError(
+                    f"case {c.uid}: black image is not all-zero RGB (mode={img.mode!r})"
+                )
+        elif condition == "flipped":
+            expected_bytes = ImageOps.mirror(orig).tobytes()
+            if img.tobytes() != expected_bytes:
+                raise InputCheckError(f"case {c.uid}: flipped image does not match ImageOps.mirror")
+        got_g = enc.get("image_grid_thw")
+        real_enc = encode(proc, {**row, "images": [orig]})
+        want_g = real_enc.get("image_grid_thw")
+        got_list = None if got_g is None else got_g.tolist()
+        want_list = None if want_g is None else want_g.tolist()
+        if got_list != want_list:
+            raise InputCheckError(
+                f"case {c.uid}: {condition} image_grid_thw {got_list} != real {want_list}"
+            )
+
+    return check
+
+
 def generate(
     model: Any,
     proc: Any,
@@ -344,7 +388,7 @@ def generation_rows(
             image_id = (
                 str(medoid.frontal_bytes_sha256)
                 if medoid is not None
-                else (c.frontal_bytes_sha256 if condition == "real" else None)
+                else (c.frontal_bytes_sha256 if condition in ("real", "flipped") else None)
             )
             input_cond = condition
             donor_pass = None
@@ -363,7 +407,7 @@ def generation_rows(
                 "donor_pass": donor_pass,
                 "donor_case_id": donor_id,
                 "frontal_image_id": image_id,
-                "flipped": False,
+                "flipped": condition == "flipped",
                 "medoid_id": None if medoid is None else str(medoid.uid),
                 "output": o["output"],
                 "n_new_tokens": len(o["ids"]),
@@ -537,7 +581,7 @@ def gen_job(
             cfg,
             run_id=run_id,
             repo=REPO,
-            run_seed=seed,
+            run_seed=None if (parent_run is None and seed == 0) else seed,
             inputs_sha256=inputs,
             determinism="greedy, batch 1 (D-072)",
             parent_run=parent_run,
@@ -569,6 +613,11 @@ def gen_job(
             check = medoid_check
 
             log.info("medoid pass: uid %s, grid %s (medoid-v1)", m_case.uid, m_rec["grid"])
+        if condition in ("black", "flipped"):
+            check = same_grid_as_real_checker(proc, cases, condition)
+            log.info(
+                "%s pass: grid/transform parity check enabled on %d cases", condition, len(cases)
+            )
         if is_donor:
             assert donor_of is not None and donor_pool is not None
             row_iter = donor_rows.iter_donor_rows(cases, arm, donor_of, donor_pool)
@@ -655,14 +704,25 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         prog="python -m vlsft.generate", description=__doc__.splitlines()[0]
     )
-    p.add_argument("--train-run", type=Path, required=True, help="runs/<train run ID> folder")
-    p.add_argument("--checkpoint", required=True, help="e.g. checkpoint-600")
+    p.add_argument("--train-run", type=Path, default=None, help="runs/<train run ID> folder")
+    p.add_argument("--checkpoint", default=None, help="e.g. checkpoint-600")
+    p.add_argument(
+        "--base-model",
+        action="store_true",
+        help="N3a zero-shot untuned Qwen2.5-VL-3B-Instruct (no --train-run / --checkpoint)",
+    )
+    p.add_argument("--server-root", type=Path, default=None, help="server root (for --base-model)")
+    p.add_argument(
+        "--phase",
+        default=None,
+        help="override run-ID phase (e.g. tier1; default: train_run phase or tier1 for base)",
+    )
     p.add_argument("--slice", default="V", choices=sorted(SPLIT_OF_SLICE))
     p.add_argument(
         "--condition",
         default=None,
         choices=CONDITIONS,
-        help="default: real (A1), no_image (Bt); opposite_label/same_label need --donor-map",
+        help="default: real (A1/base), no_image (Bt); opposite_label/same_label need --donor-map",
     )
     p.add_argument(
         "--donor-map",
@@ -685,6 +745,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--out-file", type=Path, default=None, help="write the job folder path here")
     a = p.parse_args(argv)
+    if a.base_model:
+        if a.train_run is not None or a.checkpoint is not None:
+            raise SystemExit("--base-model cannot be combined with --train-run or --checkpoint")
+    else:
+        if a.train_run is None or a.checkpoint is None:
+            raise SystemExit("pass --train-run and --checkpoint (or --base-model for N3a)")
+    if a.phase is not None and not runs.PHASE_RE.match(a.phase):
+        raise SystemExit(f"--phase {a.phase!r} does not match {runs.PHASE_RE.pattern}")
     variant_tail = rp_variant(a.repetition_penalty) + repeat_variant(a.repeat)  # refuses early
     import signal
 
@@ -696,14 +764,36 @@ def main(argv: list[str] | None = None) -> int:
             signal.signal(getattr(signal, name), on_signal)
     import torch
 
-    from vlsft.train import job_config, require_one_gpu
+    from vlsft.train import job_config, load_cfg, require_one_gpu
 
     require_one_gpu()
-    cfg, root, arm, seed, meta = job_config(a.train_run)
-    mlr_tail, run_kind, merger_lr = resolve_train_run(cfg, a.train_run, meta)
+    if a.base_model:
+        cfg = load_cfg("A1", stage="main", pilot=False)
+        root = paths.resolve_server_root(cfg, a.server_root)
+        arm = "base"
+        seed = 0
+        phase = a.phase or "tier1"
+        mlr_tail = ""
+        run_kind: str | None = "zero-shot base model (N3a)"
+        merger_lr: float | None = None
+        parent_run: str | None = None
+        checkpoint: str | None = None
+    else:
+        assert a.train_run is not None and a.checkpoint is not None
+        cfg, root, arm, seed, meta = job_config(a.train_run)
+        mlr_tail, run_kind, merger_lr = resolve_train_run(cfg, a.train_run, meta)
+        phase = a.phase or meta["phase"]
+        parent_run = a.train_run.name
+        checkpoint = a.checkpoint
     condition = a.condition or ("real" if M.arm_has_image(arm) else "no_image")
     is_donor = condition in nll.DONOR_CONDITIONS
-    if condition in ("real", "medoid", *nll.DONOR_CONDITIONS) and not M.arm_has_image(arm):
+    if condition in (
+        "real",
+        "medoid",
+        "black",
+        "flipped",
+        *nll.DONOR_CONDITIONS,
+    ) and not M.arm_has_image(arm):
         raise SystemExit(f"--condition {condition}: arm {arm} has no image input (D-054)")
     if is_donor:
         if SPLIT_OF_SLICE[a.slice] != "T":
@@ -745,25 +835,32 @@ def main(argv: list[str] | None = None) -> int:
                 raise donor_rows.DonorRowError(
                     f"case {c.uid}: invalid donor {duid!r} in {map_path}"
                 )
-    ckpt = a.train_run / "checkpoints" / a.checkpoint
-    model, info = M.load_trained(model_dir, ckpt, cfg, torch.bfloat16, "cuda")
+    if a.base_model:
+        model = M.load_model(model_dir, torch.bfloat16, "cuda").eval()
+        info: dict[str, Any] = {"merger_fix": None, "base_model": True}
+        variant = f"zs-{nll.variant_code(condition)}{variant_tail}"
+    else:
+        assert a.train_run is not None and a.checkpoint is not None
+        ckpt = a.train_run / "checkpoints" / a.checkpoint
+        model, info = M.load_trained(model_dir, ckpt, cfg, torch.bfloat16, "cuda")
+        step = a.checkpoint.split("-")[-1]
+        variant = f"{nll.variant_code(condition)}-c{step}{mlr_tail}{variant_tail}"
     proc = M.load_processor(model_dir, cfg)
-    step = a.checkpoint.split("-")[-1]
     folder, rows = gen_job(
         cfg,
         root,
         arm=arm,
         seed=seed,
-        phase=meta["phase"],
+        phase=phase,
         model=model,
         proc=proc,
         cases=todo,
         slice_=a.slice,
         condition=condition,
-        variant=f"{nll.variant_code(condition)}-c{step}{mlr_tail}{variant_tail}",
+        variant=variant,
         inputs=inputs,
-        parent_run=a.train_run.name,
-        checkpoint=a.checkpoint,
+        parent_run=parent_run,
+        checkpoint=checkpoint,
         extra=info,
         medoid=medoid,
         donor_of=donor_of,

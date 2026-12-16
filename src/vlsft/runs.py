@@ -22,7 +22,7 @@ MAX_ID_LENGTH = 64
 TIMESTAMP_FORMAT = "%Y%m%d-%H%M%S"
 TIMESTAMP_ZONE = "UTC"
 
-PHASE_RE = re.compile(r"^(pilot|fixes|main|run2|ablA\d+[a-z]?|x[a-z0-9]+)$")
+PHASE_RE = re.compile(r"^(pilot|fixes|main|run2|tier1|ablA\d+[a-z]?|x[a-z0-9]+)$")
 STAGE_RE = re.compile(r"^[a-z][a-z0-9]*$")  # prep, train, gen, score, or a check tag (p1, p5, ssd)
 ARM_RE = re.compile(r"^[A-Za-z0-9]+$")
 VARIANT_RE = re.compile(r"^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$")
@@ -85,11 +85,11 @@ _PHASE_STAGE = {"pilot": "pilot", "fixes": "fixes", "main": "main", "run2": "run
 def check_phase_matches_stage(phase: str, stage: str) -> None:
     """The run ID's phase must match the config's ``run.stage`` (review m-10).
 
-    ``abl<A#>`` needs stage ``ablation``; ``x<tag>`` (extra runs between phases) is allowed in
-    any stage.
+    ``abl<A#>`` needs stage ``ablation``; ``x<tag>`` (extra runs between phases) and ``tier1``
+    (post-Stage-T exploratory follow-ups) are allowed in any stage.
     """
     _check("phase", phase, PHASE_RE)
-    if phase.startswith("x"):
+    if phase.startswith("x") or phase == "tier1":
         return
     expected = "ablation" if phase.startswith("abl") else _PHASE_STAGE[phase]
     if stage != expected:

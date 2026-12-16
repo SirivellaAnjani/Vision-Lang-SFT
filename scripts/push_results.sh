@@ -62,6 +62,8 @@ ALLOW_EXACT=(
   # Ablation A26 adaptive fine-tuning eval & analysis (D-229, D-230, D-232; aft_trace.jsonl and
   # aft_summary.json already listed above): numbers, epochs, run IDs, tables only; no report text.
   aft_eval_result.json aft_analysis_result.json aft_analysis_report.md
+  # Tier-1 zero-training follow-ups (N1, N3a, N5, N8): numbers, counts, hashes, tables only; no raw Open-i text.
+  n1_summary.json tier1_driver_result.json tier1_eval_result.json tier1_eval_report.md
 )
 ALLOW_GLOBS=('scores*.jsonl' '*_summary.txt' 'p*_result.json')
 # Never pushed, whatever the lists above say: report text, images or per-case dataset tables
@@ -73,6 +75,7 @@ NEVER_PUSH=(
   medoid_ranking.csv medoid_look_sheet.html medoid.json
   pair_cache.jsonl judge_texts.jsonl radgraph_annotations.jsonl score_inputs.json
   assignment.jsonl pairs.jsonl d147_pairs_all.jsonl read_sheet.md
+  n1_template_local.json
 )
 REQUIRED_IGNORES=(checkpoints/ secrets/ 'id_ecdsa*' '*_deploy' .netrc data/)
 
@@ -117,6 +120,10 @@ is_never_push() {
 allowed() {
   local name="$1" item
   is_never_push "$name" && return 1
+  # D-143: N1 baseline runs store verbatim Open-i Findings/Impression text in generations.jsonl.
+  if [[ "$name" == "generations.jsonl" ]] && { [[ "$ID" == *-n1-* ]] || [[ -f "$SRC/n1_summary.json" ]]; }; then
+    return 1
+  fi
   for item in "${ALLOW_EXACT[@]}"; do [[ "$name" == "$item" ]] && return 0; done
   for item in "${ALLOW_GLOBS[@]}"; do
     # shellcheck disable=SC2053  # glob match on purpose

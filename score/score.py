@@ -73,6 +73,11 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     g = sub.add_parser("gen")
     g.add_argument("--runs", nargs="+", required=True, help="generation run IDs")
     g.add_argument("--cache-from", nargs="*", default=[], help="earlier score run IDs")
+    g.add_argument(
+        "--variant",
+        default="all",
+        help="run-ID variant tag (default: all; set per-track for parallel jobs)",
+    )
     q = sub.add_parser("pairs")
     q.add_argument("--pairs", type=Path, required=True)
     q.add_argument("--what", required=True, help="variant suffix, e.g. swap, c1probe, d147")
@@ -362,7 +367,7 @@ def run_gen(args: argparse.Namespace, cfg: Config, root: Path) -> Path:
         items,
         arms=arms,
         seed=next(iter(seeds_seen)) if len(seeds_seen) == 1 else None,
-        variant="all",
+        variant=getattr(args, "variant", "all") or "all",
         inputs=inputs,
         parent_runs=list(args.runs),
         threshold=threshold,

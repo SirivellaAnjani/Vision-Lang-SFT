@@ -40,6 +40,7 @@ USE_INDEX: Mapping[str, Mapping[str, int]] = {
         "mismatched": 11,  # D-134/D-245 pooled real-vs-donor family (D-037 groups)
         "mismatched_donor": 12,  # D-245 donor-cluster bootstraps (per direction, invariance)
         "two_level": 13,  # D-126 item 3 two-level (group x seed) sensitivity view
+        "tier1_eval": 14,  # Tier-1 exploratory follow-ups (N8, N3a, N5, N1; drac-tier1-eval)
     },
     "permutation": {
         "sign_flip_confirmatory": 0,
@@ -47,6 +48,7 @@ USE_INDEX: Mapping[str, Mapping[str, int]] = {
         "mismatched_family": 2,
         "n5": 3,
         "a26_ablation": 4,  # A26 adaptive fine-tuning paired analysis (D-229, 2026-12-01)
+        "tier1_eval": 5,  # Tier-1 exploratory follow-ups (N8, N3a, N1; drac-tier1-eval)
     },
     "positive_control": {"injection": 0, "read_sample": 1},  # D-147; 1: D-212 (the D-200 read)
     "power_grid": {"simulation": 0, "d023_label": 1, "d023_seed_shift": 2},  # D-153; 1-2: D-231
