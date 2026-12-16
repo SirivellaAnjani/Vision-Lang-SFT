@@ -22,11 +22,12 @@ def donor_row(recipient: Any, donor: Any, arm: str) -> dict[str, Any]:
     from vlsft import model as M
 
     if not M.arm_has_image(arm):
-        raise DonorRowError(f"arm {arm} has no image input; donor conditions are A1 only")
+        raise DonorRowError(f"arm {arm} has no image input; donor conditions require an image arm")
     if recipient.uid == donor.uid:
         raise DonorRowError(f"case {recipient.uid} is its own donor (D-039 hard rule)")
-    row = M.make_rows([recipient], arm, "real")[0]
-    row["images"] = M.make_rows([donor], arm, "real")[0]["images"]
+    cond = M.arm_own_condition(arm)
+    row = M.make_rows([recipient], arm, cond)[0]
+    row["images"] = M.make_rows([donor], arm, cond)[0]["images"]
     row["donor_case_id"] = str(donor.uid)
     return row
 

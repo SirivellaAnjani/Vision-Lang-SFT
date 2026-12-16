@@ -111,7 +111,7 @@ def require_train_keys(cfg: Config, step: str) -> None:
 
 
 def stage_for(phase: str) -> str:
-    if phase.startswith("abl"):
+    if phase.startswith("abl") or runs._SHORT_ABL_RE.fullmatch(phase):
         return "ablation"
     if phase.startswith("x"):
         return "pilot"
@@ -660,7 +660,7 @@ def train_job(
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m vlsft.train", description=__doc__.splitlines()[0])
-    p.add_argument("--arm", choices=("Bt", "A1"), required=True)
+    p.add_argument("--arm", choices=("Bt", "A1", "A15"), required=True)
     p.add_argument("--seed", type=int, required=True)
     p.add_argument("--lr", type=float, default=None, help="LoRA LR (default: optim.lr)")
     p.add_argument("--sched", choices=sorted(SCHEDULES), default=None)
@@ -682,13 +682,19 @@ def main(argv: list[str] | None = None) -> int:
     if a.sched is not None:
         override(cfg, "sched.type", a.sched, "--sched")
     if a.merger_lr is not None:
-        if a.arm != "A1":
-            raise SystemExit("--merger-lr is for A1 only")
+        if a.arm not in M.IMAGE_ARMS:
+            raise SystemExit("--merger-lr is for image arms (A1, A15) only")
         override(cfg, "merger.lr", a.merger_lr, "--merger-lr (D-055 sensitivity run)")
     if cfg.get("seeds.pilot").count(a.seed) == 0 and a.phase == "pilot":
         raise SystemExit(f"pilot runs use seeds.pilot {cfg.get('seeds.pilot')} (D-087)")
     if cfg.get("seeds.main").count(a.seed) == 0 and a.phase == "main":
         raise SystemExit(f"main runs use seeds.main {cfg.get('seeds.main')} (D-087, D-088)")
+    if a.phase == "a15":
+        allowed_a15 = set(cfg.get("seeds.pilot")) | set(cfg.get("seeds.main"))
+        if a.seed not in allowed_a15:
+            raise SystemExit(
+                f"a15 runs use seeds.pilot/seeds.main {sorted(allowed_a15)} (D-087, D-088)"
+            )
     variant = a.variant or lr_tag(cfg.get("optim.lr")) + (
         "-const" if cfg.get("sched.type") == "constant" else ""
     )
@@ -715,7 +721,11 @@ def main(argv: list[str] | None = None) -> int:
         eval_cases=cases["V"],
         inputs=inputs,
         report_to=[] if a.no_wandb else list(cfg.get("tracking.report_to")),
-        run_kind="pre-registered sensitivity (D-055)" if a.merger_lr is not None else None,
+        run_kind=(
+            "pre-registered sensitivity (D-055)"
+            if a.merger_lr is not None
+            else ("ablation A15: trained image-only arm (D-168)" if a.arm == "A15" else None)
+        ),
     )
     if a.out_file:
         a.out_file.write_text(str(folder) + "\n", encoding="utf-8")

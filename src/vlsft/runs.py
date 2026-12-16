@@ -22,7 +22,8 @@ MAX_ID_LENGTH = 64
 TIMESTAMP_FORMAT = "%Y%m%d-%H%M%S"
 TIMESTAMP_ZONE = "UTC"
 
-PHASE_RE = re.compile(r"^(pilot|fixes|main|run2|ablA\d+[a-z]?|x[a-z0-9]+)$")
+PHASE_RE = re.compile(r"^(pilot|fixes|main|run2|ablA\d+[a-z]?|a\d+[a-z]?|x[a-z0-9]+)$")
+_SHORT_ABL_RE = re.compile(r"^a\d+[a-z]?$")
 STAGE_RE = re.compile(r"^[a-z][a-z0-9]*$")  # prep, train, gen, score, or a check tag (p1, p5, ssd)
 ARM_RE = re.compile(r"^[A-Za-z0-9]+$")
 VARIANT_RE = re.compile(r"^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$")
@@ -91,7 +92,11 @@ def check_phase_matches_stage(phase: str, stage: str) -> None:
     _check("phase", phase, PHASE_RE)
     if phase.startswith("x"):
         return
-    expected = "ablation" if phase.startswith("abl") else _PHASE_STAGE[phase]
+    expected = (
+        "ablation"
+        if (phase.startswith("abl") or _SHORT_ABL_RE.fullmatch(phase))
+        else _PHASE_STAGE[phase]
+    )
     if stage != expected:
         raise RunIdError(f"phase {phase!r} needs run.stage {expected!r}, got {stage!r}")
 

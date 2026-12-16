@@ -99,7 +99,7 @@ def monitor_job(
     if skip := [c.name for c in ckpts if c.name in done]:
         print(f"monitor: already done for {skip} (kept, not repeated)", flush=True)
     ckpts = [c for c in ckpts if c.name not in done]
-    condition = "real" if M.arm_has_image(arm) else "no_image"  # the arm's own condition (D-113)
+    condition = M.arm_own_condition(arm)  # the arm's own condition (D-113 / D-168)
     proc = M.load_processor(model_dir, cfg) if ckpts else None
     folders = []
     for ckpt in ckpts:

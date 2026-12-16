@@ -1,0 +1,13 @@
+# Arm A15: the separately trained image-only model (image -> impression, no findings; D-168).
+# Exploratory ablation arm (planning/ablations.md §A15; D-088 ablation seeds never merge into main).
+# Arm-specific keys only (D-070).
+arm:
+  label: {value: A15, status: decided, decision: D-168, source: "D-168 (ablation A15: separately trained image -> impression arm)", proposed_by: ours, decides: user, needed_by: every run}
+  input_conditions: {value: [image_only], status: decided, decision: D-168, source: "D-168 / D-081; trained on frontal image -> impression with findings removed", proposed_by: ours, decides: user, needed_by: every run}
+passes:
+  medoid: {value: false, status: decided, decision: D-168, source: "D-168; A15 has no findings text, so the A1 medoid OOD check does not apply", proposed_by: ours, decides: user, needed_by: A15 eval}
+merger:
+  train: {value: true, status: decided, decision: D-055, source: "D-045, D-055, planning/ablations.md §A15: merger trained in fp32, own optimizer group", proposed_by: ours, decides: user, needed_by: A15 train}
+  lr: {value: 1.0e-5, status: decided, decision: D-055, source: "D-055, planning/ablations.md §A15: same merger LR as A1", proposed_by: ours, decides: user, needed_by: A15 train}
+optim:
+  lr: {value: 2.0e-4, status: decided, decision: D-262, source: "D-262 baseline default (2e-4 cosine); overridden via --lr during A15's own D-057 3-LR validation check and 5-seed run if another LR wins", proposed_by: ours, decides: P7, needed_by: A15 train}

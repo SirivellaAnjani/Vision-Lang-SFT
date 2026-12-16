@@ -40,7 +40,13 @@ from vlsft import model as M
 from vlsft import noimg_template as NT
 
 REPO = Path(__file__).resolve().parents[2]
-CONDITIONS = ("real", "no_image", "opposite_label", "same_label")  # D-056; donors: D-255
+CONDITIONS = (
+    "real",
+    "no_image",
+    "image_only",
+    "opposite_label",
+    "same_label",
+)  # D-056, D-168, D-255
 DONOR_CONDITIONS = ("opposite_label", "same_label")
 SLICES = {"V": ("V",), "R": ("R",), "T10": ("T10",), "T20": ("T20",), "T": ("T20", "T10")}
 GRID_HEADER = ("case_id", "t", "h", "w", "n_image_tokens")
@@ -52,15 +58,19 @@ class InputCheckError(RuntimeError):
 
 
 def own_condition(arm: str) -> str:
-    """The condition an arm trains and is selected on: A1 with its image, Bt without."""
-    return "real" if M.arm_has_image(arm) else "no_image"
+    """The condition an arm trains and is selected on: A1 real, Bt no_image, A15 image_only."""
+    return M.arm_own_condition(arm)
 
 
 def resolve_condition(arm: str, condition: str | None) -> str:
     cond = condition or own_condition(arm)
     if cond not in CONDITIONS:
         raise SystemExit(f"--condition {cond!r}: F5 supports {CONDITIONS}")
-    if cond in ("real", *DONOR_CONDITIONS) and not M.arm_has_image(arm):
+    if arm == "A15" and cond not in ("image_only", *DONOR_CONDITIONS):
+        raise SystemExit(f"--condition {cond}: arm A15 is strictly image-only (D-168)")
+    if arm != "A15" and cond == "image_only":
+        raise SystemExit(f"--condition image_only is for arm A15 only (got {arm})")
+    if cond in ("real", "image_only", *DONOR_CONDITIONS) and not M.arm_has_image(arm):
         raise SystemExit(f"--condition {cond}: arm {arm} has no image input (D-054)")
     return cond
 

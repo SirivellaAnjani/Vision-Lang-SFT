@@ -30,7 +30,7 @@ from vlsft import noimg_template as NT
 from vlsft.config import override
 
 REPO = Path(__file__).resolve().parents[2]
-CONDITIONS = ("real", "no_image", "medoid", *nll.DONOR_CONDITIONS)
+CONDITIONS = ("real", "no_image", "image_only", "medoid", *nll.DONOR_CONDITIONS)
 SLICES = nll.SLICES
 SPLIT_OF_SLICE = {s: ("T" if s in ("T10", "T20", "T") else s) for s in SLICES}
 log = logging.getLogger("generate")
@@ -344,7 +344,7 @@ def generation_rows(
             image_id = (
                 str(medoid.frontal_bytes_sha256)
                 if medoid is not None
-                else (c.frontal_bytes_sha256 if condition == "real" else None)
+                else (c.frontal_bytes_sha256 if condition in ("real", "image_only") else None)
             )
             input_cond = condition
             donor_pass = None
@@ -488,6 +488,12 @@ def gen_job(
         raise MedoidMismatch("a medoid pass needs load_medoid's (case, record), and only it")
     if condition not in CONDITIONS:
         raise ValueError(f"unsupported condition {condition!r}; expected {CONDITIONS}")
+    if arm == "A15" and condition not in ("image_only", *nll.DONOR_CONDITIONS):
+        raise ValueError(
+            f"arm A15 is strictly image-only (D-168); unsupported condition {condition!r}"
+        )
+    if arm != "A15" and condition == "image_only":
+        raise ValueError(f"condition 'image_only' is for arm A15 only (got {arm})")
     is_donor = condition in nll.DONOR_CONDITIONS
     if is_donor and (donor_of is None or donor_pool is None or donor_map_sha is None):
         raise donor_rows.DonorRowError("a donor pass needs donor_of, donor_pool, and donor_map_sha")
@@ -701,9 +707,15 @@ def main(argv: list[str] | None = None) -> int:
     require_one_gpu()
     cfg, root, arm, seed, meta = job_config(a.train_run)
     mlr_tail, run_kind, merger_lr = resolve_train_run(cfg, a.train_run, meta)
-    condition = a.condition or ("real" if M.arm_has_image(arm) else "no_image")
+    condition = a.condition or M.arm_own_condition(arm)
     is_donor = condition in nll.DONOR_CONDITIONS
-    if condition in ("real", "medoid", *nll.DONOR_CONDITIONS) and not M.arm_has_image(arm):
+    if arm == "A15" and condition not in ("image_only", *nll.DONOR_CONDITIONS):
+        raise SystemExit(f"--condition {condition}: arm A15 is strictly image-only (D-168)")
+    if arm != "A15" and condition == "image_only":
+        raise SystemExit(f"--condition image_only is for arm A15 only (got {arm})")
+    if condition in ("real", "image_only", "medoid", *nll.DONOR_CONDITIONS) and not M.arm_has_image(
+        arm
+    ):
         raise SystemExit(f"--condition {condition}: arm {arm} has no image input (D-054)")
     if is_donor:
         if SPLIT_OF_SLICE[a.slice] != "T":

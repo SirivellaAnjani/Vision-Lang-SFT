@@ -28,8 +28,9 @@ from vlsft.data import cohort, source
 MODEL_NAME = "Qwen2.5-VL-3B-Instruct"
 MERGER_SUFFIX = "visual.merger"
 IMAGE_PAD = "<|image_pad|>"
-# P4a for the 3B (D-093; guide P4): LoRA r16 on the 7 LM linears, plus A1's merger copy.
-EXPECTED_3B = {"Bt": 29_933_568, "A1": 66_642_176}
+# P4a for the 3B (D-093; guide P4): LoRA r16 on the 7 LM linears, plus A1/A15's merger copy.
+EXPECTED_3B = {"Bt": 29_933_568, "A1": 66_642_176, "A15": 66_642_176}
+IMAGE_ARMS = frozenset({"A1", "A15"})
 
 
 class ModelCheckError(RuntimeError):
@@ -80,7 +81,14 @@ def load_cases(
 
 
 def arm_has_image(arm: str) -> bool:
-    return arm == "A1"
+    return arm in IMAGE_ARMS
+
+
+def arm_own_condition(arm: str) -> str:
+    """Each arm's native training/eval input condition (A1: real, Bt: no_image, A15: image_only)."""
+    if arm == "A15":
+        return "image_only"
+    return "real" if arm_has_image(arm) else "no_image"
 
 
 def make_rows(
@@ -90,15 +98,20 @@ def make_rows(
     *,
     medoid: cohort.Case | None = None,
 ) -> list[dict[str, Any]]:
-    """M1's row builder; the only arm difference is the image (D-116). ``medoid`` condition
-    (D-149, D-185): every case gets the medoid case's frontal and ``medoid_id`` = its uid."""
+    """M1's row builder; A1/Bt differ only by the image (D-116), A15 uses image_only (D-168).
+    ``medoid`` condition (D-149, D-185): every case gets the medoid case's frontal and
+    ``medoid_id`` = its uid."""
     from PIL import Image
 
     has_image = arm_has_image(arm)
-    condition = condition or ("real" if has_image else "no_image")
+    condition = condition or arm_own_condition(arm)
+    if arm == "A15" and condition != "image_only":
+        raise ModelCheckError(
+            f"arm A15 is strictly image-only (D-168); refused condition {condition!r}"
+        )
     if (condition == "medoid") != (medoid is not None):
         raise ModelCheckError("the medoid case is given exactly for the medoid condition")
-    with_image = condition in ("real", "medoid")
+    with_image = condition in ("real", "medoid", "image_only")
 
     def image_of(c: cohort.Case) -> Any:
         if not with_image:
@@ -108,7 +121,7 @@ def make_rows(
     rows = [
         prompts.build_row(
             case_id=c.uid,
-            findings=c.findings,
+            findings=None if condition == "image_only" else c.findings,
             impression=c.impression,
             condition=condition,
             image=image_of(c),

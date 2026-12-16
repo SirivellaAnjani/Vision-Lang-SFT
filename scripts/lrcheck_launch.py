@@ -46,8 +46,9 @@ def run_job(cmd: list[str], what: str) -> Path | None:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="lrcheck_launch.py", description=__doc__.splitlines()[0])
-    p.add_argument("--arm", choices=("Bt", "A1"), required=True)
+    p.add_argument("--arm", choices=("Bt", "A1", "A15"), required=True)
     p.add_argument("--sched", choices=("cosine", "constant"), default="cosine")
+    p.add_argument("--phase", default="pilot", help="run-ID phase (default: pilot; A15 uses a15)")
     p.add_argument("--seed", type=int, default=None, help="default seeds.pilot[1] = 9000 (D-087)")
     p.add_argument("--lrs", type=float, nargs="+", default=None, help="default lrcheck.grid")
     p.add_argument("--server-root", type=Path, default=None)
@@ -72,6 +73,8 @@ def main(argv: list[str] | None = None) -> int:
             a.arm,
             "--seed",
             str(seed),
+            "--phase",
+            a.phase,
             "--lr",
             repr(lr),
             "--sched",

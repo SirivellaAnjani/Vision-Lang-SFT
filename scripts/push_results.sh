@@ -62,6 +62,8 @@ ALLOW_EXACT=(
   # Ablation A26 adaptive fine-tuning eval & analysis (D-229, D-230, D-232; aft_trace.jsonl and
   # aft_summary.json already listed above): numbers, epochs, run IDs, tables only; no report text.
   aft_eval_result.json aft_analysis_result.json aft_analysis_report.md
+  # Ablation A15 trained image-only arm (D-168): numbers, epochs, run IDs, tables only; no report text.
+  a15_eval_result.json a15_analysis_result.json a15_analysis_report.md
 )
 ALLOW_GLOBS=('scores*.jsonl' '*_summary.txt' 'p*_result.json')
 # Never pushed, whatever the lists above say: report text, images or per-case dataset tables
